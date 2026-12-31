@@ -124,7 +124,7 @@ A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless
 
 `autoFormat = true` of a file system, which is `x-systemd.makefs` in `/etc/fstab`, has `systemd-makefs@.service` make it before the first mount. It runs systemd's `systemd-makefs`, which looks at the device first and leaves it alone if anything is on it. The same option on a swap area runs `mkswap`.
 
-`autoResize = true`, which is `x-systemd.growfs`, has `systemd-growfs@.service` grow the file system to the size of its device after the mount, and `systemd-growfs-root.service` that of the root. On Epitaph's kernel an ext4 does not grow while it is mounted: the unit succeeds if the file system fills its device, and otherwise fails and names the bytes that are left. Run `resize2fs` on the device while it is not mounted, or start Linux once.
+`autoResize = true`, which is `x-systemd.growfs`, has `systemd-growfs@.service` grow the file system to the size of its device after the mount, and `systemd-growfs-root.service` that of the root. Both run systemd's `systemd-growfs`. Epitaph's kernel grows ext4 and no other type, for which the unit fails, and an ext4 only as far as [the blocks reserved for its group descriptors](architecture.md) go. With `boot.growPartition = true`, `growpart` makes the partition of the root longer first.
 
 The log of the boot names each option of `/etc/fstab` that has no effect, and so do the warnings of a build with `boot.epitaph.enable`. Of those for systemd these are left: `x-systemd.graceful-option`, `x-systemd.pcrfs`, `x-systemd.rw-only` and `x-systemd.validatefs`.
 

@@ -19,7 +19,11 @@ let
     esp = [ (on "/boot" (disk part "vfat" { })) ];
     bound = [ (on "/srv" (disk "/data" "none" { options = [ "bind" ]; })) ];
     memory = [ (on "/scratch" (disk "tmpfs" "tmpfs" { })) ];
-    grown = [ (on "/home" (disk part "ext4" { autoResize = true; })) ''!autoResize of fileSystems."/home"'' ];
+    grown = [ (on "/home" (disk part "ext4" { autoResize = true; })) ];
+    grown-cairn = [
+      (on "/home" (disk part "cairn" { options = [ "x-systemd.growfs" ]; }))
+      ''!no mounted cairn: x-systemd.growfs of fileSystems."/home"''
+    ];
     made = [ (on "/home" (disk part "ext4" { autoFormat = true; options = [ "x-systemd.device-timeout=5" ]; })) ];
     measured = [
       (on "/home" (disk part "ext4" { options = [ "x-systemd.pcrfs" "x-systemd.graceful-option=discard" ]; }))

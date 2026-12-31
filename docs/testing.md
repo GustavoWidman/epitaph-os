@@ -1396,7 +1396,7 @@ A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, ru
 
 `nixos::fstab_checks` checks that `/boot` was checked before its mount at boot. It then sets the dirty flag of the FAT volume, starts the check again and finds the flag cleared.
 
-`nixos::fstab_options` adds entries for loop disks to `/etc/fstab`. One with `x-systemd.makefs` has its empty disk formatted once and keeps its files at the next mount. One with `x-systemd.growfs` fills its disk on Linux, and on Epitaph the unit that should grow it fails and the journal says why. An entry whose option cannot be carried out is named in the journal.
+`nixos::fstab_options` adds entries for loop disks to `/etc/fstab`. One with `x-systemd.makefs` has its empty disk formatted once and keeps its files at the next mount. One with `x-systemd.growfs` fills its disk if it is an ext4. For one with FAT the unit fails, and the journal says why. An entry whose option cannot be carried out is named in the journal.
 
 `nixos::run` uses nixpkgs' `systemd-run` to check the exit status of short and longer commands, collection after failure, input and output through pipes, a scope and the environment inherited from `systemctl set-environment`.
 
