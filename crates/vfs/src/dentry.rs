@@ -215,6 +215,14 @@ impl Dentry {
         Some((link.parent.clone()?, link.name.clone()))
     }
 
+    /// The same, with the name in `name`. That takes no memory if there is room.
+    pub(crate) fn place_with(&self, name: &mut Vec<u8>) -> Option<Arc<Dentry>> {
+        let link = self.link.lock();
+        name.clear();
+        name.extend_from_slice(&link.name);
+        link.parent.clone()
+    }
+
     /// The dentries in it that are alive.
     pub(crate) fn children(&self) -> Vec<Arc<Dentry>> {
         let children = self.children.lock();

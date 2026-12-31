@@ -3702,6 +3702,19 @@ impl Node {
         node
     }
 
+    /// The number that `name` stands for in this directory, kept from then on.
+    fn find(&self, name: &[u8]) -> Result<Option<u32>, Errno> {
+        let cached = self.names.lock().get(name).copied();
+        if let Some(ino) = cached {
+            return Ok(ino);
+        }
+        // What is cached changes only with the directory.
+        let fs = self.shared.fs.read();
+        let ino = self.named(&fs, name)?;
+        self.name(name, ino);
+        Ok(ino)
+    }
+
     /// Keeps what `name` stands for, for a caller that holds the lock of the
     /// filesystem.
     fn name(&self, name: &[u8], ino: Option<u32>) {
@@ -6461,23 +6474,15 @@ impl Inode for Node {
         }
     }
 
+    fn read_name(&self, name: &[u8]) -> vfs::Result<()> {
+        self.dir()?;
+        self.find(name).map(drop)
+    }
+
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         self.dir()?;
         loop {
-            let cached = self.names.lock().get(name).copied();
-            let ino = match cached {
-                Some(ino) => ino,
-                None => {
-                    // What is cached changes only with the directory.
-                    let fs = self.shared.fs.read();
-                    let entry = fs
-                        .lookup(&self.raw(), name)
-                        .map_err(|err| self.report(err))?;
-                    let ino = entry.map(|entry| entry.ino);
-                    self.name(name, ino);
-                    ino
-                }
-            };
+            let ino = self.find(name)?;
             let found = ino.ok_or(Errno::ENOENT)?;
             let node = Node::get(&self.shared, found);
             // Without the name the number may be free, or another file's.

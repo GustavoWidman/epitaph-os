@@ -1478,8 +1478,7 @@ impl Mm {
     }
 
     /// Runs `f`, which changes nothing, on the address space, with others at
-    /// the same time if threads share it.
-    #[cfg(feature = "ktest")]
+    /// the same time if threads share it. `f` must not block.
     pub fn look<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> R {
         match self.space.share() {
             Some(space) => f(&space),
@@ -2129,6 +2128,22 @@ impl Thread {
 
     pub fn live_fs(&self) -> Option<Arc<FsContext>> {
         self.resources.peek().fs.clone()
+    }
+
+    /// Runs `look` on the descriptor table of any thread, or not once it let go
+    /// of that. The table has no other reference for it, so what the thread
+    /// closes with the table is closed as soon as without this.
+    ///
+    /// Interrupts are off meanwhile. `look` takes no memory, does not block, and
+    /// takes no lock under which somebody looks at what a thread shares.
+    pub fn with_files<R>(&self, look: impl FnOnce(&FdTable) -> R) -> Option<R> {
+        self.resources.peek().files.as_deref().map(look)
+    }
+
+    /// The same for its address space.
+    pub fn with_space<R>(&self, look: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+        let resources = self.resources.peek();
+        resources.mm.as_ref().map(|mm| mm.look(look))
     }
 
     /// What it takes back when it ends, if there may be some.

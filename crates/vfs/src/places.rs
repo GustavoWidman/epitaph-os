@@ -7,7 +7,7 @@ mod arrive;
 mod gone;
 mod leave;
 
-pub use ahead::{IsOnDisk, LookAhead};
+pub use ahead::{IsOnDisk, LookAhead, WithTree};
 pub use arrive::{Arrived, Files, Mounts, Trees, NO_FILESYSTEM};
 pub use gone::Gone;
 pub use leave::{in_the_way, rule_in_the_way, Held, HeldFiles, Know, Known, Leaving, MADE};
