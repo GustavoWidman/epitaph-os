@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -48,6 +48,18 @@ const TOLD: &str = "/run/epitaph/next-kernel.log";
 /// Has the unit start a kernel that runs already. It takes this away.
 const AGAIN: &str = "/run/epitaph/next-kernel-again";
 const SERVICE: &str = "epitaph-next-kernel.service";
+/// What a switch to another system holds, and a change of the kernel as well, so
+/// that neither runs into the other. The first is that of an installed machine,
+/// for the whole of a switch. NixOS has the second, and gives up if it is taken.
+const LOCKS: [&str; 2] = [
+    "/run/epitaph/switch.lock",
+    "/run/nixos/switch-to-configuration.lock",
+];
+/// How long a switch may take that a change waits for.
+const SWITCH: Duration = Duration::from_secs(600);
+/// How long whoever ran a switch has to see that it is over. The machine may be
+/// gone after a start of another kernel that fails.
+const SEEN: Duration = Duration::from_secs(5);
 /// How often to try. A socket or a timer may start a unit again meanwhile.
 const TRIES: u32 = 4;
 /// How long to wait for connections that all programs closed. The kernel holds
@@ -341,8 +353,12 @@ fn look() -> Result<(), String> {
 /// with. That may be of an older release and start the same kernel once more, so
 /// this looks as well.
 fn start(again: bool) -> Result<i32, String> {
-    if !again && says_that_it_runs() {
-        return Ok(0);
+    if !again {
+        // A switch that runs may bring another kernel.
+        let _alone = alone()?;
+        if says_that_it_runs() {
+            return Ok(0);
+        }
     }
     ask_the_unit()
 }
@@ -454,6 +470,7 @@ fn change() -> Result<(), String> {
     if let Ok(file) = new.open(TOLD) {
         let _ = HEARD.set(file);
     }
+    let _alone = alone()?;
     if fs::remove_file(AGAIN).is_err() && says_that_it_runs() {
         return Ok(());
     }
@@ -474,6 +491,42 @@ fn change() -> Result<(), String> {
     let back = bring_back(&stopped.units);
     let _ = fs::remove_file(STOPPED);
     changed.and(back)
+}
+
+/// Waits for the end of a switch to another system or of another change, and
+/// keeps the next one from starting for as long as the result is there.
+fn alone() -> Result<Vec<File>, String> {
+    let since = Instant::now();
+    let mut held = Vec::new();
+    let mut has_waited = false;
+    for path in LOCKS {
+        // Whoever can open it can hold everybody up.
+        let mut lock = OpenOptions::new();
+        let lock = lock.create(true).append(true).mode(0o600).open(path);
+        let lock = match lock {
+            // No system of NixOS was switched to since the boot.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            lock => lock.map_err(|error| format!("cannot open {path}: {error}"))?,
+        };
+        while let Err(why) = lock.try_lock() {
+            if let TryLockError::Error(error) = why {
+                return Err(format!("cannot lock {path}: {error}"));
+            }
+            if since.elapsed() > SWITCH {
+                return Err("a switch to another system or another change does not end".into());
+            }
+            if !has_waited {
+                say("Waiting for the end of a switch to another system or of another change.");
+                has_waited = true;
+            }
+            thread::sleep(TURN);
+        }
+        held.push(lock);
+    }
+    if has_waited {
+        thread::sleep(SEEN);
+    }
+    Ok(held)
 }
 
 /// Ends what a change that was killed has left, which may be under either of
