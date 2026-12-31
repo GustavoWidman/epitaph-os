@@ -1601,6 +1601,7 @@ fn swappiness(disk: &str) {
 /// After a program took more than the memory, as much of it is free as
 /// `vm.min_free_kbytes` says, and more with a large `vm.watermark_scale_factor`.
 fn kept_free(disk: &str) {
+    const AT_ONCE: usize = 32;
     let path = |name: &str| format!("/proc/sys/vm/{name}");
     let [least, part] = ["min_free_kbytes", "watermark_scale_factor"].map(path);
     let get = |path: &str| must(fs::read_to_string(path), path);
@@ -1624,10 +1625,13 @@ fn kept_free(disk: &str) {
             unlock();
             let more = private(2 * all);
             fill(&more, 0..all, 9);
-            // Linux only looks whether enough is free when somebody takes some.
-            let mut next = all..2 * all;
+            // Linux only looks whether enough is free when somebody takes some,
+            // and its kernel thread may have given up until somebody who takes
+            // more has to free it.
+            let mut next = (all..2 * all).step_by(AT_ONCE);
             until("enough is free", || {
-                next.next().inspect(|&page| fill(&more, page..page + 1, 9));
+                next.next()
+                    .inspect(|&page| fill(&more, page..(page + AT_ONCE).min(2 * all), 9));
                 meminfo("MemFree") >= free
             });
             0
