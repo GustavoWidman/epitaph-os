@@ -10,13 +10,15 @@ use core::{
 };
 
 use abi::Errno;
+use cgroup::memory::Kind;
 
-use super::{page_floor, Access, AddressSpace, Fault};
+use super::{page_floor, Access, AddressSpace, Fault, Protection, Sharing};
 use crate::{
     cgroup::memory,
     mm::{
         code,
-        paging::{self, PageFlags},
+        lent::Lent,
+        paging::{self, Mapping, PageFlags},
         PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
     },
 };
@@ -103,6 +105,30 @@ impl AddressSpace {
             copied += chunk.len();
             true
         })
+    }
+
+    /// Lends the page at `addr`, faulting it in. What the program stores there
+    /// from then on is in what is lent too, until a `fork` or a change of the
+    /// protection has the next store make a copy. A page of private memory that
+    /// is read-only because others have or had it, or as it was in swap, becomes
+    /// the program's own first, but one that it never stored to does not.
+    pub fn lend(&mut self, addr: VirtAddr) -> Result<Lent, Errno> {
+        let page = VirtAddr::new(page_floor(addr.as_u64()));
+        if page.as_u64() >= USER_END {
+            return Err(Errno::EFAULT);
+        }
+        let may_store = self.vma_at(page).is_some_and(|vma| {
+            vma.sharing == Sharing::Private && vma.protection.contains(Protection::WRITE)
+        });
+        let is_own = may_store
+            && match paging::lookup(self.root.table(), page) {
+                Some(Mapping::Page(frame, _)) => memory::kind_of(frame) == Some(Kind::Private),
+                Some(Mapping::Swapped(_)) => true,
+                None => false,
+            };
+        let access = if is_own { Access::Write } else { Access::Read };
+        let frame = self.user_frame(page, access, true)?;
+        Lent::new(frame).ok_or(Errno::ENOMEM)
     }
 
     /// Fills `len` bytes at `dst` with zeroes.

@@ -48,6 +48,9 @@ pub enum FrameState {
     Kept = 4,
 }
 
+/// What one more [`super::lent::Lent`] of a page adds to `PageInfo::object`.
+const LENT: u16 = 1 << 2;
+
 const _: () = assert!(size_of::<PageInfo>() == FRAME_NOTE_SIZE);
 // The kernel of another layout has the fields in another order.
 const _: () = assert!((core::mem::offset_of!(PageInfo, state) != 4) == cfg!(feature = "handover"));
@@ -63,7 +66,8 @@ pub struct PageInfo {
     state: AtomicU8,
     order: AtomicU8,
     /// The first free object, while the block is a slab of the heap. While it
-    /// is a page that programs can map, what `code` notes of it. Otherwise 0.
+    /// is a page that programs can map, what `code` notes of it, below
+    /// [`LENT`], and above that how often it is lent. Otherwise 0.
     object: AtomicU16,
     /// The next free block. While the block is allocated, what
     /// `cgroup::memory` notes of it, or 0.
@@ -173,8 +177,42 @@ impl PageInfo {
 
     /// What `code` notes of a page, which is no slab.
     #[inline]
-    pub(super) fn code(&self) -> &AtomicU16 {
-        &self.object
+    pub(super) fn code(&self, order: Ordering) -> u16 {
+        self.object.load(order) % LENT
+    }
+
+    /// Notes `code`, which is less than [`LENT`].
+    pub(super) fn set_code(&self, code: u16, order: Ordering) {
+        let noted = |object: u16| object - object % LENT + code;
+        self.object.update(order, Ordering::Relaxed, noted);
+    }
+
+    /// Adds an owner to a page of a program that reads what the program
+    /// stores there from then on. `false`, and no owner, if the page has as
+    /// many of those as can be counted.
+    pub(super) fn lend(&self) -> bool {
+        if self.is_kept() {
+            return true;
+        }
+        let more = |object: u16| object.checked_add(LENT);
+        let counted = (self.object).try_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        if counted.is_ok() {
+            self.get();
+        }
+        counted.is_ok()
+    }
+
+    /// An owner of [`PageInfo::lend`] is about to drop its reference.
+    pub(super) fn end_lend(&self) {
+        if !self.is_kept() {
+            self.object.fetch_sub(LENT, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether somebody reads the page who has to see what the program stores
+    /// there, so that it has to stay the program's.
+    pub(super) fn is_lent(&self) -> bool {
+        !self.is_kept() && self.object.load(Ordering::Relaxed) >= LENT
     }
 
     /// The objects of a slab that are in use, which are its owners.

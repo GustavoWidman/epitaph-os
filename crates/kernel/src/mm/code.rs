@@ -9,13 +9,13 @@
 use core::{
     ops::Range,
     slice,
-    sync::atomic::{fence, AtomicU16, Ordering},
+    sync::atomic::{fence, Ordering},
 };
 
 use vfs::Page;
 
 use super::{
-    frame::{self, FrameState},
+    frame::{self, FrameState, PageInfo},
     PhysAddr, PAGE_SIZE,
 };
 use crate::arch::{CurrentArch, Paging};
@@ -63,16 +63,16 @@ pub(super) fn will_run(frame: PhysAddr) {
     let info = frame::page_info(frame);
     // Only these are asked again whether they are in step when they are freed.
     let is_page = matches!(info.state(), FrameState::Allocated | FrameState::Kept);
-    let state = (is_page && info.order() == 0).then(|| info.code());
-    if state.is_none_or(|state| state.load(Ordering::Acquire) != IN_STEP) {
-        put_in_step(frame, state);
+    let info = (is_page && info.order() == 0).then_some(info);
+    if info.is_none_or(|info| info.code(Ordering::Acquire) != IN_STEP) {
+        put_in_step(frame, info);
     }
 }
 
 #[cold]
-fn put_in_step(frame: PhysAddr, state: Option<&AtomicU16>) {
-    if let Some(state) = state {
-        state.store(AWAITED, Ordering::Relaxed);
+fn put_in_step(frame: PhysAddr, info: Option<&PageInfo>) {
+    if let Some(info) = info {
+        info.set_code(AWAITED, Ordering::Relaxed);
     }
     // A write that finds the old state comes before the fence, and so before
     // the caches look at the page.
@@ -81,8 +81,8 @@ fn put_in_step(frame: PhysAddr, state: Option<&AtomicU16>) {
     // SAFETY: the frame is RAM that the caller has a reference to. Nobody looks
     // at the bytes.
     CurrentArch::sync_code(unsafe { slice::from_raw_parts(page, PAGE_SIZE) });
-    if let Some(state) = state {
-        state.store(IN_STEP, Ordering::Release);
+    if let Some(info) = info {
+        info.set_code(IN_STEP, Ordering::Release);
     }
 }
 
@@ -96,7 +96,7 @@ pub fn written(page: &Page, range: Range<usize>) {
     assert!(range.start <= range.end && range.end <= PAGE_SIZE);
     fence(Ordering::SeqCst);
     let frame = PhysAddr::from_direct(page.as_ptr().addr() as u64);
-    if frame::page_info(frame).code().load(Ordering::Relaxed) != UNKNOWN {
+    if frame::page_info(frame).code(Ordering::Relaxed) != UNKNOWN {
         // SAFETY: the range is inside the page. Nobody looks at the bytes.
         let bytes = unsafe { slice::from_raw_parts(page.as_ptr().add(range.start), range.len()) };
         CurrentArch::sync_code(bytes);
