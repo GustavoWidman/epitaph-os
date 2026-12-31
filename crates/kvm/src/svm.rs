@@ -99,6 +99,9 @@ pub const MACHINE_CHECK: u8 = 18;
 
 /// In [`Control::exit_info`] of [`exit::MEMORY`]: the guest wanted to store.
 pub const MEMORY_STORE: u64 = 1 << 1;
+/// The same: the CPU was in the guest's page tables, and not at what they lead
+/// to.
+pub const MEMORY_OF_TABLES: u64 = 1 << 33;
 
 /// The control block. The CPU reads the first part when it enters the guest and
 /// writes why it left it. The second it loads and stores.
@@ -159,6 +162,8 @@ pub struct Segment {
 impl Segment {
     /// The code runs with 64 bits.
     pub const IS_LONG: u16 = 1 << 9;
+    /// Code or a stack of 32 bits, and not 16.
+    pub const IS_32_BITS: u16 = 1 << 10;
     /// Those that there are.
     pub const ATTRIBUTES: u16 = 0xfff;
 }

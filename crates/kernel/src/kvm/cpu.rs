@@ -8,6 +8,7 @@ use ::kvm::{
     control::{self, Control},
     cpuid::{Entry, Host, Now, Told, Words},
     events::{Events, Open},
+    interface::Special,
     is_canonical,
     msr::{self, Effect, Msrs, Own, Who},
     run::Registers,
@@ -37,7 +38,8 @@ const RDX: usize = 2;
 const RBX: usize = 3;
 
 const INVALID_OPCODE: u8 = 6;
-const PROTECTION: u8 = 13;
+pub(super) const PROTECTION: u8 = 13;
+const PAGE_FAULT: u8 = 14;
 
 /// `RFLAGS`: this bit is always one, the guest stops after an instruction, and
 /// it does not stop at the one that it comes back to.
@@ -69,6 +71,9 @@ pub enum Exit {
         guest: u64,
         is_store: bool,
     },
+    /// The guest's page tables are where it has no memory that it may store
+    /// to, which the CPU wants to.
+    Tables,
     /// The guest is before an instruction that somebody has to stand in for:
     /// one that writes `CR0` or `CR4`, or switches to another task. It has the
     /// number of the [`exit`].
@@ -106,15 +111,12 @@ impl Port {
     }
 }
 
-/// The registers that say how the guest reads addresses and code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Special {
-    /// In the order of [`At`].
-    pub segments: [Segment; 10],
-    pub control: Control,
-    pub cr2: u64,
-    /// The rank below which it takes no interrupts.
-    pub cr8: u64,
+pub struct DebugRegisters {
+    /// `DR0` to `DR3`.
+    pub addresses: [u64; 4],
+    pub dr6: u64,
+    pub dr7: u64,
 }
 
 pub struct Cpu {
@@ -131,7 +133,19 @@ enum Next {
     Enter,
     /// The guest faulted at this address of its memory.
     Fill(u64, bool),
+    /// The CPU did, on its way through the guest's page tables.
+    FillTables(u64),
     Leave(Exit),
+}
+
+impl Next {
+    /// The reason to leave the guest, if that is what comes next.
+    fn exit(self) -> Option<Exit> {
+        match self {
+            Next::Leave(exit) => Some(exit),
+            Next::Enter | Next::Fill(..) | Next::FillTables(_) => None,
+        }
+    }
 }
 
 impl From<Exit> for Next {
@@ -194,21 +208,27 @@ impl Cpu {
         }
     }
 
-    /// Refuses what the CPU would not check, and what the guest may not have.
+    /// Whether the guest may have these, and the CPU checks the rest.
+    pub fn takes_special(&self, special: &Special) -> bool {
+        let segments = &special.segments;
+        let is_long_code = segments[At::Cs as usize].attributes & Segment::IS_LONG != 0;
+        let control = special.control.check(is_long_code, &self.told.allowed);
+        control.is_ok()
+            && segments.iter().all(|segment| is_canonical(segment.base))
+            && special.cr8 < 16
+    }
+
+    /// Changes nothing if it refuses them.
     pub fn set_special(&mut self, special: &Special) -> Result<(), Errno> {
+        if !self.takes_special(special) {
+            return Err(Errno::EINVAL);
+        }
         let Special {
             segments,
             control,
             cr2,
             cr8,
         } = special;
-        let is_long_code = segments[At::Cs as usize].attributes & Segment::IS_LONG != 0;
-        let is_fine = control.check(is_long_code, &self.told.allowed).is_ok()
-            && segments.iter().all(|segment| is_canonical(segment.base))
-            && *cr8 < 16;
-        if !is_fine {
-            return Err(Errno::EINVAL);
-        }
         let block = self.hardware.block_mut();
         block.control.set_cr8(*cr8);
         let state = &mut block.state;
@@ -259,6 +279,122 @@ impl Cpu {
         Ok(())
     }
 
+    /// What `cpuid` tells the guest.
+    pub fn told(&self) -> &Told {
+        &self.told
+    }
+
+    pub fn apic_base(&self) -> u64 {
+        self.msrs.apic_base
+    }
+
+    /// The rank below which the guest takes no interrupts.
+    pub fn cr8(&self) -> u64 {
+        self.hardware.block().control.cr8()
+    }
+
+    /// `cr8` is below 16.
+    pub fn set_cr8(&mut self, cr8: u64) {
+        self.hardware.block_mut().control.set_cr8(cr8);
+    }
+
+    /// Makes the banks of machine checks that `cap` says.
+    pub fn set_up_banks(&mut self, cap: u64) -> Result<(), Refused> {
+        self.msrs.set_up_banks(cap)
+    }
+
+    pub fn xcr0(&self) -> u64 {
+        self.hardware.xcr0()
+    }
+
+    pub fn set_xcr0(&mut self, value: u64) -> Result<(), Refused> {
+        control::check_xcr0(value, &self.told.allowed)?;
+        self.hardware.keep_xcr0(value);
+        Ok(())
+    }
+
+    /// The x87 and vector registers as an image of `xsave`.
+    pub fn image(&self) -> Result<Vec<u8>, Errno> {
+        self.hardware.image()
+    }
+
+    pub fn set_image(&mut self, image: &[u8]) -> Result<(), Errno> {
+        self.hardware.set_image(image)
+    }
+
+    pub fn vector(&mut self, number: u8) -> u128 {
+        self.hardware.vectors().vector(number)
+    }
+
+    pub fn debug_registers(&mut self) -> DebugRegisters {
+        let addresses = *self.hardware.breakpoints();
+        let state = &self.hardware.block().state;
+        DebugRegisters {
+            addresses,
+            dr6: state.dr6,
+            dr7: state.dr7,
+        }
+    }
+
+    pub fn set_debug_registers(&mut self, registers: &DebugRegisters) -> Result<(), Refused> {
+        if registers.dr6 >> 32 != 0 || registers.dr7 >> 32 != 0 {
+            return Err(Refused);
+        }
+        *self.hardware.breakpoints() = registers.addresses;
+        let state = &mut self.hardware.block_mut().state;
+        state.dr6 = registers.dr6 | DR6_CLEAR;
+        state.dr7 = registers.dr7 | DR7_CLEAR;
+        Ok(())
+    }
+
+    /// How privileged the guest's code is, from 0 to 3.
+    pub fn level(&self) -> u8 {
+        self.hardware.block().state.level
+    }
+
+    /// The guest gets this exception instead of what it is about to do.
+    pub fn raise(&mut self, vector: u8, error: Option<u32>) -> Option<Exit> {
+        raise(&mut self.events, vector, error).exit()
+    }
+
+    /// The same for a page fault at `address`.
+    pub fn fault(&mut self, address: u64, error: u32) -> Option<Exit> {
+        self.hardware.block_mut().state.cr2 = address;
+        self.raise(PAGE_FAULT, Some(error))
+    }
+
+    /// Somebody did an instruction for the guest, which is behind it with
+    /// these registers, and maybe this vector register.
+    pub fn did(&mut self, registers: &Registers, vector: Option<(u8, u128)>) -> Option<Exit> {
+        self.hardware.registers = *registers;
+        if let Some((number, value)) = vector {
+            self.hardware.vectors().set_vector(number, value);
+        }
+        go_on_at(&mut self.hardware, &mut self.events, registers.rip).exit()
+    }
+
+    /// The guest writes these registers with an instruction that ends at
+    /// `rip`.
+    pub fn write_control(&mut self, new: &Control, rip: u64) -> Option<Exit> {
+        let state = &mut self.hardware.block_mut().state;
+        (state.cr0, state.cr3, state.cr4) = (new.cr0, new.cr3, new.cr4);
+        state.efer = new.efer | EFER_SVME;
+        self.hardware.forget_translations();
+        go_on_at(&mut self.hardware, &mut self.events, rip).exit()
+    }
+
+    pub fn has_shadow(&self) -> bool {
+        self.open().shadow
+    }
+
+    pub fn set_shadow(&mut self, is_there: bool) {
+        self.hardware.block_mut().control.set_shadow(is_there);
+    }
+
+    pub fn events(&self) -> &Events {
+        &self.events
+    }
+
     /// What waits for the guest.
     pub fn events_mut(&mut self) -> &mut Events {
         &mut self.events
@@ -287,6 +423,11 @@ impl Cpu {
         }
     }
 
+    /// The guest no longer waits for a port.
+    pub fn forget_port(&mut self) {
+        self.loads = None;
+    }
+
     /// Runs the guest, whose memory is `memory` and that of the program with
     /// `mm`, until somebody else has to do something. The program is the
     /// caller's, or no other uses the address space.
@@ -312,6 +453,12 @@ impl Cpu {
                 Next::Fill(guest, is_store) => {
                     if memory.fill(mm, guest, is_store, &fault)? == Filled::Device {
                         return Ok(Exit::Device { guest, is_store });
+                    }
+                }
+                // It marks them as used, for which it stores there.
+                Next::FillTables(guest) => {
+                    if memory.fill(mm, guest, true, &fault)? == Filled::Device {
+                        return Ok(Exit::Tables);
                     }
                 }
             }
@@ -378,6 +525,25 @@ fn open_of(hardware: &Hardware) -> Open {
     }
 }
 
+fn raise(events: &mut Events, vector: u8, error: Option<u32>) -> Next {
+    match events.raise(vector, error) {
+        Ok(()) => Next::Enter,
+        Err(_) => Exit::Shutdown.into(),
+    }
+}
+
+/// The guest is at `rip`, behind an instruction that somebody did for it.
+fn go_on_at(hardware: &mut Hardware, events: &mut Events, rip: u64) -> Next {
+    hardware.registers.rip = rip;
+    hardware.registers.flags &= !FLAGS_RESUME;
+    hardware.block_mut().control.end_shadow();
+    if hardware.registers.flags & FLAGS_STEP == 0 {
+        return Next::Enter;
+    }
+    hardware.block_mut().state.dr6 |= WAS_STEP;
+    raise(events, svm::DEBUG, None)
+}
+
 /// A CPU of a guest whose registers this one has.
 struct Running<'a> {
     hardware: Loaded<'a>,
@@ -422,6 +588,7 @@ impl Running<'_> {
         const WRITE_CR4: u64 = exit::WRITE_CR + 4;
         match code {
             exit::INTERRUPT | exit::NMI | exit::SMI | exit::OPEN | MACHINE_CHECK => Next::Enter,
+            exit::MEMORY if info & svm::MEMORY_OF_TABLES != 0 => Next::FillTables(more),
             exit::MEMORY => Next::Fill(more, info & svm::MEMORY_STORE != 0),
             DEBUG => self.stopped(steps),
             ALIGNMENT => self.raise(svm::ALIGNMENT, Some(0)),
@@ -453,10 +620,7 @@ impl Running<'_> {
     }
 
     fn raise(&mut self, vector: u8, error: Option<u32>) -> Next {
-        match self.events.raise(vector, error) {
-            Ok(()) => Next::Enter,
-            Err(_) => Exit::Shutdown.into(),
-        }
+        raise(self.events, vector, error)
     }
 
     /// The guest is behind the instruction of `length` bytes that the kernel
@@ -467,14 +631,7 @@ impl Running<'_> {
     }
 
     fn go_on_at(&mut self, rip: u64) -> Next {
-        self.hardware.registers.rip = rip;
-        self.hardware.registers.flags &= !FLAGS_RESUME;
-        self.hardware.block_mut().control.end_shadow();
-        if self.hardware.registers.flags & FLAGS_STEP == 0 {
-            return Next::Enter;
-        }
-        self.hardware.block_mut().state.dr6 |= WAS_STEP;
-        self.raise(svm::DEBUG, None)
+        go_on_at(&mut self.hardware, self.events, rip)
     }
 
     /// A debug exception. Its cause is in `DR6`.

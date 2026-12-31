@@ -149,8 +149,8 @@ static NODES: [Node; 14] = [
     },
 ];
 
-/// The nodes of the devices that are there on every machine, and that of the
-/// serial port, if there is one.
+/// The nodes of the devices that are there on every machine, and those of the
+/// serial port and of virtual machines, if there can be some.
 pub fn nodes() -> impl Iterator<Item = &'static Node> {
     static SERIAL: Once<Option<Node>> = Once::new();
     let serial = SERIAL.call_once(|| {
@@ -161,7 +161,11 @@ pub fn nodes() -> impl Iterator<Item = &'static Node> {
             class: "tty",
         })
     });
-    NODES.iter().chain(serial)
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    let guests = crate::kvm::is_there().then_some(&crate::kvm::NODE);
+    #[cfg(not(all(feature = "kvm", target_arch = "x86_64")))]
+    let guests = None;
+    NODES.iter().chain(serial).chain(guests)
 }
 
 /// Calls `piece` with sizes of at most a page that make up `len`, until it
@@ -205,6 +209,8 @@ fn of_nobody(rdev: Dev) -> Option<Arc<dyn FileOps>> {
         AUTOFS => Arc::new(crate::fs::autofs::Control),
         loop_device::CONTROL => Arc::new(loop_device::Control),
         mapper::CONTROL => Arc::new(mapper::Control),
+        #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+        crate::kvm::DEV if crate::kvm::is_there() => Arc::new(crate::kvm::Device),
         _ => return None,
     })
 }
