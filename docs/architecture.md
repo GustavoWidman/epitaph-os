@@ -37,6 +37,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── refault/       # when a machine with full swap is out of memory rather than slow
 │   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
 │   ├── landlock/      # what a program gives up for itself and its children
+│   ├── kvm/           # what a virtual machine has and what its cpus may do, for `/dev/kvm`
 │   ├── ptrace/        # stops, register sets and hardware breakpoints, as a debugger sees them
 │   ├── coredump/      # what a core dump holds and where it goes
 │   ├── backtrace/     # the calls on a stack, found without frame pointers
