@@ -1,7 +1,7 @@
 //! The open files of an overlay with a layer that hears of openings.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{any::Any, ops::Range};
 
 use abi::{FallocFlags, OpenFlags};
 use lock::Mutex;
@@ -58,6 +58,27 @@ impl View {
         })?;
         let real = Mutex::new(real);
         Ok(Some(Arc::new(View { node, flags, real })))
+    }
+
+    /// What [`View::open`] gave the last kernel for `inode`, which went to the
+    /// file `real` of a layer: what the layer gave for that, or the file
+    /// itself. `None` if `inode` is no file that is opened so.
+    pub fn again(
+        inode: &Arc<dyn Inode>,
+        flags: OpenFlags,
+        real: &Arc<dyn Inode>,
+    ) -> Option<Arc<dyn Inode>> {
+        let any: Arc<dyn Any + Send + Sync> = inode.clone();
+        let node = any.downcast::<Node>().ok()?;
+        if node.file_type != FileType::Regular || !node.shared.asks() {
+            return None;
+        }
+        // It is opened anew if the data were copied since.
+        let real = Mutex::new(Real {
+            inode: real.clone(),
+            view: real.clone(),
+        });
+        Some(Arc::new(View { node, flags, real }))
     }
 
     /// The opening of the file that has the data by now.
@@ -209,6 +230,11 @@ impl Inode for View {
     /// Mappings keep what was opened, as they do the file.
     fn backing(&self) -> Option<Arc<dyn Inode>> {
         Some(self.real.lock().view.clone())
+    }
+
+    fn goes_on(&self) -> bool {
+        let Real { inode, view } = &*self.real.lock();
+        Arc::ptr_eq(inode, view) || view.goes_on()
     }
 
     // The rest is the file's.

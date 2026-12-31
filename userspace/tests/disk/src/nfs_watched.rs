@@ -68,8 +68,8 @@ const UNITS: [&str; 2] = ["watched.path", "listens.service"];
 /// section, and the first and the last version that the kernel reads.
 const READS: [(u32, [u16; 2]); 2] = [(43, [1, 1]), (44, [1, 2])];
 const EOPNOTSUPP: i32 = 95;
-/// Where the survey tells of an overlay on files of the server.
-const LAYER: &str = "an overlay with a layer whose files a server has";
+/// Where the survey tells of an overlay on one with files of the server.
+const DEEP: &str = "an overlay on one with a layer whose files another machine has";
 /// How long the attributes of a file hold.
 const ACTIMEO: Duration = Duration::from_secs(1);
 
@@ -483,18 +483,23 @@ impl Silence {
     }
 }
 
-/// An overlay finds files by numbers that nobody can ask the server for.
+/// The next kernel can have an overlay on files of the server, but none on that.
 fn has_layer() {
-    for directory in ["/tmp/upper", "/tmp/work", "/tmp/over"] {
-        make(directory);
+    for name in ["upper", "work", "over", "deep", "bottom"] {
+        make(&format!("/tmp/{name}"));
     }
     let layers = format!("lowerdir={AT}/many,upperdir=/tmp/upper,workdir=/tmp/work");
     mount("overlay", "/tmp/over", "overlay", 0, &layers);
-    let survey = must(fs::read_to_string(SURVEY), SURVEY);
-    expect(survey.contains(LAYER), true, &survey);
-    must(unmount("/tmp/over", 0), "/tmp/over");
-    let survey = must(fs::read_to_string(SURVEY), SURVEY);
-    expect(survey, String::new(), "what is in the way");
+    let survey = || must(fs::read_to_string(SURVEY), SURVEY);
+    expect(survey(), String::new(), "what is in the way");
+    let layers = "lowerdir=/tmp/over:/tmp/bottom";
+    mount("overlay", "/tmp/deep", "overlay", 0, layers);
+    let told = survey();
+    expect(told.contains(DEEP), true, &told);
+    for directory in ["/tmp/deep", "/tmp/over"] {
+        must(unmount(directory, 0), directory);
+    }
+    expect(survey(), String::new(), "what is in the way");
 }
 
 /// A kernel that reads only the first version of watches is not even loaded,

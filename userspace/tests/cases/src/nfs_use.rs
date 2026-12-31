@@ -96,18 +96,28 @@ pub fn in_pieces(file: &File, size: usize) -> Vec<u8> {
     }
 }
 
-/// A file that is mapped to be written.
+/// A file that is mapped.
 pub struct Mapped {
     start: *mut u8,
     len: usize,
 }
 
 impl Mapped {
+    /// One to be read and written.
     pub fn new(file: &File, len: usize) -> Mapped {
         const PROT_READ_WRITE: u64 = 3;
+        Self::with(PROT_READ_WRITE, file, len)
+    }
+
+    pub fn to_read(file: &File, len: usize) -> Mapped {
+        const PROT_READ: u64 = 1;
+        Self::with(PROT_READ, file, len)
+    }
+
+    fn with(protection: u64, file: &File, len: usize) -> Mapped {
         const MAP_SHARED: u64 = 1;
         let fd = file.as_raw_fd() as u64;
-        let args = [0, len as u64, PROT_READ_WRITE, MAP_SHARED, fd, 0];
+        let args = [0, len as u64, protection, MAP_SHARED, fd, 0];
         let start = must(call(Sys::mmap, args), "mmap") as *mut u8;
         Mapped { start, len }
     }
@@ -115,8 +125,8 @@ impl Mapped {
     pub fn put(&self, at: usize, bytes: &[u8]) {
         assert!(at + bytes.len() <= self.len);
         for (index, &byte) in bytes.iter().enumerate() {
-            // SAFETY: the kernel mapped so many bytes there, and no other
-            // thread uses them.
+            // SAFETY: the kernel mapped so many bytes there to be written, and
+            // no other thread uses them.
             unsafe { self.start.add(at + index).write_volatile(byte) };
         }
     }
@@ -124,7 +134,8 @@ impl Mapped {
     pub fn get(&self, at: usize, bytes: &mut [u8]) {
         assert!(at + bytes.len() <= self.len);
         for (index, byte) in bytes.iter_mut().enumerate() {
-            // SAFETY: as in `put`.
+            // SAFETY: the kernel mapped so many bytes there, and no other
+            // thread uses them.
             *byte = unsafe { self.start.add(at + index).read_volatile() };
         }
     }

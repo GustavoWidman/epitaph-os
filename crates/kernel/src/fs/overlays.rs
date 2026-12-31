@@ -5,19 +5,19 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{any::Any, mem};
 
-use abi::Errno;
+use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{self, KernelFilesystem, OverlayFiles},
     sort_by_key, Record, Why,
 };
-use overlay::{node::Node, Around, Overlay};
+use overlay::{node::Node, Around, Overlay, View};
 use vfs::{
     places::{Held, HeldFiles, Mounts, NO_FILESYSTEM},
-    Dev, FileSystem, Inode, Path,
+    Dev, FileSystem, Inode, OpenFile, Path,
 };
 
-use super::Kernel;
+use super::{fuse::FuseFs, nfs::NfsFs, Kernel};
 use crate::{
     kexec::{
         memory::{list_of, push},
@@ -28,6 +28,22 @@ use crate::{
 
 /// Has the credentials in the record, and says which number they have there.
 pub type Credentials<'a> = dyn FnMut(&Arc<Cred>, &mut Record) -> Result<u32, Errno> + 'a;
+
+/// Whether a server has the files of a layer of `filesystem`.
+pub fn has_served_layer(filesystem: &Arc<dyn FileSystem>) -> bool {
+    let layers = (0..).map_while(|at| filesystem.layer(at));
+    layers.map(Path::filesystem).any(is_served)
+}
+
+fn is_served(filesystem: &Arc<dyn FileSystem>) -> bool {
+    let any: &dyn Any = &**filesystem;
+    any.is::<NfsFs>()
+}
+
+fn is_of_program(filesystem: &Arc<dyn FileSystem>) -> bool {
+    let any: &dyn Any = &**filesystem;
+    any.is::<FuseFs>()
+}
 
 /// The filesystem without layers that has `held`, the pages of the file at
 /// `path`.
@@ -43,20 +59,58 @@ pub fn filesystem_with(path: &Path, held: &Arc<dyn Inode>) -> Arc<dyn FileSystem
     }
 }
 
+/// What keeps the next kernel from having `overlay` while it can have each of
+/// its layers.
+pub fn why_not_left(overlay: &Overlay) -> Option<&'static str> {
+    if overlay
+        .upper()
+        .is_some_and(|upper| is_served(upper.filesystem()))
+    {
+        return Some("an overlay whose upper layer another machine has");
+    }
+    let layers = || overlay.layers().map(Path::filesystem);
+    if layers().any(is_of_program) {
+        return Some("an overlay with a layer whose files a program has");
+    }
+    let is_deep = layers().any(has_served_layer);
+    is_deep.then_some("an overlay on one with a layer whose files another machine has")
+}
+
+/// Has `file`, which goes on with these `flags`, go through what its filesystem
+/// had for it alone: `served` if a server has it open, and what an overlay with
+/// such a layer had.
+pub fn through(file: OpenFile, flags: OpenFlags, served: Option<Arc<dyn Inode>>) -> OpenFile {
+    let real = served.as_ref().or(file.backing());
+    let of_overlay = file.path().zip(real);
+    let of_overlay = of_overlay.and_then(|(path, real)| View::again(path.inode(), flags, real));
+    match of_overlay.or(served) {
+        Some(view) => file.through(view),
+        None => file,
+    }
+}
+
+/// Files of filesystems without layers.
+pub struct Below {
+    /// Those without a name.
+    pub nameless: HeldFiles,
+    /// Those that servers have.
+    pub elsewhere: HeldFiles,
+}
+
 /// Adds `overlays`, each with its number, which rise, to `record`, which has all
-/// mounts. The files that somebody has of them are among the `held`. Returns the
-/// files without a name of all other filesystems, with those that only a file of
-/// an overlay stands for.
+/// mounts. The files that somebody has of them are among the `held`. Returns
+/// those of all other filesystems, with what only a file of an overlay stands
+/// for. `is_served` knows the filesystems of servers by their numbers.
 pub fn leave_all(
     overlays: &[(u32, Arc<Overlay>)],
     held: Held,
+    is_served: impl Fn(u32) -> bool,
     record: &mut Record,
     credentials: &mut Credentials<'_>,
-) -> Result<HeldFiles, Errno> {
+) -> Result<Below, Errno> {
     let Held {
         mut nameless,
-        // Those are in the record already.
-        elsewhere: _,
+        mut elsewhere,
         mut layered,
         in_layers,
     } = held;
@@ -87,14 +141,15 @@ pub fn leave_all(
         let mut needs = |layer: usize, inode: &Arc<dyn Inode>| {
             let below = *filesystems.get(layer).ok_or(Why::Value(NO_FILESYSTEM))?;
             let list = match place_of(below) {
-                Ok(at) => &mut files[at],
-                Err(_) if inode.metadata().nlink == 0 => {
-                    let nameless = push(&mut nameless, (below, inode.clone()));
-                    return nameless.map_err(|_| Why::NoMemory);
+                Ok(at) => {
+                    let added = push(&mut files[at], inode.clone());
+                    return added.map_err(|_| Why::NoMemory);
                 }
+                Err(_) if is_served(below) => &mut elsewhere,
+                Err(_) if inode.metadata().nlink == 0 => &mut nameless,
                 Err(_) => return Ok(()),
             };
-            push(list, inode.clone()).map_err(|_| Why::NoMemory)
+            push(list, (below, inode.clone())).map_err(|_| Why::NoMemory)
         };
         let sections = overlay.leave_files(*number, own.iter(), &mut needs);
         for section in sections.map_err(failed)?.into_iter().rev() {
@@ -107,7 +162,10 @@ pub fn leave_all(
     }
     record.overlay_files.reverse();
     record.overlays.reverse();
-    Ok(nameless)
+    Ok(Below {
+        nameless,
+        elsewhere,
+    })
 }
 
 /// The number of the filesystem that `mount` of `record` shows.
@@ -130,6 +188,8 @@ pub struct Arrived(
 
 struct One {
     number: u32,
+    /// The filesystem of each layer.
+    layers: Vec<u32>,
     left: Option<Left>,
     made: Option<overlay::Arrived>,
 }
@@ -141,7 +201,6 @@ pub struct Left {
     mounter: Arc<Cred>,
     part: parts::Overlay,
     files: Vec<OverlayFiles>,
-    /// The filesystem of each layer.
     layers: Vec<u32>,
 }
 
@@ -162,6 +221,7 @@ impl Arrived {
             let options = String::from_utf8_lossy(&own.options.0);
             let layers = part.layers.iter();
             let layers = layers.map(|layer| filesystem_of(record, layer.mount));
+            let layers: Vec<u32> = layers.collect::<Result<_, _>>()?;
             let left = Left {
                 dev: Dev::decode(own.device),
                 // With a comma before each.
@@ -170,13 +230,14 @@ impl Arrived {
                     false => format!(",{options}"),
                 },
                 mounter: credentials(record, part.mounter)?,
-                layers: layers.collect::<Result<_, _>>()?,
+                layers: layers.clone(),
                 files: core::iter::from_fn(|| files.next_if(|own| own.filesystem == number))
                     .collect(),
                 part,
             };
             let one = One {
                 number,
+                layers,
                 left: Some(left),
                 made: None,
             };
@@ -208,6 +269,13 @@ impl Arrived {
         if let Ok(at) = at {
             self.0[at].made = Some(made);
         }
+    }
+
+    /// Whether the filesystem `number` is an overlay with a layer that is one
+    /// of `those`.
+    pub fn has_layer(&self, number: u32, those: impl Fn(u32) -> bool) -> bool {
+        let own = self.with_number(number);
+        own.is_some_and(|own| own.layers.iter().any(|layer| those(*layer)))
     }
 
     /// The file with this number in the overlay with that one.
