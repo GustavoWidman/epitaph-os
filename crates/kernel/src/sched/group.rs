@@ -15,8 +15,9 @@
 //! mode, its workers and the pollers of its rings, stop between two pieces of
 //! work.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
+    pin::Pin,
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
     time::Duration,
@@ -27,6 +28,7 @@ use cgroup::{
     cpu::{self, Pool, Room, Settings, Share, Slot, Slots, SLICE as PORTION},
     Id,
 };
+use line::{Line, Place as Link};
 
 use super::{
     cputime::Counter,
@@ -78,6 +80,8 @@ struct Part {
     left: AtomicI64,
     /// The pressure of the group and those below it here.
     pressure: Pressure,
+    /// Where it is among those that got time back; see [`Told`].
+    told: Link<Arc<Group>>,
 }
 
 /// The slots of all groups, and those that are free.
@@ -160,6 +164,7 @@ impl Group {
             time: Counter::new(),
             left: AtomicI64::new(0),
             pressure: Pressure::new(),
+            told: Link::new(),
         };
         Arc::new(Group {
             id,
@@ -325,6 +330,11 @@ impl Group {
         }
     }
 
+    fn told(&self, cpu: usize) -> Pin<&Link<Arc<Group>>> {
+        // SAFETY: the parts stay in their box for as long as the group is there.
+        unsafe { Pin::new_unchecked(&self.parts[cpu].told) }
+    }
+
     /// The groups from this one up that have a quota.
     fn limits(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Group>> {
         core::iter::successors(Some(self), |group| group.above.as_ref())
@@ -378,8 +388,19 @@ impl Group {
 }
 
 impl Expiry for Group {
-    /// Lets the tasks go on that stopped, if there is time for them.
     fn expire(self: Arc<Self>, _key: TimerKey) {
+        self.release();
+    }
+}
+
+impl Group {
+    /// [`Group::release`] for this group and all above it that have a quota.
+    pub(super) fn release_all(self: &Arc<Self>) {
+        self.limits().for_each(Group::release);
+    }
+
+    /// Lets the tasks go on that stopped, if there is time for them.
+    fn release(self: &Arc<Self>) {
         let again = {
             let mut budget = self.budget.lock();
             let now = time::now().as_nanos();
@@ -400,7 +421,7 @@ impl Expiry for Group {
         };
         match again {
             Some(end) => {
-                timer::arm(Instant::from_nanos(end), self);
+                timer::arm(Instant::from_nanos(end), self.clone());
             }
             None => {
                 self.stopped.wake_all();
@@ -440,27 +461,66 @@ fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
     place?.weighed.as_ref()
 }
 
-/// Groups that got time back which another CPU waits for.
+/// A group that got time back which another CPU waits for, or is below one that
+/// did.
 #[derive(Default)]
 #[must_use]
-pub(super) struct Starving(Vec<Arc<Group>>);
+pub(super) struct Starving(Option<Arc<Group>>);
 
 impl Starving {
-    /// Has the calling CPU, whose scheduler `sched` is, see to them once the
+    /// Has the calling CPU, whose scheduler `sched` is, see to it once the
     /// caller has set the timer.
     pub(super) fn tell(self, sched: &mut CpuSched, now: Instant) {
-        for group in self.0 {
-            sched.insert_timer(now, group);
+        if let Some(group) = self.0 {
+            sched.starving.add(sched.id, group, now);
         }
     }
 
     /// [`Starving::tell`] for a caller that has no scheduler's lock.
     pub(super) fn tell_here(self) {
-        if !self.0.is_empty() {
+        if self.0.is_some() {
             let mut sched = percpu::this().sched.lock();
             self.tell(&mut sched, time::now());
             let_go(sched);
         }
+    }
+}
+
+/// The groups of [`Starving`] that a CPU was told of and has not seen to.
+pub(super) struct Told {
+    groups: Line<Arc<Group>>,
+    since: Instant,
+}
+
+impl Told {
+    pub(super) const fn new() -> Told {
+        Told {
+            groups: Line::new(),
+            since: Instant::from_nanos(0),
+        }
+    }
+
+    /// Adds `group` for `cpu`, whose groups these are.
+    fn add(&mut self, cpu: usize, group: Arc<Group>, now: Instant) {
+        if self.groups.is_empty() {
+            self.since = now;
+        }
+        let member = group.clone();
+        let link = group.told(cpu);
+        // Only this CPU's line takes it.
+        if link.is_free() {
+            self.groups.push(link, member);
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<Arc<Group>> {
+        self.groups.take_first()
+    }
+
+    /// Since when a group waits here, if one does.
+    #[inline]
+    pub(super) fn since(&self) -> Option<Instant> {
+        (!self.groups.is_empty()).then_some(self.since)
     }
 }
 
@@ -548,11 +608,9 @@ impl CpuSched {
         task.in_place(|place| {
             let limits = weighed(place).into_iter().flat_map(Group::limits);
             let left = limits.filter(|group| self.queue.count(group) == 0);
-            Starving(
-                left.filter(|group| group.give_back(self.id))
-                    .cloned()
-                    .collect(),
-            )
+            let mut starving = false;
+            left.for_each(|group| starving |= group.give_back(self.id));
+            Starving(weighed(place).filter(|_| starving).cloned())
         })
     }
 

@@ -112,6 +112,8 @@ pub(crate) struct CpuSched {
     /// By when each has to be up, with the time from which it may be.
     sleepers: Sleepers<Task>,
     timers: timer::Timers,
+    /// Groups that got time back which another CPU waits for.
+    starving: group::Told,
     /// When this CPU switched to the current task from another.
     began: Instant,
     /// When the current task's slice ends. It matters only while another
@@ -158,6 +160,7 @@ impl CpuSched {
             // SAFETY: a CPU has one scheduler, and no other has its number.
             sleepers: unsafe { Sleepers::new(id) },
             timers: timer::Timers::new(),
+            starving: group::Told::new(),
             began: Instant::from_nanos(0),
             slice_end: None,
             idle: None,
@@ -226,6 +229,7 @@ impl CpuSched {
             slice,
             sleeper.map(|due| due.by),
             self.timers.next(),
+            self.starving.since(),
             self.tick,
             self.runs_out,
             profile::next_sample(),
@@ -938,8 +942,9 @@ pub(crate) mod pause {
     }
 }
 
-/// The timer interrupt: wakes due sleepers, runs due timers, ends the
-/// slice, ticks, rearms. `user` says whether it came in user mode.
+/// The timer interrupt: sees to groups that got time back, runs due timers,
+/// wakes due sleepers, ends the slice, ticks, rearms. `user` says whether it
+/// came in user mode.
 pub(crate) fn on_timer_interrupt(user: bool) {
     let cpu = percpu::this();
     let now = time::now();
