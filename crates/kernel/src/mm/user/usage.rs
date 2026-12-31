@@ -409,9 +409,11 @@ fn swapped_entry(entry: ::swap::Entry, shows_where: bool) -> u64 {
     page_map::SWAPPED | place
 }
 
-/// How many mappings have the page of memory in `frame`.
+/// How many mappings have the page of memory in `frame`. Who reads it for a
+/// pipe has none.
 fn mappings(frame: PhysAddr, kind: Option<Kind>) -> u64 {
-    let owners = u64::from(frame::page_info(frame).refcount());
+    let page = frame::page_info(frame);
+    let owners = u64::from(page.refcount().saturating_sub(page.lends()));
     // One owner of a page of an object is the object.
     let mappings = match kind {
         Some(Kind::Private) => owners,
