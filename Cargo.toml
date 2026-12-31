@@ -81,6 +81,7 @@ members = [
   "crates/wireguard",
   "crates/xtask",
   "crates/zram",
+  "crates/zstd",
   "userspace/cairn",
   "userspace/epitaph",
   "userspace/journal",

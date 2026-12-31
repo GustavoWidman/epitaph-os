@@ -2933,3 +2933,7 @@ version = "0.0.0"
 dependencies = [
  "lz4_flex",
 ]
+
+[[package]]
+name = "zstd"
+version = "0.0.0"
