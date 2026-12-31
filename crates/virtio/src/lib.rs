@@ -399,15 +399,31 @@ impl SplitQueue {
     /// whether chains are already waiting, which the device may not
     /// interrupt for: the caller then polls again.
     pub fn enable_interrupts(&mut self) -> bool {
+        self.interrupt_after(0)
+    }
+
+    /// Asks the device to interrupt once it has used three quarters of the
+    /// chains that it has, for who has enough to do then and nothing before.
+    /// Returns whether it has used that many already, for which it may not
+    /// interrupt. Without the event index it interrupts for each chain.
+    pub fn enable_late_interrupts(&mut self) -> bool {
+        let outstanding = self.avail_idx.wrapping_sub(self.last_used);
+        self.interrupt_after((u32::from(outstanding) * 3 / 4) as u16)
+    }
+
+    /// Asks for an interrupt for the chain after the next `chains`. Returns
+    /// whether that one is used already.
+    fn interrupt_after(&mut self, chains: u16) -> bool {
         if self.event_index {
             let slot = 2 + usize::from(self.size);
             self.available_field(slot)
-                .store(self.last_used, Ordering::Relaxed);
+                .store(self.last_used.wrapping_add(chains), Ordering::Relaxed);
         } else {
             self.available_field(0).store(0, Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
-        self.used_u16(2).load(Ordering::Relaxed) != self.last_used
+        let used = self.used_u16(2).load(Ordering::Relaxed);
+        used.wrapping_sub(self.last_used) > chains
     }
 
     /// Asks the device not to interrupt. Without the event index this is a

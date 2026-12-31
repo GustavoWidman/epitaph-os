@@ -107,10 +107,15 @@ impl Device {
 
     /// Serves every published request; returns how many.
     fn serve(&mut self) -> usize {
+        self.serve_some(usize::MAX)
+    }
+
+    /// Serves up to `most` of the published requests; returns how many.
+    fn serve_some(&mut self, most: usize) -> usize {
         let avail_idx = self.avail(1);
         let mut served = 0;
         let old_used = self.used_idx;
-        while self.last_avail != avail_idx {
+        while self.last_avail != avail_idx && served < most {
             let head = self.avail(2 + usize::from(self.last_avail % self.size));
             self.last_avail = self.last_avail.wrapping_add(1);
             let written = self.answer(head);
@@ -366,6 +371,42 @@ fn interrupts_follow_the_drivers_wish() {
         queue.publish();
         device.serve();
         assert_eq!(device.interrupts, 2);
+    }
+}
+
+#[test]
+fn late_interrupts_come_after_most_of_what_was_sent() {
+    // Around the end of the index, too.
+    for (before, event_index) in [(0, false), (0, true), (0xfffd, true)] {
+        let (mut device, mut queue) = Device::new(8, event_index);
+        let data = [0u8; 1];
+        let serve = |queue: &mut SplitQueue, count: usize| {
+            (0..count).for_each(|_| {
+                queue.add(&[read(&data)]).unwrap();
+            });
+        };
+        for _ in 0..before {
+            serve(&mut queue, 1);
+            queue.publish();
+            device.serve();
+            queue.pop_used().unwrap();
+        }
+        serve(&mut queue, 8);
+        queue.publish();
+        assert!(!queue.enable_late_interrupts());
+        device.interrupts = 0;
+        assert_eq!(device.serve_some(6), 6);
+        assert_eq!(device.interrupts, usize::from(!event_index));
+        device.serve_some(1);
+        assert_eq!(device.interrupts, 1 + usize::from(!event_index));
+        // Seven are used and not taken off: the driver has to look itself.
+        assert!(queue.enable_late_interrupts());
+        while queue.pop_used().is_some() {}
+        // The last one is the first of which it hears.
+        assert!(!queue.enable_late_interrupts());
+        device.interrupts = 0;
+        device.serve_some(1);
+        assert_eq!(device.interrupts, 1);
     }
 }
 
