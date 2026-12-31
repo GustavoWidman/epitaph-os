@@ -40,7 +40,7 @@ use vfs::{
 use crate::{
     fs::text::Place,
     process::{
-        self, current,
+        self,
         signal::{self, Restart},
     },
     procfs::Piece,
@@ -96,10 +96,10 @@ impl Waiter {
 }
 
 impl Waiter {
-    fn for_lock(lock: &Lock<Owner>) -> Arc<Waiter> {
+    fn for_lock(lock: &Lock<Owner>, thread: i32) -> Arc<Waiter> {
         Arc::new(Waiter {
             owner: lock.owner.address,
-            thread: current().thread().tid(),
+            thread,
             called: WaitQueue::new(),
         })
     }
@@ -229,10 +229,10 @@ impl Owner {
         }
     }
 
-    fn table(table: &FdTable) -> Self {
+    fn table(table: &FdTable, pid: i32) -> Self {
         Self {
             address: (&raw const *table).addr(),
-            pid: current().thread().process().pid(),
+            pid,
             taker: -1,
         }
     }
@@ -241,6 +241,24 @@ impl Owner {
     /// process that has a description open may let go of its locks.
     fn is_process(self) -> bool {
         self.pid != -1
+    }
+}
+
+/// Who asks for a lock.
+#[derive(Clone, Copy)]
+struct Taker {
+    /// The process, or -1 for the kernel itself.
+    pid: i32,
+    thread: i32,
+}
+
+impl Taker {
+    fn current() -> Self {
+        let task = sched::current();
+        let (pid, thread) = task
+            .user()
+            .map_or((-1, 0), |thread| (thread.process().pid(), thread.tid()));
+        Self { pid, thread }
     }
 }
 
@@ -318,25 +336,24 @@ impl Entry {
     }
 
     /// Takes `lock`, at the `server` too if it has one. While another is in its
-    /// way, fails with `EAGAIN`, or waits: until a signal comes, or not at all if
-    /// the one in the way waits for the caller already, which is `EDEADLK`.
+    /// way, fails with `EAGAIN`, or has the `waiting` thread wait: until a signal
+    /// comes, or not at all if the one in the way waits for the caller already,
+    /// which is `EDEADLK`.
     fn lock(
         &self,
         space: Space,
         lock: Lock<Owner>,
-        wait: bool,
+        waiting: Option<i32>,
         server: Option<&Arc<dyn Inode>>,
     ) -> Result<(), Errno> {
         if let Some(server) = server {
-            return self.lock_shared(space, lock, wait, server);
+            return self.lock_shared(space, lock, waiting, server);
         }
         if self.locks().state.lock().table(space).take(lock).is_ok() {
             return Ok(());
         }
-        if !wait {
-            return Err(Errno::EAGAIN);
-        }
-        let waiter = Waiter::for_lock(&lock);
+        let thread = waiting.ok_or(Errno::EAGAIN)?;
+        let waiter = Waiter::for_lock(&lock, thread);
         let outcome = self.wait(space, &lock, &waiter, |table| {
             // Whoever it is in the way of waits for it already.
             table.take(lock).map(|()| _ = table.leave(&waiter))
@@ -351,7 +368,7 @@ impl Entry {
         &self,
         space: Space,
         lock: Lock<Owner>,
-        wait: bool,
+        waiting: Option<i32>,
         server: &Arc<dyn Inode>,
     ) -> Result<(), Errno> {
         let Lock { owner, kind, span } = lock;
@@ -360,11 +377,11 @@ impl Entry {
             Some(other) => Err(other.owner),
             None => Ok(()),
         };
-        if !wait {
+        let Some(thread) = waiting else {
             is_free(self.locks().state.lock().table(space)).map_err(|_| Errno::EAGAIN)?;
             return server.share_lock(&shared.request(), None, &shared);
-        }
-        let waiter = Waiter::for_lock(&lock);
+        };
+        let waiter = Waiter::for_lock(&lock, thread);
         let mut pause = Duration::ZERO;
         let outcome = loop {
             let waited = self.wait(space, &lock, &waiter, is_free);
@@ -638,10 +655,9 @@ fn ask(keeper: &Arc<dyn Inode>, lock: &LockRequest, waits: bool) -> Result<(), E
 /// taken, as on Linux, so a conversion that fails loses it.
 pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
     // The kernel's own tests lock files from a kernel thread.
-    let taker = sched::current();
-    let taker = taker.user().map_or(-1, |thread| thread.process().pid());
+    let taker = Taker::current();
     let owner = Owner {
-        taker,
+        taker: taker.pid,
         ..Owner::description(file)
     };
     let wait = operation & FlockOp::LOCK_NB.0 == 0;
@@ -688,7 +704,8 @@ pub fn flock(file: &OpenFile, operation: u32) -> Result<u64, Errno> {
         kind,
         span: Span::FILE,
     };
-    entry.lock(Space::Whole, lock, wait, server)?;
+    let waiting = wait.then_some(taker.thread);
+    entry.lock(Space::Whole, lock, waiting, server)?;
     Ok(0)
 }
 
@@ -709,9 +726,10 @@ pub fn fcntl(
     if of_description && flock.l_pid != 0 {
         return Err(Errno::EINVAL);
     }
+    let taker = Taker::current();
     let owner = match of_description {
         true => Owner::description(&file),
-        false => Owner::table(files),
+        false => Owner::table(files, taker.pid),
     };
     let kind = match LockType(flock.l_type) {
         LockType::F_RDLCK => Some(LockKind::Shared),
@@ -796,7 +814,9 @@ pub fn fcntl(
         false => crate::fs::watch_closes(files),
     }
     let entry = Entry::of(&file)?;
-    let taken = entry.lock(Space::Records, Lock { owner, kind, span }, wait, server);
+    let waiting = wait.then_some(taker.thread);
+    let lock = Lock { owner, kind, span };
+    let taken = entry.lock(Space::Records, lock, waiting, server);
     if of_description || still_open() {
         return taken.map(|()| None);
     }
