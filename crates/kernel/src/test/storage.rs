@@ -83,6 +83,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_read_write", ext4_read_write),
     ("ext4_commit_under_way", ext4_commit_under_way),
     ("ext4_sync_beside_commits", ext4_sync_beside_commits),
+    ("ext4_sync_finds_each_write", ext4_sync_finds_each_write),
     ("ext4_syncs_in_one_step", ext4_syncs_in_one_step),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_inodes_that_could_go", ext4_inodes_that_could_go),
@@ -1314,6 +1315,55 @@ fn ext4_stores_beside_writeback() -> TestResult {
     file.unmap_writable();
     check(!early, "pages on their way to the disk took stores ahead")?;
     check(after, "pages that the disk has did not get ready")
+}
+
+/// A sync of the filesystem has the disk take what was written before it, to
+/// a file whose writeback has ended, to one that is still to be written back,
+/// and to one that another caller syncs at the time.
+fn ext4_sync_finds_each_write() -> TestResult {
+    let (device, ram) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, b"ram".to_vec(), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let file = fs
+        .root()
+        .create(b"file", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    let write = |byte: u8| {
+        file.write_at(vfs::WriteAt::Offset(0), &[byte; PAGE_SIZE])
+            .map(drop)
+            .map_err(|_| "writing failed")
+    };
+    let sync = || fs.sync().map_err(|_| "sync failed");
+    write(255)?;
+    sync()?;
+    let at = data_offset(&ram.bytes.lock(), b"file", 0)?;
+    let has = |byte: u8, what| check(ram.bytes.lock()[at] == byte, what);
+    has(255, "the disk does not have the first write")?;
+
+    file.fsync(false).map_err(|_| "fsync failed")?;
+    write(1)?;
+    write(2)?;
+    sync()?;
+    has(2, "a sync left out a file that was written back before")?;
+
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (join, other, ends) = (Join::new(), file.clone(), is_over.clone());
+    join.spawn(move || {
+        while !ends.load(Ordering::Relaxed) {
+            other.fsync(true).map_err(|_| "fdatasync failed")?;
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    })?;
+    let written = (0..rounds_of_race(20_000)).try_for_each(|round| {
+        let byte = round as u8;
+        write(byte)?;
+        sync()?;
+        has(byte, "a sync left out a file that another caller syncs")
+    });
+    is_over.store(true, Ordering::Relaxed);
+    join.wait(1)?;
+    written
 }
 
 /// Whether the first `len` bytes of `file` have no hole.
