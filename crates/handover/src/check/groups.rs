@@ -5,8 +5,8 @@ use super::{each, files::is_node, find, list_of, namespaces, rising, Checked};
 use crate::{
     order::sort_by_key,
     parts::{
-        Group, GroupFile, GroupInode, GroupPressure, Kind, Life, Payer, Payers, PressureTrigger,
-        Process,
+        Group, GroupControllers, GroupDisks, GroupFile, GroupInode, GroupPressure, Kind, Life,
+        Payer, Payers, PressureTrigger, Process,
     },
     section::Section,
     Error, Record, Why,
@@ -35,6 +35,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
     if !record.group_files.is_sorted_by(rise) {
         return Err(Why::Value("files out of order").of(GroupFile::NAME));
     }
+    rising(&record.group_disks, |own| own.group)?;
+    each(&record.group_disks, |own| check_disks(record, own))?;
     let payers = || record.payers.iter().flat_map(|some| &some.payers);
     if !payers().is_sorted_by(|one, next| one.frame < next.frame) {
         return Err(Why::Value("frames out of order").of(Payers::NAME));
@@ -117,6 +119,24 @@ fn check_group(record: &Record, group: &Group) -> Checked {
     match above.controllers.contains(group.controllers) {
         true => Ok(()),
         false => Err("a controller that the one above does not give"),
+    }
+}
+
+fn check_disks(record: &Record, own: &GroupDisks) -> Checked {
+    let group = named(record, own.group)?;
+    let counts = |above: &Group| above.controllers.contains(GroupControllers::IO);
+    if group.is_removed || !named(record, group.above).is_ok_and(counts) {
+        return Err("a group whose requests nobody counts");
+    }
+    let mut weights = own.disks.iter().filter_map(|disk| disk.weight);
+    if !weights.all(|weight| GroupDisks::WEIGHTS.contains(&weight))
+        || !GroupDisks::WEIGHTS.contains(&own.weight)
+    {
+        return Err("no such weight");
+    }
+    match own.disks.is_sorted_by(|one, next| one.device < next.device) {
+        true => Ok(()),
+        false => Err("disks out of order"),
     }
 }
 

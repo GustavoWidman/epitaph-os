@@ -1692,7 +1692,9 @@ fn control_group() -> Group {
             ..group_inode(0o555)
         },
         owner: [0, 0],
-        controllers: GroupControllers::MEMORY.with(GroupControllers::PIDS),
+        controllers: GroupControllers::MEMORY
+            .with(GroupControllers::PIDS)
+            .with(GroupControllers::IO),
         most_levels: None,
         most_groups: None,
         is_to_freeze: false,
@@ -1830,6 +1832,28 @@ fn control_groups() -> Vec<Group> {
         ..control_group()
     };
     vec![control_group(), set, inside(9, true), inside(10, false)]
+}
+
+/// Those of the group 7, which has a weight for one of two disks.
+fn group_disks() -> GroupDisks {
+    GroupDisks {
+        group: 7,
+        weight: 250,
+        disks: vec![
+            GroupDisk {
+                device: 0x800,
+                weight: Some(10_000),
+                bytes: [4096, 12_288, 0],
+                requests: [1, 2, 0],
+            },
+            GroupDisk {
+                device: 0xfd01,
+                weight: None,
+                bytes: [0, 0, 1 << 20],
+                requests: [0, 0, 1],
+            },
+        ],
+    }
 }
 
 /// One of each kind, with two entries each.
@@ -2792,6 +2816,7 @@ fn machine_and_program() -> Record {
         virtual_consoles: virtual_consoles(),
         groups: Some(Groups { last: 11 }),
         control_groups: control_groups(),
+        group_disks: vec![group_disks()],
         group_files: vec![GroupFile {
             group: 7,
             name: bytes(b"cgroup.procs"),

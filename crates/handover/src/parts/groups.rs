@@ -2,6 +2,7 @@
 //! says the process.
 
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use super::{Attribute, Owned};
 use crate::{
@@ -42,6 +43,26 @@ fields! {
         pub processes: GroupProcesses,
         /// None if the kernel measures none.
         pub pressure: Option<GroupPressure>,
+    }
+
+    /// What a group sent to disks, and what it is to have of them. There is none
+    /// for one that sent nothing and has the weights of a new group.
+    pub struct GroupDisks {
+        pub group: u64,
+        /// `io.weight` for the disks that have none of their own.
+        pub weight: u32,
+        /// In the order of their numbers.
+        pub disks: Vec<GroupDisk>,
+    }
+
+    pub struct GroupDisk {
+        /// The number of the block device, which is all of a disk.
+        pub device: u64,
+        pub weight: Option<u32>,
+        /// What was read, written and discarded for the group, and for those that
+        /// were below it and are gone.
+        pub bytes: [u64; 3],
+        pub requests: [u64; 3],
     }
 
     /// What programs may change of a file of `cgroup2`.
@@ -232,6 +253,19 @@ bits! {
 impl Group {
     /// The number of the one that all others are below.
     pub const ROOT: u64 = 1;
+
+    pub(super) fn needs_version(&self) -> u16 {
+        // Kernels that read no more than version 1 have no such controller.
+        match self.controllers.contains(GroupControllers::IO) {
+            true => 2,
+            false => 1,
+        }
+    }
+}
+
+impl GroupDisks {
+    /// The least and the most that a weight may be.
+    pub const WEIGHTS: RangeInclusive<u32> = 1..=10_000;
 }
 
 impl GroupPressure {

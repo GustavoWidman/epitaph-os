@@ -232,6 +232,7 @@ impl Record {
             && self.groups.is_none()
             && self.control_groups.is_empty()
             && self.group_files.is_empty()
+            && self.group_disks.is_empty()
             && self.payers.is_empty()
             && self.group_openings.is_empty()
             && self.bpf_numbers.is_none()

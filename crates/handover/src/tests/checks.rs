@@ -2,7 +2,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 use std::time::{Duration, Instant};
 
 use super::{parse, read, sample, written as bytes_of, Whole};
-use crate::{parts::*, Bytes, Record};
+use crate::{parts::*, section::Section, Bytes, Record};
 
 /// What the checks say of a record after `change`.
 fn after(change: impl FnOnce(&mut Record)) -> alloc::string::String {
@@ -211,7 +211,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 67] = [
+    let of_a_program: [fn(&mut Record); 68] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -239,6 +239,7 @@ fn files_go_on_without_a_program() {
         |record| record.groups = sample::x86().groups,
         |record| record.control_groups = sample::x86().control_groups,
         |record| record.group_files = sample::x86().group_files,
+        |record| record.group_disks = sample::x86().group_disks,
         |record| record.payers = sample::x86().payers,
         |record| record.swapped_pages = sample::x86().swapped_pages,
         |record| record.group_openings = sample::x86().group_openings,
@@ -2887,6 +2888,54 @@ fn control_groups_make_a_tree() {
 }
 
 #[test]
+fn only_a_group_that_is_counted_has_disks() {
+    fn disks(record: &mut Record) -> &mut GroupDisks {
+        &mut record.group_disks[0]
+    }
+    const NOT_COUNTED: &str = "disks of a control group: a group whose requests nobody counts";
+    const WEIGHT: &str = "disks of a control group: no such weight";
+    let cases: [(&str, Damage); 11] = [
+        ("disks of a control group: numbers out of order", |record| {
+            let twice = disks(record).clone();
+            record.group_disks.push(twice)
+        }),
+        (
+            "disks of a control group: no such control group",
+            |record| disks(record).group = 8,
+        ),
+        (NOT_COUNTED, |record| disks(record).group = Group::ROOT),
+        (NOT_COUNTED, |record| disks(record).group = 10),
+        (NOT_COUNTED, |record| {
+            let all = GroupControllers::MEMORY.with(GroupControllers::PIDS);
+            record.control_groups[0].controllers = all
+        }),
+        (WEIGHT, |record| disks(record).weight = 0),
+        (WEIGHT, |record| disks(record).weight = 10_001),
+        (WEIGHT, |record| disks(record).disks[0].weight = Some(0)),
+        ("disks of a control group: disks out of order", |record| {
+            disks(record).disks.swap(0, 1)
+        }),
+        ("disks of a control group: disks out of order", |record| {
+            disks(record).disks[0].device = 0xfd01
+        }),
+        ("fits", |record| disks(record).disks.clear()),
+    ];
+    for (at, (wanted, change)) in cases.into_iter().enumerate() {
+        assert_eq!(after(change), wanted, "{at}");
+    }
+}
+
+/// A kernel that reads version 1 has no `io` controller, and goes on with groups
+/// that do not use it.
+#[test]
+fn only_a_group_with_io_needs_version_2() {
+    let mut group = sample::x86().control_groups.remove(0);
+    assert_eq!(group.version(), 2);
+    group.controllers = GroupControllers::MEMORY;
+    assert_eq!(group.version(), 1);
+}
+
+#[test]
 fn who_is_in_a_control_group_names_one() {
     let cases: [(&str, Damage); 20] = [
         ("process: no such control group", |record| {
@@ -2982,6 +3031,7 @@ fn who_is_in_a_control_group_names_one() {
         record.groups = None;
         record.control_groups.clear();
         record.group_files.clear();
+        record.group_disks.clear();
         record.payers.clear();
         for part in &mut record.swapped_pages {
             part.runs.iter_mut().for_each(|run| run.group = 0);

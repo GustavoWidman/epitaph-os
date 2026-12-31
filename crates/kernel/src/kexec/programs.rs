@@ -223,6 +223,9 @@ const COSTS: Costs = Costs {
     // Its directory, its account, its pressure and its place in the tree, with
     // what it has for each CPU.
     control_group: 4096 + GROUP_ON_CPU,
+    // Its place in the table of a CPU, which may be twice as long as it has to
+    // be and comes beside the one before, and that in the list of the weights.
+    group_disk: 4 * size_of::<::cgroup::io::Place>() as u64 + 32,
     // Its place in the list, which may be twice as long.
     payer: 2 * size_of::<Payer>() as u64,
     // Its file, the pages of its header that are read, and what is held.
