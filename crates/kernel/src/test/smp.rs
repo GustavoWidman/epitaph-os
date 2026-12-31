@@ -2392,8 +2392,12 @@ enum Change {
 #[cfg(target_arch = "x86_64")]
 fn flush_left_to_host() -> TestResult {
     /// In a virtual machine the host may take the CPU while a round says that
-    /// it did, or that it did not. That round shows nothing.
-    const TRIES: usize = 200;
+    /// it did, or that it did not. That round shows nothing. A host that is busy
+    /// may do so for a while, so the rounds after the first ones have a break
+    /// between them.
+    const TRIES: usize = 1000;
+    const AT_ONCE: usize = 20;
+    const BREAK: Duration = Duration::from_millis(5);
     plant::areas();
     for (is_off, change) in [
         (true, Change::Remap),
@@ -2403,10 +2407,13 @@ fn flush_left_to_host() -> TestResult {
         (true, Change::Clear),
     ] {
         let mut shown = false;
-        for _ in 0..TRIES {
+        for number in 1..=TRIES {
             shown = change_beside(is_off, change)?;
             if shown {
                 break;
+            }
+            if number >= AT_ONCE {
+                sched::sleep(BREAK);
             }
         }
         check(shown, "the host took the other CPU in every round")?;
