@@ -1372,22 +1372,23 @@ impl<'a> Queue<'a> {
             if !self.answers.is_empty() {
                 self.answer(config.get_or_insert_with(|| self.net.config()));
             }
-            let Some(mut entry) = self.entries.pop_front() else {
-                break;
-            };
+            // It stays where it is while the packet leaves, as a copy would take
+            // as much of the stack again.
+            let mut entry = self.entries.pop_front();
             let (packet, sender) = match entry {
-                Entry::Send(ref mut packet, ref sender) => (packet, sender),
-                Entry::Pass(turn) => {
+                Some(Entry::Send(ref mut packet, ref sender)) => (packet, sender),
+                Some(Entry::Pass(turn)) => {
                     turn.pass(&mut self);
                     continue;
                 }
-                Entry::GoOn(waiting, decision) => {
+                Some(Entry::GoOn(waiting, decision)) => {
                     let config = config.get_or_insert_with(|| self.net.config());
                     irq::with_room(|| {
-                        netfilter::queue::go_on(config, *waiting, decision, &mut self);
+                        netfilter::queue::go_on(config, waiting, decision, &mut self);
                     });
                     continue;
                 }
+                None => break,
             };
             let config = config.get_or_insert_with(|| self.net.config());
             // An acknowledgement gives the other end nothing to do.
@@ -1659,7 +1660,7 @@ fn output_filtered(
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
-    match ip::parse(mem::take(packet)) {
+    match ip::parse(packet.take()) {
         Ok(mut datagram) => send_filtered(config, &mut datagram, sender, path, meta, None, out),
         Err(_) => true,
     }
@@ -1936,7 +1937,7 @@ fn schedule_loopback(lo: &Link, packet: &mut Packet, local: bool, direct: bool, 
     netdev::qdisc::send(
         &lo.interface,
         netdev::qdisc::Outgoing {
-            frame: netdev::Frame::new(header, mem::take(packet)),
+            frame: netdev::Frame::new(header, packet.take()),
             local: Some(context),
         },
     );
@@ -1997,7 +1998,7 @@ fn loopback_input(
     };
     // What comes of a packet at its socket would stand on top of the call
     // that sent it.
-    irq::with_room(|| input(config, mem::take(packet), entrance, meta, out));
+    irq::with_room(|| input(config, packet.take(), entrance, meta, out));
 }
 
 /// How a packet comes in.

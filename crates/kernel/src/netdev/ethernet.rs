@@ -15,7 +15,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::Ordering,
     time::Duration,
@@ -215,14 +214,14 @@ fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
 
 /// Sends a frame `sender` made, as it is, over `link`: on `lo`, straight
 /// back in.
-pub fn send_frame(config: &config::Config, link: &Link, frame: Frame, sender: &PacketSocket) {
+pub fn send_frame(config: &config::Config, link: &Link, mut frame: Frame, sender: &PacketSocket) {
     let interface = &link.interface;
     match interface.kind {
-        Kind::Ethernet | Kind::Bare => transmit(interface, frame, Some(sender)),
+        Kind::Ethernet | Kind::Bare => transmit(interface, &mut frame, Some(sender)),
         Kind::Loopback => {
             packet::tap_from(Some(sender), interface, &frame);
             if interface.traffic.active() {
-                return schedule(interface, frame);
+                return schedule(interface, &mut frame);
             }
             interface.count(Count::Received(frame.packet.len()));
             input(config, link, frame, false);
@@ -279,19 +278,22 @@ pub fn send(interface: &Interface, dst: Mac, mut packet: Packet) {
 /// the packet.
 pub fn send_marked(interface: &Interface, dst: Mac, packet: &mut Packet, mark: u32) {
     let header = Header::new(dst, interface.mac, ethertype_of(packet));
-    let mut frame = Frame::new(header, mem::take(packet));
+    let mut frame = Frame::new(header, packet.take());
     if mark != 0 {
         frame.set_mark(mark, &interface.net);
     }
-    transmit(interface, frame, None);
+    transmit(interface, &mut frame, None);
 }
 
 /// Hands `frame` to the device of `interface`, with what the device cannot
 /// do for it done: a super-segment cut, a missing checksum computed. The
 /// packet sockets see it, except `sender`, who made it.
-pub fn transmit(interface: &Interface, mut frame: Frame, sender: Option<&PacketSocket>) {
+///
+/// It takes the frame out of where it is only for the device: each copy of the
+/// few hundred bytes would be on the stack for as long as the device sends.
+pub fn transmit(interface: &Interface, frame: &mut Frame, sender: Option<&PacketSocket>) {
     frame.enter(&interface.net);
-    if !filter::outgoing(interface, &mut frame) {
+    if !filter::outgoing(interface, frame) {
         return;
     }
     let Some(device) = interface.device().map(Arc::as_ref) else {
@@ -305,25 +307,33 @@ pub fn transmit(interface: &Interface, mut frame: Frame, sender: Option<&PacketS
         offloads.tunnel = false;
     }
     let fits = offloads.long || frame.packet.payload.pieces().len() <= PIECES;
-    let whole = !has_to_sum(&frame.packet, offloads) && cut(&frame, offloads).is_none();
-    if fits && (whole || frame.packet.checksum != Checksum::Missing) {
-        return hand_over(interface, device, frame, sender);
+    let whole = !has_to_sum(&frame.packet, offloads) && cut(frame, offloads).is_none();
+    if !fits || !whole && frame.packet.checksum == Checksum::Missing {
+        // This is over before the frame goes on, which may take much stack.
+        match finish_whole(frame, offloads) {
+            Ok(None) => {}
+            Ok(Some(packets)) => {
+                return transmit_each(interface, device, frame, packets, offloads, sender);
+            }
+            Err(_) => return interface.count(Count::SendError),
+        }
     }
-    finish_and_transmit(interface, device, frame, offloads, sender);
+    hand_over(interface, device, frame, sender);
 }
 
-/// The rest of [`transmit`] for a frame that `device` does not take as it is.
-/// It is never inlined, as most frames need none of its stack.
+/// The end of [`transmit`] for a frame that is cut into `packets`. It is never
+/// inlined, as most frames need none of its stack.
 #[inline(never)]
-fn finish_and_transmit(
+fn transmit_each(
     interface: &Interface,
     device: &dyn Device,
-    frame: Frame,
+    frame: &mut Frame,
+    packets: Vec<Packet>,
     offloads: Offloads,
     sender: Option<&PacketSocket>,
 ) {
-    let mut send = |frame| hand_over(interface, device, frame, sender);
-    if finish(frame, offloads, &mut send).is_err() {
+    let mut send = |mut frame| hand_over(interface, device, &mut frame, sender);
+    if finish_each(frame, packets, offloads, &mut send).is_err() {
         interface.count(Count::SendError);
     }
 }
@@ -334,20 +344,21 @@ fn finish_and_transmit(
 fn hand_over(
     interface: &Interface,
     device: &dyn Device,
-    frame: Frame,
+    frame: &mut Frame,
     sender: Option<&PacketSocket>,
 ) {
-    packet::tap_from(sender, interface, &frame);
+    packet::tap_from(sender, interface, frame);
     if interface.traffic.active() {
         return schedule(interface, frame);
     }
-    interface.count_frame(Count::Sent(interface.length_of(&frame)));
-    device.transmit(frame);
+    interface.count_frame(Count::Sent(interface.length_of(frame)));
+    device.transmit(frame.take());
 }
 
 /// Has the discipline of `interface` say when `frame` leaves.
 #[inline(never)]
-fn schedule(interface: &Interface, frame: Frame) {
+fn schedule(interface: &Interface, frame: &mut Frame) {
+    let frame = frame.take();
     super::qdisc::send(interface, super::qdisc::Outgoing { frame, local: None });
 }
 
@@ -359,25 +370,34 @@ pub fn finish(
     offloads: Offloads,
     send: &mut impl FnMut(Frame),
 ) -> Result<(), Malformed> {
+    match finish_whole(&mut frame, offloads)? {
+        Some(packets) => finish_each(&mut frame, packets, offloads, send),
+        None => {
+            send(frame);
+            Ok(())
+        }
+    }
+}
+
+/// [`finish`] for a frame that stays whole, but for sending it. Otherwise it
+/// returns the packets that `frame` is cut into.
+#[inline(never)]
+fn finish_whole(frame: &mut Frame, offloads: Offloads) -> Result<Option<Vec<Packet>>, Malformed> {
     let pieces = frame.packet.payload.pieces().len();
-    let packets = match (cut(&frame, offloads), frame.packet.gso) {
+    let packets = match (cut(frame, offloads), frame.packet.gso) {
         (Some(mss), _) => gso::segment(&frame.packet, usize::from(mss))?,
         (None, Some(mss)) if pieces > PIECES && !offloads.long => {
             gso::shorten(&frame.packet, usize::from(mss))?
         }
-        _ => {
-            finish_one(&mut frame, offloads)?;
-            send(frame);
-            return Ok(());
-        }
+        _ => return finish_one(frame, offloads).map(|()| None),
     };
-    finish_each(frame, packets, offloads, send)
+    Ok(Some(packets))
 }
 
 /// [`finish`] for the `packets` that `frame` is cut into.
 #[inline(never)]
 fn finish_each(
-    mut frame: Frame,
+    frame: &mut Frame,
     mut packets: Vec<Packet>,
     offloads: Offloads,
     send: &mut impl FnMut(Frame),
@@ -437,7 +457,7 @@ pub(crate) fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) 
     let header = Header::new(dst, message.sender_mac, ethertype::ARP);
     let mut frame = Frame::new(header, packet);
     if filter::arp_output(interface, &mut frame) {
-        transmit(interface, frame, None);
+        transmit(interface, &mut frame, None);
     }
 }
 

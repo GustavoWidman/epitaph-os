@@ -259,6 +259,16 @@ impl Frame {
         }
     }
 
+    /// Takes it from where it was, and leaves nothing there.
+    pub fn take(&mut self) -> Frame {
+        Frame {
+            header: self.header,
+            packet: self.packet.take(),
+            hooks: self.hooks,
+            filter: self.filter.take(),
+        }
+    }
+
     /// Has the rules on its way through `net` know it by `mark` and by the
     /// priority of its packet.
     pub fn set_mark(&mut self, mark: u32, net: &Net) {

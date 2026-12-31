@@ -139,7 +139,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
 }
 
 /// Sends `frame` by the interface of `port`, for one that stands on it.
-pub(super) fn send_by(port: &Port, frame: Frame) {
+pub(super) fn send_by(port: &Port, mut frame: Frame) {
     let Some(place) = port.place.get() else {
         return;
     };
@@ -155,7 +155,7 @@ pub(super) fn send_by(port: &Port, frame: Frame) {
         port.count(Count::SendError);
         return;
     }
-    ethernet::transmit(&link.interface, frame, None);
+    ethernet::transmit(&link.interface, &mut frame, None);
 }
 
 /// Has who stands on `port` follow it: its link, its address or its MTU

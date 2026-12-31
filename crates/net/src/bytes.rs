@@ -2,7 +2,7 @@
 //! packets that carry their headers inline.
 
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::{mem, ops::Range};
 
 pub use buffer::Bytes;
 
@@ -103,7 +103,7 @@ impl Payload {
             if many.try_reserve(MANY.max(PIECES + added.len())).is_err() {
                 return false;
             }
-            many.extend(self.pieces_mut().iter_mut().map(core::mem::take));
+            many.extend(self.pieces_mut().iter_mut().map(mem::take));
             self.0 = Pieces::Many {
                 pieces: many,
                 len: len as u32,
@@ -371,6 +371,24 @@ impl Packet {
         };
         packet.head[..head.len()].copy_from_slice(head);
         packet
+    }
+
+    /// Takes the packet from where it was, and leaves nothing at all there.
+    /// [`mem::take`] has the new one on the stack next to the old one.
+    pub fn take(&mut self) -> Packet {
+        Packet {
+            head: self.head,
+            head_len: mem::take(&mut self.head_len),
+            payload: mem::take(&mut self.payload),
+            checksum: mem::replace(&mut self.checksum, Checksum::Unchecked),
+            gso: self.gso.take(),
+            same_id: mem::take(&mut self.same_id),
+            tx_queue: self.tx_queue.take(),
+            nested: mem::take(&mut self.nested),
+            inner: mem::take(&mut self.inner),
+            transmit: mem::take(&mut self.transmit),
+            charge: self.charge.take(),
+        }
     }
 
     /// A packet as it came off a link: every byte in its payload.
@@ -836,5 +854,25 @@ mod tests {
         payload.truncate(3);
         assert_eq!(payload.pieces().len(), 1);
         assert_eq!(payload.len(), 3);
+    }
+
+    #[test]
+    fn a_packet_that_was_taken_leaves_nothing() {
+        let bytes = Bytes::from_vec(alloc::vec![7; 9]);
+        let mut packet = Packet::new(&[1, 2, 3], Payload::from_bytes(bytes), Checksum::Missing);
+        packet.gso = Some(4);
+        packet.same_id = true;
+        packet.tx_queue = Some(5);
+        packet.nested = 6;
+        packet.transmit.priority = 8;
+        let taken = packet.take();
+        assert_eq!((taken.head(), taken.len()), (&[1, 2, 3][..], 12));
+        assert_eq!((taken.checksum, taken.gso), (Checksum::Missing, Some(4)));
+        assert_eq!((taken.same_id, taken.tx_queue), (true, Some(5)));
+        assert_eq!((taken.nested, taken.transmit.priority), (6, 8));
+        assert_eq!((packet.head(), packet.len()), (&[][..], 0));
+        assert_eq!((packet.checksum, packet.gso), (Checksum::Unchecked, None));
+        assert_eq!((packet.same_id, packet.tx_queue), (false, None));
+        assert_eq!((packet.nested, packet.transmit.priority), (0, 0));
     }
 }

@@ -32,10 +32,16 @@ pub fn incoming(link: &Link, frame: &mut Frame, direction: Direction) -> bool {
 pub fn outgoing(interface: &Interface, frame: &mut Frame) -> bool {
     let mask = interface.net.netfilter.active.load(Ordering::Acquire);
     frame.hooks = mask;
-    mask & hooks::EGRESS == 0
-        || interface
-            .link()
-            .is_some_and(|link| single(&link, frame, family::NETDEV, Hook::Egress, None))
+    mask & hooks::EGRESS == 0 || egress(interface, frame)
+}
+
+/// The hook of [`outgoing`]. It is never inlined: the copy of the link would be
+/// on the stack of whoever sends a frame, with a hook there or without.
+#[inline(never)]
+fn egress(interface: &Interface, frame: &mut Frame) -> bool {
+    interface
+        .link()
+        .is_some_and(|link| single(&link, frame, family::NETDEV, Hook::Egress, None))
 }
 
 /// ARP input, once a frame has reached the receiving interface.
