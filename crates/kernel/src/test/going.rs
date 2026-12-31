@@ -348,23 +348,29 @@ fn beside(fs: Arc<dyn FileSystem>, beside: Beside, cuts: bool) -> Result<usize, 
     inode.fsync(false).map_err(|_| "fsync failed")?;
 
     let (join, is_over) = (Join::new(), Arc::new(AtomicBool::new(false)));
-    let rounds = Arc::new(AtomicUsize::new(0));
+    let (begun, rounds) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let readers = percpu::online().len().max(2) - 1;
     for _ in 0..readers {
-        let (program, is_over) = (Program::new(&file, &rounds)?, is_over.clone());
+        let program = Program::new(&file, &rounds)?;
+        let (begun, is_over) = (begun.clone(), is_over.clone());
         join.spawn(move || {
-            while !is_over.load(Ordering::Acquire) {
-                for index in 0..PAGES {
+            let load_all = || {
+                (0..PAGES).try_for_each(|index| {
                     // Past the end of a file that was cut a load fails.
                     let is_right = match program.load(index) {
                         Some(number) => number == first(index) || cuts && number == 0,
                         None => cuts && index >= CUT,
                     };
-                    check(is_right, "a program loads something else than the file has")?;
-                }
+                    check(is_right, "a program loads something else than the file has")
+                })
+            };
+            let mut result = load_all();
+            begun.fetch_add(1, Ordering::Release);
+            while result.is_ok() && !is_over.load(Ordering::Acquire) {
                 sched::yield_now();
+                result = load_all();
             }
-            Ok(())
+            result
         })?;
     }
     let (program, theirs, ends) = (Program::new(&file, &rounds)?, file.clone(), is_over.clone());
@@ -377,6 +383,10 @@ fn beside(fs: Arc<dyn FileSystem>, beside: Beside, cuts: bool) -> Result<usize, 
         }
         Ok(())
     })?;
+    // Before that no program may have a page, and none would go.
+    while begun.load(Ordering::Acquire) < readers {
+        sched::yield_now();
+    }
     let mut dropped = 0;
     let mut synced = Ok(());
     for _ in 0..rounds_of_race(200) {
