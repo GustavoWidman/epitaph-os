@@ -1,9 +1,16 @@
-//! Only backlogged flows own packet buffers. A flow that empties keeps
-//! its place in the old round, CoDel history and pacing debt for reuse.
+//! Only backlogged flows own packet buffers, and one that is kept for the
+//! next. A flow that empties keeps its place in the old round, CoDel history
+//! and pacing debt for reuse.
 use super::{Control, Fair, Kind, Pacing, Packet, Stats, SECOND};
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
+use core::mem;
 
 const IDLE_LIMIT: usize = 4096;
+/// For how many packets a flow that emptied keeps room for the next one.
+const SPARE_ROOM: usize = 64;
 
 struct Entry<P> {
     packet: P,
@@ -50,6 +57,18 @@ struct Flow<P> {
     state: History,
     band: usize,
     delayed: Option<u64>,
+}
+
+impl<P> Default for Flow<P> {
+    fn default() -> Self {
+        Self {
+            packets: VecDeque::new(),
+            stats: Stats::default(),
+            state: History::default(),
+            band: 0,
+            delayed: None,
+        }
+    }
 }
 
 impl<P: Packet> Flow<P> {
@@ -144,7 +163,11 @@ impl Idle {
 }
 
 pub(super) struct Flows<P> {
-    map: BTreeMap<u32, Flow<P>>,
+    /// Boxed, so that the nodes of the tree are small: it moves whole ones on
+    /// the stack when it joins two.
+    map: BTreeMap<u32, Box<Flow<P>>>,
+    /// The flow that emptied last, whose memory the next one takes.
+    spare: Option<Box<Flow<P>>>,
     bands: [Band; 3],
     // Only fq_codel needs to find the longest queue on overflow.
     backlog: BTreeSet<(u64, u32)>,
@@ -159,6 +182,7 @@ impl<P: Packet> Flows<P> {
     pub(super) fn new() -> Self {
         Self {
             map: BTreeMap::new(),
+            spare: None,
             bands: Default::default(),
             backlog: BTreeSet::new(),
             selected: None,
@@ -223,16 +247,12 @@ impl<P: Packet> Flows<P> {
             state.turn = (0, self.serial, key);
         }
         round.insert(state.turn);
-        self.map.insert(
-            key,
-            Flow {
-                packets: VecDeque::new(),
-                stats: Stats::default(),
-                state,
-                band,
-                delayed: None,
-            },
-        );
+        let mut flow = self.spare.take().unwrap_or_default();
+        flow.stats = Stats::default();
+        flow.state = state;
+        flow.band = band;
+        flow.delayed = None;
+        self.map.insert(key, flow);
     }
 
     fn departure(&self, key: u32, p: &P, f: Pacing, now: u64, stats: &mut Stats) -> Option<u64> {
@@ -396,8 +416,11 @@ impl<P: Packet> Flows<P> {
                 q.state.turn = (band.current.0 + rounds.max(1), self.serial, key);
             }
             if q.packets.is_empty() {
-                let q = self.map.remove(&key).expect("empty flow");
-                self.idle.save(key, q.state, now);
+                let mut q = self.map.remove(&key).expect("empty flow");
+                self.idle.save(key, mem::take(&mut q.state), now);
+                if q.packets.capacity() <= SPARE_ROOM {
+                    self.spare = Some(q);
+                }
                 return entry;
             }
             band.insert(q.state.turn);

@@ -431,6 +431,23 @@ fn a_smaller_burst_cannot_stall_the_bucket() {
 }
 
 #[test]
+fn a_flow_has_nothing_of_the_one_before_it() {
+    let mut q = Queue::new(Kind::Fq(Pacing::default()), 10);
+    // Its second packet waits for its time when it goes on.
+    q.enqueue(packet(1), 0);
+    q.enqueue(Frame(1, 1000, 500, u64::MAX, 0), 0);
+    assert_eq!(q.dequeue(0).unwrap().0, 1);
+    assert!(q.dequeue(400).is_none());
+    assert_eq!(q.dequeue(500).unwrap().0, 1);
+    q.enqueue(packet(2), 600);
+    let (id, stats, _, _) = q.classes().next().unwrap();
+    assert_eq!((id, stats.packets, stats.bytes), (3, 0, 0));
+    assert_eq!((stats.queued, stats.backlog), (1, 1000));
+    assert_eq!(q.dequeue(600).unwrap().0, 2);
+    assert!(q.classes().next().is_none());
+}
+
+#[test]
 fn only_the_oldest_idle_history_is_evicted() {
     let kind = Kind::Fq(Pacing {
         max_rate: 1_000_000,
