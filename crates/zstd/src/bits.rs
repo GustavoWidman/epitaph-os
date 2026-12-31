@@ -2,6 +2,61 @@
 
 use crate::Broken;
 
+/// Writes a stream from its start.
+pub struct Writer<'a> {
+    out: &'a mut [u8],
+    at: usize,
+    word: u64,
+    len: u32,
+}
+
+/// There is no room for more.
+#[derive(Debug)]
+pub struct Full;
+
+impl<'a> Writer<'a> {
+    pub fn new(out: &'a mut [u8]) -> Self {
+        Self {
+            out,
+            at: 0,
+            word: 0,
+            len: 0,
+        }
+    }
+
+    /// Adds the lowest `len` bits of `value`, which has no others. There may be
+    /// 56 between two calls of [`Writer::flush`].
+    #[inline(always)]
+    pub fn put(&mut self, value: u32, len: u32) {
+        debug_assert!(u64::from(value) >> len == 0 && self.len + len < 64);
+        self.word |= u64::from(value) << self.len;
+        self.len += len;
+    }
+
+    #[inline(always)]
+    pub fn flush(&mut self) -> Result<(), Full> {
+        let place = self.out.get_mut(self.at..self.at + 8).ok_or(Full)?;
+        place.copy_from_slice(&self.word.to_le_bytes());
+        self.at += self.len as usize / 8;
+        self.word >>= self.len & !7;
+        self.len &= 7;
+        Ok(())
+    }
+
+    /// The bytes that it has come to, the last of which may be there in part.
+    pub fn finish(mut self) -> Result<usize, Full> {
+        self.flush()?;
+        Ok(self.at + usize::from(self.len > 0))
+    }
+
+    /// Ends a stream that is read from its end, where a bit says which was the
+    /// last.
+    pub fn finish_backward(mut self) -> Result<usize, Full> {
+        self.put(1, 1);
+        self.finish()
+    }
+}
+
 /// Reads a stream from its start.
 pub struct Forward<'a> {
     bytes: &'a [u8],

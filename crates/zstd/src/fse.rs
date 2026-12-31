@@ -6,7 +6,7 @@
 //! from the first to the last.
 
 use crate::{
-    bits::{Backward, Forward},
+    bits::{Backward, Forward, Full, Writer},
     codes::{Range, MOST},
     Broken,
 };
@@ -85,6 +85,39 @@ fn read_share(input: &mut Forward, left: i32) -> i32 {
 fn width(left: i32) -> (u32, i32, i32) {
     let half = 1i32 << (left + 1).ilog2();
     (half.ilog2() + 1, half, 2 * half - 2 - left)
+}
+
+/// Writes what [`read_shares`] reads, of `shares` that come to `1 << log`.
+pub fn write_shares(shares: &[i16], log: u32, out: &mut [u8]) -> Result<usize, Full> {
+    let mut out = Writer::new(out);
+    out.put(log - LEAST_LOG, 4);
+    let mut left = 1i32 << log;
+    let mut symbols = shares.iter();
+    while left > 0 {
+        let share = i32::from(*symbols.next().ok_or(Full)?);
+        let (len, half, spare) = width(left);
+        let value = share + 1;
+        match value {
+            _ if value < spare => out.put(value as u32, len - 1),
+            _ if value >= half => out.put((value + spare) as u32, len),
+            _ => out.put(value as u32, len),
+        }
+        left -= share.abs();
+        if share == 0 {
+            let mut zeroes = symbols.clone().take_while(|share| **share == 0).count();
+            if zeroes > 0 {
+                symbols.nth(zeroes - 1);
+            }
+            while zeroes >= 3 {
+                out.put(3, 2);
+                out.flush()?;
+                zeroes -= 3;
+            }
+            out.put(zeroes as u32, 2);
+        }
+        out.flush()?;
+    }
+    out.finish()
 }
 
 /// Which symbol each of `1 << log` states is of.
@@ -190,5 +223,134 @@ impl State {
     #[inline(always)]
     pub fn go_on(&mut self, cell: Cell, input: &mut Backward) {
         self.0 = cell.next + input.take(cell.bits.into()) as u16;
+    }
+}
+
+/// What a symbol does to a state of whoever writes.
+#[derive(Clone, Copy, Default)]
+struct Turn {
+    /// The bits that go out, in the upper half, less the first state that gives
+    /// one more.
+    bits: u32,
+    /// Where its states begin in the table, less the least that is left of one.
+    first: i16,
+}
+
+/// The table by which states are written.
+#[derive(Clone, Copy)]
+pub struct Table {
+    log: u32,
+    turns: [Turn; MOST],
+    states: [u16; MOST_STATES],
+}
+
+impl Table {
+    pub const NEW: Self = Self {
+        log: 0,
+        turns: [Turn { bits: 0, first: 0 }; MOST],
+        states: [0; MOST_STATES],
+    };
+
+    /// Has it be that of `1 << log` states. Every symbol that is written has one.
+    pub const fn set(&mut self, shares: &[i16], log: u32) {
+        let size = 1u32 << log;
+        let mut spread_out = [0; MOST_STATES];
+        spread(shares, log, &mut spread_out);
+        let mut places = [0u16; MOST];
+        let mut place = 0u16;
+        let mut symbol = 0;
+        while symbol < shares.len() {
+            let count = shares[symbol].unsigned_abs();
+            places[symbol] = place;
+            self.turns[symbol] = match count {
+                0 => Turn { bits: 0, first: 0 },
+                _ => {
+                    let most = if count == 1 {
+                        log
+                    } else {
+                        log - (count - 1).ilog2()
+                    };
+                    Turn {
+                        bits: (most << 16).wrapping_sub((count as u32) << most),
+                        first: place as i16 - count as i16,
+                    }
+                }
+            };
+            place += count;
+            symbol += 1;
+        }
+        let mut state = 0;
+        while state < size {
+            let symbol = spread_out[state as usize] as usize;
+            self.states[places[symbol] as usize] = (size + state) as u16;
+            places[symbol] += 1;
+            state += 1;
+        }
+        self.log = log;
+    }
+
+    /// The state that is read last, with `symbol`.
+    #[inline(always)]
+    pub fn last(&self, symbol: u8) -> u16 {
+        let turn = self.turns[symbol as usize];
+        let bits = (turn.bits.wrapping_add(1 << 15)) >> 16;
+        let value = (bits << 16).wrapping_sub(turn.bits);
+        self.at(turn, value >> bits)
+    }
+
+    #[inline(always)]
+    fn at(&self, turn: Turn, left: u32) -> u16 {
+        self.states[(left as i32 + i32::from(turn.first)) as usize % MOST_STATES]
+    }
+
+    /// The state before `state`, with `symbol`.
+    #[inline(always)]
+    pub fn before(&self, state: u16, symbol: u8, out: &mut Writer) -> u16 {
+        let turn = self.turns[symbol as usize];
+        let state = u32::from(state);
+        let bits = state.wrapping_add(turn.bits) >> 16;
+        out.put(state & ((1 << bits) - 1), bits);
+        self.at(turn, state >> bits)
+    }
+
+    /// Writes the state that is read first.
+    #[inline(always)]
+    pub fn finish(&self, state: u16, out: &mut Writer) {
+        out.put(u32::from(state) & ((1 << self.log) - 1), self.log);
+    }
+}
+
+/// The logarithm of so many states as `total` symbols of so many kinds are worth.
+pub fn log_for(total: u32, kinds: u32, most_log: u32) -> u32 {
+    let by_total = (total.max(2) - 1).ilog2().saturating_sub(2);
+    let by_kinds = kinds.ilog2() + 2;
+    by_total.max(by_kinds).clamp(LEAST_LOG, most_log)
+}
+
+/// Shares out `1 << log` states by how often each symbol comes, of which there
+/// are two at the least and fewer than states. They come `total` times.
+pub fn share_out(counts: &[u16], total: u32, log: u32, shares: &mut [i16]) {
+    let size = 1u32 << log;
+    let mut left = size as i32;
+    for (share, count) in shares.iter_mut().zip(counts) {
+        let exact = u32::from(*count) * size;
+        *share = match exact / total {
+            _ if *count == 0 => 0,
+            0 => -1,
+            whole => (whole + u32::from(exact % total * 2 > total)) as i16,
+        };
+        left -= i32::from(share.abs());
+    }
+    // One more or less costs least where there are many.
+    while left != 0 {
+        let most = shares.iter_mut().max_by_key(|share| **share);
+        let Some(most) = most else { return };
+        let step = if left > 0 {
+            left
+        } else {
+            (left).max(-i32::from(*most / 4).max(1))
+        };
+        *most += step as i16;
+        left -= step;
     }
 }
