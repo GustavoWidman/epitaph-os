@@ -26,7 +26,7 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::names;
 use crate::notify;
 use crate::propagation::{Copied, Sharing};
-use crate::{FileSystem, Path, Result};
+use crate::{FileSystem, FileType, Path, Result};
 
 /// What a mount does not let its files do and when it counts reads, with
 /// the values `statfs` shows. They hold for the one mount: another of the
@@ -335,6 +335,14 @@ pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Counts the mounts that show a file and no directory.
+static OF_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`OF_FILES`].
+pub(crate) fn mounted_files() -> usize {
+    OF_FILES.load(Ordering::Relaxed)
+}
+
 pub(crate) struct Mount {
     pub(crate) id: u64,
     pub(crate) slots: notify::Slots,
@@ -428,6 +436,9 @@ impl Mount {
     ) -> Arc<Mount> {
         if !Arc::ptr_eq(&root, &fs.root) {
             fs.show_part(&root);
+        }
+        if root.file_type() != FileType::Directory {
+            OF_FILES.fetch_add(1, Ordering::Relaxed);
         }
         Arc::new(Mount {
             id,
@@ -879,6 +890,9 @@ impl Mount {
 impl Drop for Mount {
     fn drop(&mut self) {
         notify::unmounted_at(self.id);
+        if self.root.file_type() != FileType::Directory {
+            OF_FILES.fetch_sub(1, Ordering::Relaxed);
+        }
         for above in self.above.get_mut().values() {
             above.on.count_mount(false);
         }

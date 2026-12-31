@@ -10,8 +10,6 @@ use cases::raw::{call, Sys};
 use disk::many::Many;
 
 const DIR: &str = "/cached-files";
-/// Many more than the names that Epitaph keeps at hand, whose files count as in
-/// use.
 const FILES: usize = 30_000;
 /// How many of them are open at once.
 const OPEN: usize = 5000;

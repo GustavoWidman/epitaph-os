@@ -65,7 +65,7 @@ pub use cred::Cred;
 pub use self::access::Access;
 pub use self::acl::{Acl, AclEntries, AclKind, Acls};
 pub use self::cpus::init_cpus;
-pub use self::dentry::dentries;
+pub use self::dentry::{dentries, dentries_in_use};
 pub use self::fdtable::{CloseHook, FdTable, Reserved, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
     gathered, same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, Gather, OpenFile,
