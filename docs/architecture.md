@@ -75,6 +75,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
 │   ├── spcr/          # the serial port that acpi names
+│   ├── watchdog/      # the timers of intel's and amd's chipsets that reset a hung machine
 │   ├── ata/           # sata commands, identify data and ahci descriptors
 │   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── usb/           # xHCI rings, USB descriptors, bulk storage and HID reports
