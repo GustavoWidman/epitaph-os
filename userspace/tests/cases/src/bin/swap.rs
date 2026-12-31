@@ -176,6 +176,8 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "swappiness" => swappiness(disk),
         "who_asks" => who_asks(),
         "kept_free" => kept_free(disk),
+        "in_memory" => in_memory(seed, steps.unwrap_or_else(|| stress_steps() / 4)),
+        "in_memory_hogs" => in_memory_hogs(),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -3492,6 +3494,185 @@ fn timings(disk: &str) {
     }
     drop(region);
     area.off();
+}
+
+// Swap on a disk in memory.
+
+/// A disk in memory with a size, which goes with this.
+struct InMemory {
+    number: String,
+    path: String,
+}
+
+impl InMemory {
+    fn of(bytes: u64) -> InMemory {
+        if !std::path::Path::new("/sys/class").exists() {
+            must(mount("sysfs", "/sys", "sysfs", 0), "a mount of sysfs");
+        }
+        let number = fs::read_to_string("/sys/class/zram-control/hot_add")
+            .unwrap_or_else(|err| fail(format!("hot_add: {err}")));
+        let number = number.trim().to_string();
+        let path = format!("/dev/zram{number}");
+        let disk = InMemory { number, path };
+        disk.set("disksize", &bytes.to_string());
+        disk
+    }
+
+    fn file(&self, name: &str) -> String {
+        format!("/sys/block/zram{}/{name}", self.number)
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        fs::write(self.file(name), value).unwrap_or_else(|err| fail(format!("{name}: {err}")));
+    }
+
+    /// The bytes written to it, what they came to, and the memory for that.
+    fn holds(&self) -> [u64; 3] {
+        let text = fs::read_to_string(self.file("mm_stat"))
+            .unwrap_or_else(|err| fail(format!("mm_stat: {err}")));
+        let mut numbers = text.split_whitespace().map(|word| word.parse().ok());
+        [(); 3].map(|()| {
+            let number = numbers.next().flatten();
+            number.unwrap_or_else(|| fail(format!("mm_stat says {text:?}")))
+        })
+    }
+}
+
+impl Drop for InMemory {
+    fn drop(&mut self) {
+        let _ = swapoff(&self.path);
+        let _ = fs::write("/sys/class/zram-control/hot_remove", &self.number);
+    }
+}
+
+/// How many words of a page follow from another each, as a divisor: all of them
+/// are like noise, or one in four, so that the page comes to a third.
+const NOISE: usize = 1;
+const TEXT: usize = 4;
+
+fn mixed_word(page: usize, at: usize, like: usize) -> u64 {
+    match at % like {
+        0 => Rng(((page * WORDS + at) as u64) << 1).next(),
+        _ => 0x6170_2061_206e_6920,
+    }
+}
+
+fn fill_mixed(region: &Region, pages: Range<usize>, like: usize) {
+    for page in pages {
+        let words = region.page(page).cast::<u64>();
+        for at in 0..WORDS {
+            // SAFETY: the caller names pages of the region.
+            unsafe { words.add(at).write_volatile(mixed_word(page, at, like)) };
+        }
+    }
+}
+
+fn expect_mixed(region: &Region, pages: Range<usize>, like: usize, what: &str) {
+    for page in pages {
+        let words = region.page(page).cast::<u64>();
+        for at in 0..WORDS {
+            // SAFETY: the caller names pages of the region.
+            let got = unsafe { words.add(at).read_volatile() };
+            if got != mixed_word(page, at, like) {
+                fail(format!("{what}: word {at} of page {page} is {got:#x}"));
+            }
+        }
+    }
+}
+
+/// Swap on a disk in memory: what other cases do on a disk, more pages than the
+/// machine has memory for, and pages that the disk may not take.
+fn in_memory(seed: u64, steps: usize) {
+    let disk = InMemory::of(memory() * 2);
+    forked(&disk.path);
+    racing_off(&disk.path);
+    stress(&disk.path, seed, steps);
+
+    let area = Area::on(&disk.path, 0);
+    let pages = pages_of(memory() * 3 / 2);
+    in_child("memory that is compressed", || {
+        let region = private(pages);
+        fill_mixed(&region, 0..pages, TEXT);
+        let [written, packed, used] = disk.holds();
+        if written < memory() / 4 || packed * 2 > written || used * 2 > written {
+            fail(format!(
+                "{written} bytes came to {packed}, which take {used}"
+            ));
+        }
+        expect_mixed(&region, 0..pages, TEXT, "compressed memory");
+        0
+    });
+    // What is left are the header of the area and pages of other programs.
+    until("the program's pages are gone from the disk", || {
+        disk.holds()[0] <= memory() / 16
+    });
+
+    let region = private(4096);
+    fill_mixed(&region, 0..region.pages, NOISE);
+    disk.set("mem_limit", "4M");
+    let _ = region.advise(0..region.pages, MADV_PAGEOUT);
+    let [_, _, used] = disk.holds();
+    if used > 4 * MIB as u64 {
+        fail(format!("{used} bytes in use, and 4 MiB allowed"));
+    }
+    expect_mixed(&region, 0..region.pages, NOISE, "pages with a limit");
+    disk.set("mem_limit", "0");
+    page_out(&region, 0..region.pages);
+    expect_mixed(&region, 0..region.pages, NOISE, "pages without a limit");
+    drop(region);
+    area.off();
+}
+
+/// A program takes all memory while swap is a disk in memory, with pages that
+/// become smaller there and with pages that do not. It must end by itself, also
+/// if the disk has slots left and only no memory for them.
+fn in_memory_hogs() {
+    const LONGEST: Duration = Duration::from_secs(40);
+    let mut report = report();
+    must_lock();
+    for (name, like) in [("text", TEXT), ("noise", NOISE)] {
+        let disk = InMemory::of(memory() * 2);
+        let area = Area::on(&disk.path, 0);
+        let held = shared::<1>();
+        let start = Instant::now();
+        let taker = sys::spawn(|| {
+            end_with_parent();
+            unlock();
+            loop {
+                let more = private(256);
+                fill_mixed(&more, 0..more.pages, like);
+                std::mem::forget(more);
+                held[0].fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut most = [0; 3];
+        let mut has_gone = false;
+        while !has_gone && start.elapsed() < LONGEST {
+            std::thread::sleep(Duration::from_millis(10));
+            let holds = disk.holds();
+            most = [0, 1, 2].map(|at| holds[at].max(most[at]));
+            has_gone = has_ended(taker);
+        }
+        let took = start.elapsed().as_secs_f64();
+        if !has_gone {
+            // SAFETY: a signal to a child that nobody has reaped.
+            unsafe { sys::kill(taker, SIGKILL) };
+        }
+        sys::wait(taker);
+        let held = held[0].load(Ordering::SeqCst) as f64;
+        let mib = |bytes: u64| bytes as f64 / MIB as f64;
+        for (what, value, unit) in [
+            ("ended", took, "s"),
+            ("held", held, "MiB"),
+            ("written", mib(most[0]), "MiB"),
+            ("used", mib(most[2]), "MiB"),
+        ] {
+            report(&format!("swap_in_memory_{name}_{what}"), value, unit);
+        }
+        check("whether the hog ended by itself", has_gone, true);
+        area.off();
+    }
+    unlock();
 }
 
 // What the review of swap's failure paths and races checks.
