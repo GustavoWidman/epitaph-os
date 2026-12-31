@@ -17,6 +17,8 @@ const STT_NOTYPE: u8 = 0;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const ELF_HEADER_SIZE: usize = 64;
+/// Where the header says where the section headers are, or 0 without any.
+const SECTIONS_AT: usize = 40;
 const SECTION_HEADER_SIZE: usize = 64;
 const SYMBOL_SIZE: usize = 24;
 
@@ -43,7 +45,7 @@ struct Symbol<'a> {
 fn symbols<'a>(data: &'a [u8], mut each: impl FnMut(Symbol<'a>)) -> Result<(), String> {
     validate_kernel_elf(data)?;
 
-    let shoff = to_usize(read_u64(data, 40)?)?;
+    let shoff = to_usize(read_u64(data, SECTIONS_AT)?)?;
     let shentsize = usize::from(read_u16(data, 58)?);
     let shnum = usize::from(read_u16(data, 60)?);
 
@@ -115,10 +117,16 @@ pub(crate) fn kernel_text(data: &[u8]) -> Result<Text<'_>, String> {
 /// What a loader needs of the kernel: the file without its sections, whose
 /// symbols and debug information take more than the kernel itself. The names of
 /// its functions are where the linker script has room for them.
+///
+/// A file without sections, such as that of a package, is one that this made, and
+/// stays as it is.
 pub(crate) fn loadable_kernel(data: &[u8]) -> Result<Vec<u8>, String> {
     let segments = load_segments(data)?;
     let end = segments.iter().map(|segment| segment.file.end).max();
     let end = end.ok_or_else(|| "kernel ELF loads nothing".to_string())?;
+    if read_u64(data, SECTIONS_AT)? == 0 {
+        return Ok(data.to_vec());
+    }
     let mut room = None;
     symbols(data, |symbol| {
         if symbol.name == "__names_start" {
@@ -138,7 +146,7 @@ pub(crate) fn loadable_kernel(data: &[u8]) -> Result<Vec<u8>, String> {
     file.extend(names);
     // The offset of the section headers, then their number and which of them
     // has the names.
-    file[40..48].fill(0);
+    file[SECTIONS_AT..][..8].fill(0);
     file[60..64].fill(0);
     Ok(file)
 }
@@ -359,7 +367,7 @@ mod tests {
             file.extend(bytes);
         }
         let start = file.len() as u64;
-        file[40..48].copy_from_slice(&start.to_le_bytes());
+        file[SECTIONS_AT..][..8].copy_from_slice(&start.to_le_bytes());
         file[58..60].copy_from_slice(&(SECTION_HEADER_SIZE as u16).to_le_bytes());
         file[60..62].copy_from_slice(&2u16.to_le_bytes());
         file[62..64].copy_from_slice(&1u16.to_le_bytes());
@@ -395,8 +403,10 @@ mod tests {
             (address(1) + 8, "vector"),
         ];
         assert!(names.eq(found.map(|(address, name)| (address, name.to_string()))));
-        assert_eq!(read_u64(&loadable, 40), Ok(0));
+        assert_eq!(read_u64(&loadable, SECTIONS_AT), Ok(0));
         assert_eq!(read_u32(&loadable, 60), Ok(0));
+        // The kernel of a package goes through here again.
+        assert_eq!(loadable_kernel(&loadable).unwrap(), loadable);
         assert!(loadable_kernel(&kernel(&[], &[])).is_err());
         assert!(loadable_kernel(&kernel(&[100, 20, 4], &symbols[1..])).is_err());
     }
