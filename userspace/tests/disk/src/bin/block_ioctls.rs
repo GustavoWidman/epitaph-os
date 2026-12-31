@@ -6,7 +6,8 @@
 //! room between the partition and the backup GPT is what it discards. A
 //! descriptor open for reading alone discards and zeroes nothing, and
 //! `BLKFLSBUF` takes a superuser. What the disk and its partition say of
-//! themselves is what sysfs says of them.
+//! themselves is what sysfs says of them. An NVMe disk also passes on the
+//! commands with which `smartctl` reads what its controller says of itself.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +15,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
+use abi::nvme::{NvmePassthruCmd, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID};
+use abi::Pod;
 use cases::{fail, namespaces::with_sys};
 use disk::device;
 use disk::written::{must, Rng};
@@ -154,6 +157,100 @@ fn described(number: (u64, u64), whole: (u64, u64)) {
     }
 }
 
+/// Has the controller of `disk` fill `data`, and gives the status that it
+/// ends with.
+fn ask(disk: &File, opcode: u8, nsid: u32, cdw10: u32, data: &mut [u8]) -> io::Result<i32> {
+    let mut command = NvmePassthruCmd {
+        opcode,
+        nsid,
+        cdw10,
+        addr: data.as_mut_ptr() as u64,
+        data_len: data.len() as u32,
+        ..NvmePassthruCmd::zeroed()
+    };
+    let request = c_ulong::from(NVME_IOCTL_ADMIN_CMD);
+    // SAFETY: the command names `data` as its memory, as long as it is.
+    match unsafe { ioctl(disk.as_raw_fd(), request, &raw mut command) } {
+        -1 => Err(io::Error::last_os_error()),
+        status => Ok(status),
+    }
+}
+
+/// Asks an NVMe disk for what `smartctl` shows of one: its controller, its
+/// namespace and its health.
+fn nvme(partition: &str, disk: &str) {
+    const IDENTIFY: u8 = 0x06;
+    const LOG: u8 = 0x02;
+    const NAMESPACE: u32 = 0;
+    const CONTROLLER: u32 = 1;
+    /// The first 512 bytes of the page of health.
+    const HEALTH: u32 = 127 << 16 | 2;
+    const EVERY: u32 = u32::MAX;
+    /// "Invalid Namespace or Format", which stays so.
+    const NO_NAMESPACE: i32 = 0x400b;
+
+    let node = format!("/dev/{disk}");
+    let whole = must(File::open(&node), &node);
+    // SAFETY: the request takes no memory.
+    let id = unsafe { ioctl(whole.as_raw_fd(), c_ulong::from(NVME_IOCTL_ID)) };
+    if id != 1 {
+        fail(format!("{node} is namespace {id}, not 1"));
+    }
+    let read = |opcode, nsid, cdw10, data: &mut [u8], what: &str| {
+        let status = must(ask(&whole, opcode, nsid, cdw10, data), what);
+        if status != 0 {
+            fail(format!("{what} of {node} ends with {status:#x}"));
+        }
+    };
+
+    let mut page = [0; 4096];
+    read(IDENTIFY, 0, CONTROLLER, &mut page, "identify controller");
+    let serial = String::from_utf8_lossy(&page[4..24]).trim().to_string();
+    with_sys(|| {
+        let path = format!("/sys/block/{disk}/device/serial");
+        let want = must(fs::read_to_string(&path), &path);
+        if serial.is_empty() || serial != want.trim() {
+            fail(format!("the serial number is {serial:?}, not {want:?}"));
+        }
+    });
+
+    read(IDENTIFY, 1, NAMESPACE, &mut page, "identify namespace");
+    let blocks = u64::from_le_bytes(page[..8].try_into().unwrap());
+    let size: u64 = get(&whole, BLKGETSIZE64, "BLKGETSIZE64");
+    if blocks * device::logical_block() as u64 != size {
+        fail(format!("{node} has {blocks} blocks and {size} bytes"));
+    }
+
+    let mut health = [0; 512];
+    read(LOG, EVERY, HEALTH, &mut health, "the health log");
+    let kelvin = u16::from_le_bytes([health[1], health[2]]);
+    let units = u64::from_le_bytes(health[32..40].try_into().unwrap());
+    if !(250..400).contains(&kelvin) || units == 0 {
+        fail(format!("{node} has {kelvin} K and read {units} units"));
+    }
+    println!("{node}: serial {serial}, {kelvin} K, {units} units read");
+
+    let status = ask(&whole, IDENTIFY, 0xffff_fff0, NAMESPACE, &mut page);
+    if !matches!(status, Ok(NO_NAMESPACE)) {
+        fail(format!("a namespace that is not there: {status:x?}"));
+    }
+
+    let part = must(File::open(partition), partition);
+    // SAFETY: the program has one thread, and takes its user back.
+    unsafe { seteuid(1000) };
+    let identity = ask(&whole, IDENTIFY, 0, CONTROLLER, &mut page);
+    let of_part = ask(&part, IDENTIFY, 0, CONTROLLER, &mut page);
+    let log = ask(&whole, LOG, EVERY, HEALTH, &mut health);
+    // SAFETY: as above.
+    unsafe { seteuid(0) };
+    if !matches!((&identity, &of_part), (Ok(0), Ok(0))) {
+        fail(format!(
+            "identify controller as a user: {identity:x?}, {of_part:x?}"
+        ));
+    }
+    refused(log.map(drop), EACCES, "the health log as a user");
+}
+
 fn main() {
     let partition = device::of("/");
     let number = device::whole(partition);
@@ -161,7 +258,11 @@ fn main() {
         described(partition, number);
         described(number, number);
     });
-    let path = format!("/dev/{}", device::name(number));
+    let name = device::name(number);
+    let path = format!("/dev/{name}");
+    if name.starts_with("nvme") {
+        nvme(&format!("/dev/{}", device::name(partition)), &name);
+    }
     let disk = must(
         OpenOptions::new().read(true).write(true).open(&path),
         &format!("opening {path}"),
