@@ -34,8 +34,9 @@ const VALUES: [&str; 16] = [
 ];
 
 /// These take values and stay as they are.
-const SAME: [&str; 6] = [
+const SAME: [&str; 7] = [
     "kernel/panic_on_oops",
+    "kernel/pid_max",
     "kernel/random/urandom_min_reseed_secs",
     "kernel/random/write_wakeup_threshold",
     "net/netfilter/nf_conntrack_buckets",

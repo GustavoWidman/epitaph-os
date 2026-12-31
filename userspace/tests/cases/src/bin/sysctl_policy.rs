@@ -61,6 +61,14 @@ fn setting(key: &str, mode: u32, initial: i32, values: &[i32], bad: &[&str]) {
 }
 
 fn main() {
+    // What NixOS and systemd write at each start.
+    fs::write("/proc/sys/kernel/pid_max", "4194304\n").unwrap();
+    assert_eq!(
+        fs::read_to_string("/proc/sys/kernel/pid_max").unwrap(),
+        "4194304\n"
+    );
+    let too_many = fs::write("/proc/sys/kernel/pid_max", "4194305").unwrap_err();
+    assert_eq!(too_many.raw_os_error(), Some(EINVAL));
     let min = if cfg!(target_arch = "aarch64") { 11 } else { 8 };
     setting(
         "vm/mmap_rnd_compat_bits",

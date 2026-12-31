@@ -1013,7 +1013,16 @@ static SYS_KERNEL: Table = Table {
                 },
             ),
         ),
-        ("pid_max", Entry::File(|| line(PID_MAX as u64))),
+        (
+            "pid_max",
+            Entry::Control(
+                || line(PID_MAX as u64),
+                |text| match policy_value(text)? {
+                    PID_MAX => Ok(()),
+                    _ => Err(abi::Errno::EINVAL),
+                },
+            ),
+        ),
         ("poweroff_cmd", Entry::Command(Command::Poweroff)),
         ("printk", Entry::Control(printk, set_printk)),
         (
