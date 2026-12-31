@@ -77,6 +77,27 @@ rm -r "$at/new" "$at/again"
 [ "$(ls /srv/changed | tr '\n' ' ')" = "after lock " ]
 umount "$at"
 
+# The blocks that ext4 keeps for root are for no other user of a client.
+truncate -s 32M /srv/small.img
+mkfs.ext4 -q -F -b 4096 -m 20 /srv/small.img
+mkdir -p /srv/small
+mount -o loop /srv/small.img /srv/small
+chmod 777 /srv/small
+exportfs -o rw,no_root_squash,no_subtree_check,fsid=7 127.0.0.1:/srv/small
+timeout 60 mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/small "$at"
+if timeout 60 setpriv --reuid=1000 --regid=1000 --clear-groups \
+    dd if=/dev/zero of="$at/user" bs=64k conv=fsync; then
+    echo "a user wrote without end"
+    exit 1
+fi
+free=$(stat -f -c %f /srv/small)
+[ "$free" -ge $((32 * 256 / 5)) ]
+timeout 60 dd if=/dev/zero of="$at/root" bs=1M count=1 conv=fsync
+[ "$(stat -f -c %f /srv/small)" -le $((free - 256)) ]
+umount "$at"
+exportfs -u 127.0.0.1:/srv/small
+umount -l /srv/small
+
 # Nobody is served what is exported no more.
 exportfs -u 127.0.0.1:/srv/shared
 if timeout 60 mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/shared "$at"; then
