@@ -4,6 +4,7 @@
 
 use crate::{
     handle::Handle,
+    status::Status,
     xdr::{padding, Reader, View, Writer, UNIT},
     Error, Result,
 };
@@ -712,6 +713,16 @@ pub enum NewTime {
     At(Time),
 }
 
+impl NewTime {
+    fn read(reader: &mut Reader<'_>) -> Result<NewTime> {
+        match reader.u32()? {
+            0 => Ok(NewTime::Now),
+            1 => Time::read(reader).map(NewTime::At),
+            _ => Err(Error::Garbled),
+        }
+    }
+}
+
 /// What a file gets, or is made with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -727,6 +738,73 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// All that there can be.
+    const ALL: Bitmap = Bitmap::of(&[
+        Attribute::SIZE,
+        Attribute::MODE,
+        Attribute::OWNER,
+        Attribute::OWNER_GROUP,
+        Attribute::TIME_ACCESS_SET,
+        Attribute::TIME_MODIFY_SET,
+        Attribute::MODE_UMASK,
+    ]);
+
+    /// What a client wants to have changed, or what to tell it if it wants
+    /// something that nobody can have.
+    pub fn read(reader: &mut Reader<'_>) -> Result<core::result::Result<Changes, Status>> {
+        let (wanted, has_more) = Bitmap::read_all(reader)?;
+        let mut values = Reader::from(reader.opaque(usize::MAX)?);
+        if let Err(status) = Changes::check(wanted, has_more) {
+            return Ok(Err(status));
+        }
+        let mut out = Changes::default();
+        let mut has_name = false;
+        for attribute in wanted.iter() {
+            let mut owner = || -> Result<Option<u32>> {
+                let owner = Owner::read(&mut values)?;
+                // The last number stands for nobody.
+                let number = match owner {
+                    Owner::Number(number) if number != u32::MAX => Some(number),
+                    _ => None,
+                };
+                has_name |= number.is_none();
+                Ok(number)
+            };
+            match attribute {
+                Attribute::OWNER => out.owner = owner()?,
+                Attribute::OWNER_GROUP => out.group = owner()?,
+                Attribute::SIZE => out.size = Some(values.u64()?),
+                Attribute::MODE => out.mode = Some(values.u32()? & 0o7777),
+                Attribute::TIME_ACCESS_SET => out.accessed = Some(NewTime::read(&mut values)?),
+                Attribute::TIME_MODIFY_SET => out.modified = Some(NewTime::read(&mut values)?),
+                _ => {
+                    let mode = values.u32()? & 0o7777;
+                    out.mode_and_umask = Some((mode, values.u32()? & 0o777));
+                }
+            }
+        }
+        values.finish()?;
+        Ok(match has_name {
+            true => Err(Status::BADOWNER),
+            false => Ok(out),
+        })
+    }
+
+    fn check(wanted: Bitmap, has_more: bool) -> core::result::Result<(), Status> {
+        let only_read = [Attributes::ALL, Filesystem::LIMITS, Filesystem::ROOM];
+        let unknown = only_read
+            .into_iter()
+            .fold(wanted.without(Changes::ALL), Bitmap::without);
+        if has_more || !unknown.is_empty() {
+            return Err(Status::ATTRNOTSUPP);
+        }
+        let has_both = wanted.has(Attribute::MODE) && wanted.has(Attribute::MODE_UMASK);
+        match has_both || !wanted.without(Changes::ALL).is_empty() {
+            true => Err(Status::INVAL),
+            false => Ok(()),
+        }
+    }
+
     pub fn bitmap(&self) -> Bitmap {
         let all = [
             (Attribute::SIZE, self.size.is_some()),
