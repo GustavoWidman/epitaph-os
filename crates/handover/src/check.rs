@@ -252,6 +252,7 @@ impl Record {
             && self.interests.is_empty()
             && self.native_queues.is_empty()
             && self.io_rings.is_empty()
+            && self.packet_rings.is_empty()
             && self.handles.is_empty()
             && self.queue_events.is_empty()
             && self.timers.is_empty()

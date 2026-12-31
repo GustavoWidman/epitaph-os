@@ -74,8 +74,8 @@ pub struct Costs {
     pub place: u64,
     pub served: u64,
     pub queue_event: u64,
-    /// A ring of `io_uring` without its pages, one of those, and a result that
-    /// found no place there.
+    /// A ring of `io_uring` without its pages, a page of one or of the ring of a
+    /// packet socket, and a result that found no place.
     pub io_ring: u64,
     pub ring_page: u64,
     pub kept_result: u64,
@@ -500,6 +500,10 @@ impl Record {
         let ring_pages = self.io_rings.iter();
         let ring_pages =
             ring_pages.map(|own| u64::from(own.shared.pages) + u64::from(own.requests.pages));
+        let ring_pages = ring_pages.chain(self.packet_rings.iter().map(|own| {
+            let ring = own.ring.as_ref();
+            ring.map_or(0, |ring| u64::from(ring.memory.pages))
+        }));
         let kept_results: usize = self.io_rings.iter().map(|own| own.kept.len()).sum();
         let pipe_pages = self.pipes.iter().map(|pipe| pipe.waiting.div_ceil(PAGE));
         let connections = || self.tcp_connections.iter();

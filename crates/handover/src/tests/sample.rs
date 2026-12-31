@@ -3049,6 +3049,7 @@ fn machine_and_program() -> Record {
         ],
         native_queues: Vec::new(),
         io_rings: Vec::new(),
+        packet_rings: Vec::new(),
         rulesets: rulesets(),
         landlock_rules: rules(),
         layers: layers(),
@@ -3324,6 +3325,7 @@ fn with_sockets() -> Record {
     add_holder(&mut record);
     super::rings::add(&mut record);
     super::native::add(&mut record);
+    super::rings::add_frames(&mut record);
     super::fuse::add(&mut record);
     record
 }

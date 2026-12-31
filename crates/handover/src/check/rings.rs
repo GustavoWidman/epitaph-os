@@ -1,9 +1,10 @@
-//! Whether the rings of `io_uring` have their memory and their files.
+//! Whether the rings of `io_uring` have their memory and their files, and those
+//! of packet sockets their memory and their sockets.
 
 use super::{each, exists, find, list_of, rising, Checked, NO_OBJECT, NO_THREAD};
 use crate::{
     order::sort_by_key,
-    parts::{Contents, File, IoRing, Owner, RingMemory, To},
+    parts::{Contents, File, IoRing, Owner, PacketRing, RingMemory, To},
     section::Section,
     Error, Record, Why, PAGE_SIZE,
 };
@@ -12,7 +13,19 @@ use crate::{
 pub fn check(record: &Record) -> Result<(), Error> {
     rising(&record.io_rings, |own| own.number)?;
     each(&record.io_rings, |own| check_ring(record, own))?;
-    check_files(record)
+    check_files(record)?;
+    rising(&record.packet_rings, |own| own.socket)?;
+    each(&record.packet_rings, |own| check_packet_ring(record, own))
+}
+
+/// The next kernel knows the layouts, and looks at the places in there.
+fn check_packet_ring(record: &Record, own: &PacketRing) -> Checked {
+    let sockets = &record.packet_sockets;
+    exists(sockets, |at| at.number, own.socket, "no such socket")?;
+    match &own.ring {
+        Some(ring) => check_memory(record, &ring.memory),
+        None => Ok(()),
+    }
 }
 
 fn check_ring(record: &Record, own: &IoRing) -> Checked {

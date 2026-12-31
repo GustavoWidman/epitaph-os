@@ -16,9 +16,9 @@ use crate::{
         Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue,
         Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
         NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketSocket, Payers, PciFunction, Pipe, Places, PosixQueue, Process, ProcessTimer,
-        PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests, Route, RouteRule,
-        Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
+        PacketRing, PacketSocket, Payers, PciFunction, Pipe, Places, PosixQueue, Process,
+        ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests, Route,
+        RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
         SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space,
         SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
         TimerFd, TrackedConnections, TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket,
@@ -121,6 +121,7 @@ pub struct Record {
     /// Those of the calls of Epitaph's own.
     pub native_queues: Vec<NativeQueue>,
     pub io_rings: Vec<IoRing>,
+    pub packet_rings: Vec<PacketRing>,
     pub rulesets: Vec<Ruleset>,
     pub landlock_rules: Vec<Rules>,
     pub layers: Vec<Layer>,
@@ -360,6 +361,7 @@ impl Record {
             epolls: Vec::new(),
             native_queues: Vec::new(),
             io_rings: Vec::new(),
+            packet_rings: Vec::new(),
             rulesets: Vec::new(),
             landlock_rules: Vec::new(),
             layers: Vec::new(),
@@ -544,6 +546,7 @@ impl Record {
         all(taker, &self.epolls)?;
         all(taker, &self.native_queues)?;
         all(taker, &self.io_rings)?;
+        all(taker, &self.packet_rings)?;
         all(taker, &self.rulesets)?;
         all(taker, &self.landlock_rules)?;
         all(taker, &self.layers)?;
@@ -798,6 +801,7 @@ pub(crate) struct Parts {
     epolls: Vec<Epoll>,
     native_queues: Vec<NativeQueue>,
     io_rings: Vec<IoRing>,
+    packet_rings: Vec<PacketRing>,
     rulesets: Vec<Ruleset>,
     landlock_rules: Vec<Rules>,
     layers: Vec<Layer>,
@@ -951,6 +955,7 @@ impl Parts {
             Epoll::KIND => found.read_into(&mut self.epolls),
             NativeQueue::KIND => found.read_into(&mut self.native_queues),
             IoRing::KIND => found.read_into(&mut self.io_rings),
+            PacketRing::KIND => found.read_into(&mut self.packet_rings),
             Ruleset::KIND => found.read_into(&mut self.rulesets),
             Rules::KIND => found.read_into(&mut self.landlock_rules),
             Layer::KIND => found.read_into(&mut self.layers),
@@ -1123,6 +1128,7 @@ impl Parts {
             epolls: self.epolls,
             native_queues: self.native_queues,
             io_rings: self.io_rings,
+            packet_rings: self.packet_rings,
             rulesets: self.rulesets,
             landlock_rules: self.landlock_rules,
             layers: self.layers,
