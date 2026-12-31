@@ -64,11 +64,19 @@ impl Queue {
             let file = match &served.what {
                 What::Connection(connection) => connection.file.as_ref(),
                 What::Listener { _file: file, .. } => Some(file),
+                What::Datagrams(datagrams) => Some(&datagrams.file),
                 What::Watched { .. } => None,
             };
             file.map_or(Ok(()), |file| push(all, file.clone()))?;
         }
         Ok(())
+    }
+
+    /// What the record has no place for in the queue.
+    pub fn why_not_kept(&self) -> Option<&'static str> {
+        let is_one = |served: &Served| matches!(served.what, What::Datagrams(_));
+        let serves_datagrams = self.state.lock().all().any(is_one);
+        serves_datagrams.then_some("serves datagrams")
     }
 
     /// Adds the sockets of the connections that it serves to `all`.
@@ -256,6 +264,7 @@ impl Known<'_> {
                 socket: _,
                 _file: file,
             } => Serves::Listener(self.files.number_of(file)?),
+            What::Datagrams(_) => return Err(refused(&"a queue that serves datagrams")),
             What::Watched { file, head } => Serves::Watched(self.watched(file, head)?),
         })
     }
