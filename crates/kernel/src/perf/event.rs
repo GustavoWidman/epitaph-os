@@ -160,7 +160,7 @@ mod news {
 /// switch, where nothing can be woken, so a timer does it as soon as the CPU
 /// takes interrupts.
 impl Expiry for Event {
-    fn expire(self: Arc<Self>, _key: TimerKey) {
+    fn expire(self: Arc<Self>, key: TimerKey) {
         let from = time::now().as_nanos();
         let news = self.news.swap(0, Ordering::SeqCst);
         if news & news::RECORDS != 0 {
@@ -179,8 +179,9 @@ impl Expiry for Event {
             self.signals.notify(PollEvents::IN);
         }
         // Many events may write to one ring, and each of them is told.
-        let share = &SHARES[percpu::this().id].0;
-        share.lock().spend(from, time::now().as_nanos());
+        let mut share = SHARES[percpu::this().id].0.lock();
+        share.come(key.deadline().as_nanos(), from);
+        share.spend(from, time::now().as_nanos());
     }
 }
 
@@ -421,7 +422,11 @@ impl Event {
     fn beat(&self, index: usize, key: TimerKey) {
         let now = time::now().as_nanos();
         let cpu = percpu::this();
-        let full_until = SHARES[cpu.id].0.lock().full_until(now);
+        let full_until = {
+            let mut share = SHARES[cpu.id].0.lock();
+            share.come(key.deadline().as_nanos(), now);
+            share.full_until(now)
+        };
         let period = {
             let mut counter = self.tallies[index].0.lock();
             if counter.timer != Some(key) {
