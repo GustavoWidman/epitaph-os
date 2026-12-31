@@ -151,6 +151,49 @@ fn the_kvm_abi_matches_the_headers() {
             padding
         }
     );
+    layout!(
+        file,
+        "struct kvm_enable_cap",
+        EnableCap {
+            cap,
+            flags,
+            args,
+            pad
+        }
+    );
+    layout!(
+        file,
+        "struct kvm_irqfd",
+        Irqfd {
+            fd,
+            gsi,
+            flags,
+            resamplefd,
+            pad
+        }
+    );
+    layout!(
+        file,
+        "struct kvm_msi",
+        Msi {
+            address_lo,
+            address_hi,
+            data,
+            flags,
+            devid,
+            pad
+        }
+    );
+    file.size(
+        "struct kvm_irq_level",
+        size_of::<IrqLevel>(),
+        align_of::<IrqLevel>(),
+    );
+    file.size(
+        "struct kvm_irq_routing_entry",
+        size_of::<RoutingEntry>(),
+        align_of::<RoutingEntry>(),
+    );
     file.size(
         "struct kvm_vcpu_events",
         size_of::<VcpuEvents>(),
@@ -213,6 +256,25 @@ fn the_nameless_parts_match_the_headers() {
         offset_of!(VcpuEvents, exception_payload),
     );
 
+    at("kvm_irq_level", "irq", offset_of!(IrqLevel, irq));
+    at("kvm_irq_level", "level", offset_of!(IrqLevel, level));
+    at("kvm_irq_routing", "entries", 2 * size_of::<u32>());
+    const ROUTE: &str = "kvm_irq_routing_entry";
+    at(ROUTE, "gsi", offset_of!(RoutingEntry, gsi));
+    at(ROUTE, "type", offset_of!(RoutingEntry, kind));
+    at(ROUTE, "flags", offset_of!(RoutingEntry, flags));
+    at(
+        ROUTE,
+        "u.msi.address_lo",
+        offset_of!(RoutingEntry, address_lo),
+    );
+    at(
+        ROUTE,
+        "u.msi.address_hi",
+        offset_of!(RoutingEntry, address_hi),
+    );
+    at(ROUTE, "u.msi.data", offset_of!(RoutingEntry, data));
+
     const RUN: &str = "kvm_run";
     at(
         RUN,
@@ -240,6 +302,7 @@ fn the_nameless_parts_match_the_headers() {
     at(RUN, "mmio.data", exit + offset_of!(Mmio, data));
     at(RUN, "mmio.len", exit + offset_of!(Mmio, len));
     at(RUN, "mmio.is_write", exit + offset_of!(Mmio, is_write));
+    at(RUN, "eoi.vector", exit);
     const FAILURE: &str = "emulation_failure";
     let failure = |field: &str| format!("{FAILURE}.{field}");
     at(

@@ -17,8 +17,13 @@ values! {
     KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
     KVM_SET_TSS_ADDR: u32 = 0xae47;
     KVM_SET_IDENTITY_MAP_ADDR: u32 = 0x4008_ae48;
+    KVM_IRQ_LINE: u32 = 0x4008_ae61;
+    KVM_SET_GSI_ROUTING: u32 = 0x4008_ae6a;
+    KVM_IRQFD: u32 = 0x4020_ae76;
     KVM_SET_CLOCK: u32 = 0x4030_ae7b;
     KVM_GET_CLOCK: u32 = 0x8030_ae7c;
+    KVM_ENABLE_CAP: u32 = 0x4068_aea3;
+    KVM_SIGNAL_MSI: u32 = 0x4020_aea5;
 
     KVM_RUN: u32 = 0xae80;
     KVM_GET_REGS: u32 = 0x8090_ae81;
@@ -29,6 +34,8 @@ values! {
     KVM_GET_MSRS: u32 = 0xc008_ae88;
     KVM_SET_MSRS: u32 = 0x4008_ae89;
     KVM_SET_SIGNAL_MASK: u32 = 0x4004_ae8b;
+    KVM_GET_LAPIC: u32 = 0x8400_ae8e;
+    KVM_SET_LAPIC: u32 = 0x4400_ae8f;
     KVM_SET_CPUID2: u32 = 0x4008_ae90;
     KVM_GET_CPUID2: u32 = 0xc008_ae91;
     KVM_GET_MP_STATE: u32 = 0x8004_ae98;
@@ -46,6 +53,7 @@ values! {
     KVM_GET_XCRS: u32 = 0x8188_aea6;
     KVM_SET_XCRS: u32 = 0x4188_aea7;
 
+    KVM_CAP_IRQCHIP: u64 = 0;
     KVM_CAP_USER_MEMORY: u64 = 3;
     KVM_CAP_SET_TSS_ADDR: u64 = 4;
     KVM_CAP_EXT_CPUID: u64 = 7;
@@ -55,8 +63,10 @@ values! {
     KVM_CAP_SYNC_MMU: u64 = 16;
     KVM_CAP_DESTROY_MEMORY_REGION_WORKS: u64 = 21;
     KVM_CAP_USER_NMI: u64 = 22;
+    KVM_CAP_IRQ_ROUTING: u64 = 25;
     KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: u64 = 30;
     KVM_CAP_MCE: u64 = 31;
+    KVM_CAP_IRQFD: u64 = 32;
     KVM_CAP_SET_IDENTITY_MAP_ADDR: u64 = 37;
     KVM_CAP_ADJUST_CLOCK: u64 = 39;
     KVM_CAP_INTERNAL_ERROR_DATA: u64 = 40;
@@ -67,8 +77,12 @@ values! {
     KVM_CAP_XCRS: u64 = 56;
     KVM_CAP_GET_TSC_KHZ: u64 = 61;
     KVM_CAP_MAX_VCPUS: u64 = 66;
+    KVM_CAP_TSC_DEADLINE_TIMER: u64 = 72;
+    KVM_CAP_SIGNAL_MSI: u64 = 77;
     KVM_CAP_READONLY_MEM: u64 = 81;
+    KVM_CAP_ENABLE_CAP_VM: u64 = 98;
     KVM_CAP_CHECK_EXTENSION_VM: u64 = 105;
+    KVM_CAP_SPLIT_IRQCHIP: u64 = 121;
     KVM_CAP_MAX_VCPU_ID: u64 = 128;
     KVM_CAP_IMMEDIATE_EXIT: u64 = 136;
 
@@ -80,6 +94,7 @@ values! {
     KVM_EXIT_FAIL_ENTRY: u32 = 9;
     KVM_EXIT_INTR: u32 = 10;
     KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+    KVM_EXIT_IOAPIC_EOI: u32 = 26;
     KVM_INTERNAL_ERROR_EMULATION: u32 = 1;
     KVM_INTERNAL_ERROR_EMULATION_FLAG_INSTRUCTION_BYTES: u64 = 1;
 
@@ -87,7 +102,11 @@ values! {
     KVM_MEM_READONLY: u32 = 2;
     KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1;
     KVM_MP_STATE_RUNNABLE: u32 = 0;
+    KVM_MP_STATE_UNINITIALIZED: u32 = 1;
+    KVM_MP_STATE_INIT_RECEIVED: u32 = 2;
     KVM_MP_STATE_HALTED: u32 = 3;
+    KVM_IRQ_ROUTING_MSI: u32 = 2;
+    KVM_IRQFD_FLAG_DEASSIGN: u32 = 1;
     KVM_VCPUEVENT_VALID_NMI_PENDING: u32 = 1;
     KVM_VCPUEVENT_VALID_SHADOW: u32 = 4;
 }
@@ -205,6 +224,68 @@ pod! {
         pub guest_phys_addr: u64,
         pub memory_size: u64,
         pub userspace_addr: u64,
+    }
+    size = 32;
+}
+
+pod! {
+    /// `struct kvm_enable_cap`.
+    pub struct EnableCap {
+        pub cap: u32,
+        pub flags: u32,
+        pub args: [u64; 4],
+        pub pad: [u8; 64],
+    }
+    size = 104;
+}
+
+pod! {
+    /// `struct kvm_irq_level`, whose number is in a union.
+    pub struct IrqLevel {
+        pub irq: u32,
+        pub level: u32,
+    }
+    size = 8;
+}
+
+pod! {
+    /// `struct kvm_irq_routing_entry` with a `struct kvm_irq_routing_msi`. Some
+    /// follow a count and flags of eight bytes.
+    pub struct RoutingEntry {
+        pub gsi: u32,
+        pub kind: u32,
+        pub flags: u32,
+        pub pad: u32,
+        pub address_lo: u32,
+        pub address_hi: u32,
+        pub data: u32,
+        pub pad1: u32,
+        pub more: [u64; 2],
+    }
+    size = 48;
+}
+
+pod! {
+    /// `struct kvm_irqfd`.
+    pub struct Irqfd {
+        pub fd: u32,
+        pub gsi: u32,
+        pub flags: u32,
+        pub resamplefd: u32,
+        pub pad: [u8; 16],
+    }
+    size = 32;
+}
+
+pod! {
+    /// `struct kvm_msi`.
+    pub struct Msi {
+        pub address_lo: u32,
+        pub address_hi: u32,
+        pub data: u32,
+        pub flags: u32,
+        pub devid: u32,
+        pub pad: [u8; 12],
     }
     size = 32;
 }
