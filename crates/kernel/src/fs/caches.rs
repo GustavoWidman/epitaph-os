@@ -426,7 +426,8 @@ pub fn drop_idle(choice: &Choice, want: usize) -> usize {
         Some(_) => 0,
     };
     match unused {
-        0 => drop_in_turns(choice, want, &[false]),
+        // The rest of a turn, and a whole one for those before it.
+        0 => drop_in_turns(choice, want, &[false, false]),
         _ => unused,
     }
 }
