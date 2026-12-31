@@ -4,6 +4,16 @@ let
   llvm = host.llvmPackages;
   arch = target.stdenv.hostPlatform.parsed.cpu.name;
   cc = import ../linux-cc.nix { inherit host target; };
+  inherit (host) lib;
+  # What cases are only built with.
+  libraries = with target; [
+    acl
+    attr
+    libaio
+    libcap
+  ];
+  headers = map (library: "-I${lib.getDev library}/include") libraries;
+  linked = map (library: "-L${lib.getLib library}/lib -Wl,-rpath,${lib.getLib library}/lib") libraries;
   tests = host.stdenv.mkDerivation rec {
     pname = "ltp-${arch}";
     version = "20260930";
@@ -14,7 +24,7 @@ let
     nativeBuildInputs = [ llvm.llvm host.bison host.flex host.pkg-config ];
     configurePhase = ''
       patchShebangs configure lib/gen_version.sh
-      LDFLAGS=-Wl,-s HOSTCC=cc CC=${cc} AR=llvm-ar RANLIB=llvm-ranlib ./configure \
+      CPPFLAGS="${toString headers}" LDFLAGS="-Wl,-s ${toString linked}" HOSTCC=cc CC=${cc} AR=llvm-ar RANLIB=llvm-ranlib ./configure \
         --build=${host.stdenv.buildPlatform.config} --host=${arch}-unknown-linux-gnu \
         --prefix=$out --without-modules --without-numa --without-tirpc
     '';

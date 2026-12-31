@@ -69,8 +69,8 @@ msgctl05 semctl08 shmctl06
 fcntl24 fcntl24_64 fcntl25 fcntl25_64 fcntl26 fcntl26_64 fcntl32 fcntl32_64
 # Needs more space or memory.
 mallinfo2_01 sendfile09 sendfile09_64
-# No ACL headers.
-getxattr05 listxattr04
+# No securityfs LSM list.
+listxattr04
 # No NUMA library.
 get_mempolicy01 get_mempolicy02 mbind01 mbind02 mbind03 mbind04 migrate_pages01
 migrate_pages02 move_pages01 move_pages02 move_pages03 move_pages04 move_pages05
@@ -84,11 +84,6 @@ quotactl02 quotactl03 quotactl05 quotactl07
 chmod07 fchmod02
 # No key notifications.
 wqueue01 wqueue02 wqueue03 wqueue04 wqueue05 wqueue06 wqueue07 wqueue08 wqueue09
-# No libaio.
-eventfd06 io_cancel02 io_destroy01 io_getevents02 io_pgetevents01
-io_pgetevents02 io_setup01 io_submit01
-# No libcap headers.
-prctl07
 # No performance counter.
 perf_event_open02
 # No protection keys.
