@@ -129,6 +129,12 @@ impl Mapped {
         }
     }
 
+    /// Where the byte `at` is, for a call that reads it.
+    pub fn address(&self, at: usize) -> u64 {
+        assert!(at < self.len);
+        self.start as u64 + at as u64
+    }
+
     pub fn try_sync(&self) -> Result<u64, i32> {
         const MS_SYNC: u64 = 4;
         call(Sys::msync, [self.start as u64, self.len as u64, MS_SYNC])

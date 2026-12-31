@@ -1146,6 +1146,7 @@ pub(super) const WIREGUARD_TEST: &str = "kexec::wireguard";
 pub(super) const KEXEC_NFS_TEST: &str = "kexec::nfs";
 pub(super) const NFS_WATCHED_TEST: &str = "kexec::nfs_watched";
 pub(super) const NFS_CARRIED_TEST: &str = "kexec::nfs_carried";
+pub(super) const NFS_SILENT_TEST: &str = "kexec::nfs_silent";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
@@ -1189,6 +1190,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     KEXEC_NFS_TEST,
     NFS_WATCHED_TEST,
     NFS_CARRIED_TEST,
+    NFS_SILENT_TEST,
     INTERFACES_TEST,
     FAR_END_TEST,
     FILTER_TEST,
@@ -1778,7 +1780,12 @@ impl Boot<'_> {
 
     /// Whether there is another machine at the end of its cable.
     pub(super) fn has_other_beside(&self) -> bool {
-        let of_kexec = [KEXEC_NFS_TEST, NFS_WATCHED_TEST, NFS_CARRIED_TEST];
+        let of_kexec = [
+            KEXEC_NFS_TEST,
+            NFS_WATCHED_TEST,
+            NFS_CARRIED_TEST,
+            NFS_SILENT_TEST,
+        ];
         self.variant
             .alone
             .is_some_and(|name| of_kexec.contains(&name) || NFS_TESTS.contains(&name))
