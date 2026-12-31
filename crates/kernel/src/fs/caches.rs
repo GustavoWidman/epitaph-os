@@ -386,6 +386,7 @@ fn clocked() -> impl Iterator<Item = Arc<dyn Clocked>> {
         .chain(cairn::clocked())
         .chain(fuse::clocked())
         .chain(nfs::clocked())
+        .chain(vfat::pages::clocked())
 }
 
 /// Drops up to about `want` clean file pages of `choice` that programs map and
@@ -614,6 +615,7 @@ pub fn unmap_of(choice: &Choice, want: usize) -> usize {
             &|want| cairn::unmap_of(choice, want),
             &|want| fuse::unmap_of(choice, want),
             &|want| nfs::unmap_of(choice, want),
+            &|want| vfat::pages::unmap_of(choice, want),
         ],
     )
 }
@@ -636,6 +638,7 @@ pub fn write_back_of(account: Option<&Account>) {
     cairn::write_back_of(account);
     fuse::write_back_of(account);
     nfs::write_back_of(account);
+    vfat::pages::write_back_of(account);
 }
 
 /// Whether pages that are charged to `account` or below it, or any, may go

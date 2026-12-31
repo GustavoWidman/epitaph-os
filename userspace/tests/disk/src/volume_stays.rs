@@ -12,6 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 use cases::identity::{expect, must};
+use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_RW};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{at, call, text, Sys, EAGAIN, EBUSY};
 use cases::sys;
@@ -131,6 +132,7 @@ fn children() -> Vec<Child> {
         }),
         Child::new("that lists a directory", lists),
         Child::new("with a lock", locks),
+        Child::new("with mappings", maps),
         running(),
     ]
 }
@@ -213,6 +215,37 @@ fn locks() -> impl FnMut() {
         let other = must(File::open(&path), &path);
         expect(lock(&other), Err(EAGAIN), "a lock of another");
         must(lock(&file), "a lock that it has");
+    }
+}
+
+/// Has a file mapped twice, and stores to one mapping what nobody syncs.
+fn maps() -> impl FnMut() {
+    const PAGES: usize = 40;
+    let path = path_of("mapped");
+    let mut content = Rng(77).bytes(PAGES * PAGE - 9);
+    must(fs::write(&path, &content), &path);
+    let file = must(File::options().read(true).write(true).open(&path), &path);
+    let map = |flags| {
+        let region = Region::map(PAGES, PROT_RW, flags, file.as_raw_fd());
+        must(region, "mmap")
+    };
+    let (shared, own) = (map(MAP_SHARED), map(MAP_PRIVATE));
+    drop(file);
+    own.set(1, 1);
+    let mut number = 0;
+    move || {
+        number += 1;
+        let page = 3 * number;
+        content[page * PAGE] = number as u8;
+        shared.set(page, number as u8);
+        let has = must(fs::read(&path), &path);
+        expect(has == content, true, "the bytes of a mapped file");
+        for page in 0..PAGES {
+            expect(shared.get(page), content[page * PAGE], "a shared mapping");
+        }
+        expect(own.get(1), 1, "what only one process has");
+        // It took no copy of the others.
+        expect(own.get(page), number as u8, "a private mapping");
     }
 }
 
