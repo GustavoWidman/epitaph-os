@@ -16,8 +16,9 @@ mod x86_64 {
     use std::{
         arch::asm,
         fs::{read_to_string, File},
+        io::Write,
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
-        slice,
+        slice, thread,
         time::Duration,
     };
 
@@ -35,7 +36,9 @@ mod x86_64 {
 
     const EINTR: i32 = 4;
     const EIO: i32 = 5;
+    const ENXIO: i32 = 6;
     const E2BIG: i32 = 7;
+    const EBUSY: i32 = 16;
     const EEXIST: i32 = 17;
     const EINVAL: i32 = 22;
     const ENOTTY: i32 = 25;
@@ -57,6 +60,13 @@ mod x86_64 {
     const DEVICES: u64 = 0xfee0_0000;
     const READ_ONLY: u64 = 0x40_0000;
     const END: u64 = (PAGES * PAGE) as u64;
+
+    /// Where another CPU starts.
+    const START: u64 = 0xa000;
+    /// Interrupts whose handlers tell the CPU's controller that they are over.
+    const WITH_END: [u64; 3] = [0x41, 0x42, 0x43];
+    /// Of the controller that the owner has.
+    const PINS: u64 = 24;
 
     const PRESENT: u64 = 1 << 0;
     const WRITABLE: u64 = 1 << 1;
@@ -86,14 +96,43 @@ mod x86_64 {
         }};
     }
 
+    /// The kernel has the controllers of the CPUs, and the owner one with so many
+    /// pins.
+    fn split(pins: u64) -> EnableCap {
+        EnableCap {
+            cap: KVM_CAP_SPLIT_IRQCHIP as u32,
+            args: [pins, 0, 0, 0],
+            ..EnableCap::zeroed()
+        }
+    }
+
     /// Why the guest stopped.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Stop {
-        In { port: u16, size: u8 },
-        Out { port: u16, size: u8, value: u32 },
-        Load { at: u64, size: u32 },
-        Store { at: u64, size: u32, value: u64 },
-        Unknown { size: u8, bytes: [u8; 15] },
+        In {
+            port: u16,
+            size: u8,
+        },
+        Out {
+            port: u16,
+            size: u8,
+            value: u32,
+        },
+        Load {
+            at: u64,
+            size: u32,
+        },
+        Store {
+            at: u64,
+            size: u32,
+            value: u64,
+        },
+        Unknown {
+            size: u8,
+            bytes: [u8; 15],
+        },
+        /// It is through with this interrupt.
+        Ended(u8),
         Other(u32),
     }
 
@@ -161,6 +200,17 @@ mod x86_64 {
         /// One whose CPU has 64 bits and is at `code`.
         fn new(kvm: &File, code: &[u8]) -> Machine {
             let machine = owned(ioctl(kvm, KVM_CREATE_VM, 0), "a machine");
+            Machine::of(kvm, machine, code)
+        }
+
+        /// The same, and the kernel has the controllers of its CPUs.
+        fn with_controllers(kvm: &File, code: &[u8]) -> Machine {
+            let machine = owned(ioctl(kvm, KVM_CREATE_VM, 0), "a machine");
+            must(set(&machine, KVM_ENABLE_CAP, &split(PINS)), "controllers");
+            Machine::of(kvm, machine, code)
+        }
+
+        fn of(kvm: &File, machine: OwnedFd, code: &[u8]) -> Machine {
             let memory = Region::anonymous(PAGES, MAP_PRIVATE);
             let read_only = Region::anonymous(1, MAP_PRIVATE);
             let slots = [
@@ -205,6 +255,14 @@ mod x86_64 {
                 let at = HANDLERS + 16 * vector;
                 self.write(at, &[0xe6, vector as u8]);
                 self.write(at + 2, code!("hlt", "iretq"));
+                let gate = at & 0xffff | 8 << 16 | 0x8e << 40;
+                self.write(IDT + 16 * vector, &gate.to_le_bytes());
+            }
+            for vector in WITH_END {
+                let at = HANDLERS + 16 * vector;
+                self.write(at, &[0xe6, vector as u8]);
+                let end = code!("mov dword ptr [rbx + 0xb0], 0", "iretq");
+                self.write(at + 2, end);
                 let gate = at & 0xffff | 8 << 16 | 0x8e << 40;
                 self.write(IDT + 16 * vector, &gate.to_le_bytes());
             }
@@ -333,6 +391,7 @@ mod x86_64 {
                         bytes: error.insn_bytes,
                     }
                 }
+                KVM_EXIT_IOAPIC_EOI => Stop::Ended(more[0]),
                 other => Stop::Other(other),
             }
         }
@@ -617,6 +676,155 @@ mod x86_64 {
         guest.cpu.wants(HALTED);
     }
 
+    /// The handler of `vector` ran, or the guest stored to the port itself.
+    fn interrupt(vector: u16, value: u32) -> Stop {
+        Stop::Out {
+            port: vector,
+            size: 1,
+            value,
+        }
+    }
+
+    /// The controller of a CPU in the kernel: interrupts that the CPU sends
+    /// itself, that its timer sends and that its owner does.
+    fn controllers(kvm: &File) {
+        let guest = Machine::with_controllers(
+            kvm,
+            code!(
+                "mov dword ptr [rbx + 0xf0], 0x1ff",
+                "sti",
+                // One to itself.
+                "mov dword ptr [rbx + 0x300], 0x40041",
+                "cli",
+                // The timer, after 20 ms.
+                "mov dword ptr [rbx + 0x3e0], 0xb",
+                "mov dword ptr [rbx + 0x320], 0x42",
+                "mov dword ptr [rbx + 0x380], 20000000",
+                "sti",
+                "hlt",
+                "out 0x10, al",
+                // Something more important than an interrupt to itself.
+                "mov eax, 5",
+                "mov cr8, rax",
+                "mov dword ptr [rbx + 0x300], 0x40043",
+                "out 0x11, al",
+                "xor eax, eax",
+                "mov cr8, rax",
+                "2:",
+                "hlt",
+                "jmp 2b",
+            ),
+        );
+        let (machine, cpu) = (&guest.machine, &guest.cpu);
+        for (port, value) in [(0x41, 0), (0x42, 0), (0x10, 0), (0x11, 5), (0x43, 0)] {
+            cpu.wants(interrupt(port, value));
+        }
+
+        // It waits, and takes no part of its owner.
+        interrupt_after(Duration::from_millis(50));
+        check("a halted CPU until a signal", cpu.go(), Err(EINTR));
+        let state = || get::<u32>(cpu, KVM_GET_MP_STATE);
+        check("what it does", state(), KVM_MP_STATE_HALTED);
+
+        let message = Msi {
+            address_lo: 0xfee0_0000,
+            data: 0x41,
+            ..Msi::zeroed()
+        };
+        let send = || set(machine, KVM_SIGNAL_MSI, &message);
+        check("a message", send(), Ok(1));
+        check("the same before it came", send(), Ok(0));
+        cpu.wants(interrupt(0x41, 0));
+
+        let mut routes = List::<RoutingEntry, 2>::new(2);
+        // A line that stays up, and a device that sends a message itself.
+        for (route, (gsi, data)) in routes.entries.iter_mut().zip([(4, 0xc043), (30, 0x42)]) {
+            *route = RoutingEntry {
+                gsi,
+                kind: KVM_IRQ_ROUTING_MSI,
+                address_lo: 0xfee0_0000,
+                data,
+                ..RoutingEntry::zeroed()
+            };
+        }
+        check("routes", routes.ask(machine, KVM_SET_GSI_ROUTING), Ok(0));
+        let line = IrqLevel { irq: 4, level: 1 };
+        must(set(machine, KVM_IRQ_LINE, &line), "raising a line");
+        cpu.wants(interrupt(0x43, 0));
+        cpu.wants(Stop::Ended(0x43));
+
+        let event = owned(call(Sys::eventfd2, [0, 0]), "an eventfd");
+        let wire = Irqfd {
+            fd: event.as_raw_fd() as u32,
+            gsi: 30,
+            ..Irqfd::zeroed()
+        };
+        let signal =
+            || File::from(must(event.try_clone(), "a copy")).write_all(&1_u64.to_ne_bytes());
+        must(signal(), "a signal before anybody listens");
+        check("an eventfd", set(machine, KVM_IRQFD, &wire), Ok(0));
+        check("once more", set(machine, KVM_IRQFD, &wire), Err(EBUSY));
+        cpu.wants(interrupt(0x42, 0));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                must(signal(), "a signal while the CPU waits");
+            });
+            cpu.wants(interrupt(0x42, 0));
+        });
+        let cut = Irqfd {
+            flags: KVM_IRQFD_FLAG_DEASSIGN,
+            ..wire
+        };
+        check("taking it away", set(machine, KVM_IRQFD, &cut), Ok(0));
+        must(signal(), "a signal that nobody listens to");
+        check("an eventfd again", set(machine, KVM_IRQFD, &wire), Ok(0));
+        cpu.wants(interrupt(0x42, 0));
+        // The machine goes on without one that no program has any more.
+        drop(event);
+        check("another message", send(), Ok(1));
+        cpu.wants(interrupt(0x41, 0));
+
+        let mut registers: [u32; 256] = get(cpu, KVM_GET_LAPIC);
+        check("a register", registers[0xf0 / 4], 0x1ff);
+        // The rank, which `CR8` has a part of.
+        registers[0x80 / 4] = 0x20;
+        check("setting them", set(cpu, KVM_SET_LAPIC, &registers), Ok(0));
+        let sregs: Sregs = get(cpu, KVM_GET_SREGS);
+        check("the rank after that", sregs.cr8, 2);
+    }
+
+    /// One CPU starts another, which waits for that.
+    fn another_cpu(kvm: &File) {
+        let guest = Machine::with_controllers(
+            kvm,
+            code!(
+                "mov dword ptr [rbx + 0xf0], 0x1ff",
+                "mov dword ptr [rbx + 0x310], 0x1000000",
+                "mov dword ptr [rbx + 0x300], 0x4500",
+                "mov dword ptr [rbx + 0x300], 0x460a",
+                "out 0x10, al",
+            ),
+        );
+        let second = Cpu::new(kvm, &guest.machine, 1);
+        // Of 16 bits: `mov al, 7`, `out 0x12, al` and `hlt`.
+        guest.write(START, &[0xb0, 7, 0xe6, 0x12, 0xf4]);
+        let state = || get::<u32>(&second, KVM_GET_MP_STATE);
+        interrupt_after(Duration::from_millis(50));
+        check("a CPU that nobody started", second.go(), Err(EINTR));
+        check("what it does", state(), KVM_MP_STATE_UNINITIALIZED);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                guest.cpu.wants(interrupt(0x10, 0));
+            });
+            second.wants(interrupt(0x12, 7));
+        });
+        check("what it does after that", state(), KVM_MP_STATE_RUNNABLE);
+        let sregs: Sregs = get(&second, KVM_GET_SREGS);
+        check("where it started", sregs.cs.base, START);
+    }
+
     /// What a program gets that asks for what there is not.
     fn refusals(kvm: &File) {
         let guest = Machine::new(kvm, &[0xf4]);
@@ -643,6 +851,11 @@ mod x86_64 {
         );
         // An interrupt controller.
         check("a request too many", ioctl(machine, 0xae60, 0), Err(ENOTTY));
+        let late = set(machine, KVM_ENABLE_CAP, &split(PINS));
+        check("controllers after a CPU", late, Err(EEXIST));
+        let line = IrqLevel { irq: 4, level: 1 };
+        let nowhere = set(machine, KVM_IRQ_LINE, &line);
+        check("a line without them", nowhere, Err(ENXIO));
         let region = MemoryRegion {
             slot: 2,
             memory_size: PAGE as u64,
@@ -721,6 +934,8 @@ mod x86_64 {
         control(&kvm);
         unknown(&kvm);
         interrupts(&kvm);
+        controllers(&kvm);
+        another_cpu(&kvm);
         println!("a guest had its devices, interrupts and memory");
     }
 }
