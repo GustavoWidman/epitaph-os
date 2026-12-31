@@ -33,7 +33,7 @@ const MANY: usize = 3000;
 /// The lines of the file `big`, which takes several requests to read.
 const LINES: usize = 1_000_000;
 
-fn main() {
+pub fn main() {
     if serves() {
         return serve();
     }

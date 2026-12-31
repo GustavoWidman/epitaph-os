@@ -1,6 +1,7 @@
 //! A test whose machine has another one beside it, at the other end of the
-//! cable of its card. That one runs the same test on Linux with `serves` among
-//! the kernel's options, and is up before the first starts.
+//! cable of its card. That one runs the same test with `serves` among the
+//! kernel's options, on Linux unless the test is about Epitaph's server, and is
+//! up before the first starts.
 
 use std::env;
 use std::fs;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::boot::{Report, Session};
-use super::catalog::{nfs_options, Boot, Kernel};
+use super::catalog::{nfs_options, Boot};
 use super::report::Raw;
 use crate::commands::{scaled, wait_for_serial_contains, QemuOutput};
 use crate::net::Cable;
@@ -45,7 +46,7 @@ impl Beside {
     ) -> Result<Self, String> {
         let cable = socket_path();
         let mut other = boot.clone();
-        other.kernel = Kernel::Linux;
+        other.kernel = boot.kernel_beside();
         other.cpus = CPUS;
         other.variant.cable = Some(Cable::At(cable.clone()));
         other.variant.options = Some(options.into());

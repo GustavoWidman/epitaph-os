@@ -40,7 +40,7 @@ fn at(name: &str) -> String {
     format!("{AT}/{name}")
 }
 
-fn main() {
+pub fn main() {
     if serves() {
         return serve();
     }

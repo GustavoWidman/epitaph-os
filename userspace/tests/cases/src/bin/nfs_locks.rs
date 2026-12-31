@@ -37,7 +37,7 @@ const OPTIONS: &str = "vers=4.2,actimeo=600";
 /// How long somebody waits at most for a lock that is free.
 const SOON: Duration = Duration::from_secs(5);
 
-fn main() {
+pub fn main() {
     if serves() {
         return serve();
     }
