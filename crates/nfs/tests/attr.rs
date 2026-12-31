@@ -3,8 +3,11 @@ mod common;
 use buffer::Bytes;
 use common::hex;
 use nfs::{
-    attr::{self, Attribute, Attributes, Bitmap, Filesystem, Fsid, Kind, Owner, Time},
+    attr::{
+        self, Attribute, Attributes, Bitmap, Changes, Filesystem, Fsid, Kind, NewTime, Owner, Time,
+    },
     handle::{Handle, StateId},
+    status::Status,
     xdr::{Reader, Writer},
     Error, Result,
 };
@@ -159,6 +162,85 @@ fn a_list_is_written_as_it_is_read() {
         &written(wanted)[0][..],
         hex("00000001 00000010 00000008 00000000 00000002")
     );
+}
+
+/// What a client writes is what a server reads, and it notices what is missing.
+#[test]
+fn changes_are_read_as_they_are_written() {
+    let all = Changes {
+        size: Some(1 << 40),
+        mode: Some(0o4755),
+        mode_and_umask: None,
+        owner: Some(0),
+        group: Some(1000),
+        accessed: Some(NewTime::Now),
+        modified: Some(NewTime::At(Time {
+            seconds: -5,
+            nanoseconds: 6,
+        })),
+    };
+    let new = Changes {
+        mode_and_umask: Some((0o666, 0o022)),
+        ..Changes::default()
+    };
+    for changes in [all, new, Changes::default()] {
+        let mut writer = Writer::new();
+        changes.write(&mut writer);
+        let bytes = writer.finish().unwrap().bytes;
+        let read = |bytes: &[u8]| {
+            let pieces = [Bytes::copy_from(bytes)];
+            let mut reader = Reader::new(&pieces);
+            let changes = Changes::read(&mut reader)?;
+            reader.finish().map(|()| changes)
+        };
+        assert_eq!(read(&bytes), Ok(Ok(changes)));
+        for len in 0..bytes.len() {
+            assert_eq!(read(&bytes[..len]), Err(Error::Garbled), "{len}");
+        }
+    }
+}
+
+#[test]
+fn changes_that_nobody_can_have_are_refused() {
+    for (bytes, status) in [
+        // The kind of a file, and how much room there is.
+        ("00000001 00000002 00000004 00000001", Status::INVAL),
+        ("00000002 00000000 00001000 00000000", Status::INVAL),
+        // Two modes.
+        (
+            "00000003 00000000 00000002 00020000 00000000",
+            Status::INVAL,
+        ),
+        // An access list, one that does not exist, and one behind all words.
+        ("00000001 00001000 00000004 00000000", Status::ATTRNOTSUPP),
+        (
+            "00000003 00000000 00000000 80000000 00000000",
+            Status::ATTRNOTSUPP,
+        ),
+        (
+            "00000004 00000000 00000000 00000000 00000001 00000000",
+            Status::ATTRNOTSUPP,
+        ),
+        // An owner that is a name, and the number that stands for nobody.
+        (
+            "00000002 00000000 00000010 00000008 00000001 61000000",
+            Status::BADOWNER,
+        ),
+        (
+            "00000002 00000000 00000020 00000010 0000000a 34323934393637323935 0000",
+            Status::BADOWNER,
+        ),
+    ] {
+        assert_eq!(read(bytes, Changes::read), Ok(Err(status)), "{bytes}");
+    }
+    for bytes in [
+        // A time that is neither one.
+        "00000002 00000000 00010000 00000004 00000002",
+        // The values are longer than they say.
+        "00000001 00000010 0000000c 000000000000000000000000",
+    ] {
+        assert_eq!(read(bytes, Changes::read), Err(Error::Garbled), "{bytes}");
+    }
 }
 
 #[test]
