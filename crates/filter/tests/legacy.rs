@@ -422,10 +422,19 @@ fn both_kinds_of_nat_go_in_one_order() {
     assert_eq!(arrives(&world), web);
     // The newer one of two with the same priority is asked first, and what it
     // decides holds.
+    let mut world = with(false, NAT);
+    world.load(&redirecting());
+    assert_eq!(arrives(&world), (ip("192.0.2.1"), 9));
     let mut world = World::new();
     world.load(&redirecting());
     replace(&mut world, false, NAT).expect("a good table");
     assert_eq!(arrives(&world), web);
+    // One that is replaced stays where it is.
+    let mut world = World::new();
+    open(&mut world, false, Which::Nat);
+    world.load(&redirecting());
+    replace(&mut world, false, NAT).expect("a good table");
+    assert_eq!(arrives(&world), (ip("192.0.2.1"), 9));
 }
 
 #[test]
@@ -813,4 +822,68 @@ fn a_program_reads_and_adds_counters() {
     info[..3].copy_from_slice(b"raw");
     put(&mut info, 32, 3);
     assert_eq!(legacy::addition(&info), Ok((Which::Raw, 48)));
+}
+
+/// The next kernel has the same tables, which count on from where they were.
+#[test]
+fn another_kernel_goes_on_with_it() {
+    let mut world = World::new();
+    world.load(&redirecting());
+    replace(&mut world, true, FILTER6).expect("a good table");
+    replace(&mut world, false, NAT).expect("a good table");
+    replace(&mut world, false, FILTER).expect("a good table");
+    let ping = || packet(ip("10.0.0.5"), ip(ROUTER), 1, &[8, 0, 0, 0, 0, 0, 0, 0], 2);
+    let output = |world: &World| {
+        let mut packet = datagram(to_udp(ROUTER, "10.0.0.5", 9));
+        let meta = &mut Meta::default();
+        world.hook(Hook::Output, &mut packet, meta, None, Some(&INSIDE))
+    };
+    // The first of two pings that the limit allows, and the first of every two
+    // packets that go.
+    assert_eq!(input(&world, ping(), &INSIDE), Outcome::Accept);
+    assert_eq!(output(&world), Outcome::Drop);
+    assert_eq!(arrives(&world), (ip("10.0.0.2"), 8080));
+    let blobs = |world: &World| -> Vec<Vec<u8>> {
+        let tables = world.ruleset.legacy.iter();
+        tables
+            .map(|table| table.blob().expect("the entries"))
+            .collect()
+    };
+    let before = blobs(&world);
+    world.go_on().expect("the next kernel goes on");
+    assert!(blobs(&world) == before);
+    assert_eq!(output(&world), Outcome::Accept);
+    assert_eq!(output(&world), Outcome::Drop);
+    assert_eq!(input(&world, ping(), &INSIDE), Outcome::Accept);
+    assert_eq!(
+        input(&world, ping(), &INSIDE),
+        Outcome::Drop,
+        "over the limit"
+    );
+    // The table keeps its place before that of `nft`, and a new one of that goes
+    // before both.
+    assert_eq!(arrives(&world), (ip("10.0.0.2"), 8080));
+    let mut newer = Batch::named(family::IPV4, "newer");
+    let redirect = expression("redir", |out| out.be32(1, 1));
+    newer
+        .table()
+        .base("pre", "nat", (hook::PREROUTING, -100), ACCEPT)
+        .rule("pre", &[common::load(1, &7_u16.to_be_bytes()), redirect]);
+    world.load(&newer.end());
+    assert_eq!(arrives(&world), (ip("192.0.2.1"), 7));
+}
+
+#[test]
+fn a_record_that_lacks_something_is_no_table() {
+    let world = with(false, FILTER);
+    let pieces = world.record().expect("a record");
+    let mut next = World::new();
+    next.resume(&pieces).expect("the whole");
+    // Without its last piece, nothing is left of the table.
+    next.resume(&pieces[..1]).expect("the rest of the filter");
+    assert!(next.ruleset.legacy.is_empty());
+    let whole = pieces.last().expect("a piece");
+    let first = net::netlink::messages(whole).next().expect("a message");
+    let cut = vec![pieces[0].clone(), first.whole.to_vec()];
+    assert!(next.resume(&cut).is_err(), "the entries are missing");
 }

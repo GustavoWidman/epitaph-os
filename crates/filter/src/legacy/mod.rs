@@ -17,7 +17,7 @@
 //!
 //! [`blob`] says what a blob has to be like.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use abi::Errno;
 
@@ -30,10 +30,12 @@ use crate::{
 };
 
 mod blob;
+mod record;
 mod walk;
 
 use blob::Layout;
 pub use blob::{Request, COUNTERS, HEADER};
+pub(crate) use record::{name, Reader as Recorded, SUBSYSTEM};
 use walk::Test;
 
 /// The length of `struct ipt_getinfo`.
@@ -179,9 +181,9 @@ impl Tables {
         self.0[usize::from(v6)][which as usize].as_ref()
     }
 
-    pub(crate) fn put(&mut self, table: Table) {
+    pub(crate) fn put(&mut self, table: Box<Table>) {
         let place = &mut self.0[usize::from(table.is_v6())][table.which as usize];
-        *place = Some(Arc::new(table));
+        *place = Some(table.into());
     }
 
     /// All of them, those of IPv4 first.
@@ -221,6 +223,18 @@ impl Table {
         Ok(())
     }
 
+    /// The matches and targets that packets come to, in an order that the next
+    /// kernel has as well.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &Arc<dyn Expression>> {
+        self.entries.iter().flat_map(|entry| {
+            let target = match &entry.action {
+                Action::Target(target) => Some(target),
+                _ => None,
+            };
+            entry.matches.iter().chain(target)
+        })
+    }
+
     /// The counter of each entry, `struct xt_counters`.
     pub fn counters(&self) -> impl Iterator<Item = [u8; COUNTERS]> + '_ {
         self.entries.iter().map(|entry| {
@@ -257,7 +271,7 @@ impl Table {
 
     /// The table that is there before anybody changes it: one policy for each
     /// hook, which accepts.
-    fn initial(v6: bool, which: Which, batch: &mut Batch, serial: u64) -> Result<Table> {
+    fn initial(v6: bool, which: Which, batch: &mut Batch, serial: u64) -> Result<Box<Table>> {
         let layout = Layout::of(v6);
         let (request, entries) = layout.initial(which)?;
         blob::read(layout, &request, entries, batch, serial)

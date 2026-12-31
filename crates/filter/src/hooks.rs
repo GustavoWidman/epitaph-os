@@ -280,18 +280,20 @@ impl Hooks {
     /// None in any place. They take 1 KiB, which is on the stack of nobody who
     /// calls this.
     #[inline(never)]
-    fn none() -> Arc<Hooks> {
+    pub(crate) fn none() -> Arc<Hooks> {
         Arc::default()
     }
 
-    /// The hooks of the tables of `ruleset`, made where they stay. `needs_of`
-    /// says what a set needs, by the places of its table and of itself.
+    /// The hooks of the tables of `ruleset`, made where they stay, in `built`.
+    /// That has [none](Hooks::none), and comes from the caller so that making it
+    /// takes no stack on top of what this does. `needs_of` says what a set needs,
+    /// by the places of its table and of itself.
     pub(crate) fn build(
+        mut built: Arc<Hooks>,
         ruleset: &Ruleset,
         needs_of: impl Fn((u32, u32), &Set) -> u32,
         meter: &Meter,
     ) -> Result<Arc<Hooks>, Errno> {
-        let mut built = Hooks::none();
         let hooks = Arc::get_mut(&mut built).expect("nobody else has them");
         let mut needs = [0; FAMILIES];
         // By priority; of two with the same one, the newer goes first.

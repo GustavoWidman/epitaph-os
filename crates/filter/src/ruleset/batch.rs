@@ -2,6 +2,7 @@
 //! none of them.
 
 use alloc::{
+    boxed::Box,
     collections::{btree_map::Entry, BTreeMap, BTreeSet, LinkedList},
     format,
     sync::Arc,
@@ -1964,7 +1965,8 @@ impl<'a> Batch<'a> {
             Some(coming) => set.needs_if(coming.tracks),
             None => set.needs(),
         };
-        self.ruleset.hooks = Hooks::build(&self.ruleset, needs_of, meter)?;
+        let hooks = Hooks::build(Hooks::none(), &self.ruleset, needs_of, meter)?;
+        self.ruleset.hooks = hooks;
         self.retell(meter)
     }
 
@@ -2373,14 +2375,9 @@ impl Batch<'_> {
         which: Which,
         host: &dyn Host,
         limits: Limits,
-        make: impl FnOnce(&mut Batch, u64) -> Result<legacy::Table>,
+        make: impl FnOnce(&mut Batch, u64) -> Result<Box<legacy::Table>>,
     ) -> Result<Ruleset> {
-        let asker = Asker {
-            port: 0,
-            pid: 0,
-            name: [0; 16],
-        };
-        let mut batch = Batch::new(ruleset, &asker, host, limits, false);
+        let mut batch = Batch::of_legacy(ruleset, host, limits);
         let serial = match ruleset.legacy.get(v6, which) {
             Some(old) => {
                 batch.free(old.cost);
@@ -2392,17 +2389,47 @@ impl Batch<'_> {
             }
         };
         let table = make(&mut batch, serial)?;
-        batch.ruleset.legacy.put(table);
-        let meter = core::mem::replace(&mut batch.meter, Meter::without_end());
-        batch.finish(&meter)?;
-        let cost = batch.ruleset.cost;
-        let sets = host.ipsets();
-        if sets.is_some_and(|sets| !sets.rules(ruleset.cost, cost, limits.memory)) {
+        batch.put_legacy(table);
+        batch.end_legacy(ruleset, limits)
+    }
+
+    /// A batch that only changes legacy tables. It is on the heap, and neither
+    /// this nor its end is ever inlined: nothing of them lies on the stack while
+    /// a table is made, which goes deep.
+    #[inline(never)]
+    pub(crate) fn of_legacy<'a>(
+        ruleset: &Ruleset,
+        host: &'a dyn Host,
+        limits: Limits,
+    ) -> Box<Batch<'a>> {
+        let asker = Asker {
+            port: 0,
+            pid: 0,
+            name: [0; 16],
+        };
+        Box::new(Batch::new(ruleset, &asker, host, limits, false))
+    }
+
+    pub(crate) fn put_legacy(&mut self, table: Box<legacy::Table>) {
+        self.ruleset.legacy.put(table);
+    }
+
+    /// The ruleset with the hooks of its new tables, in the place of `old`.
+    #[inline(never)]
+    pub(crate) fn end_legacy(
+        mut self: Box<Self>,
+        old: &Ruleset,
+        limits: Limits,
+    ) -> Result<Ruleset> {
+        let meter = core::mem::replace(&mut self.meter, Meter::without_end());
+        self.finish(&meter)?;
+        let cost = self.ruleset.cost;
+        let sets = self.host.ipsets();
+        if sets.is_some_and(|sets| !sets.rules(old.cost, cost, limits.memory)) {
             return Err(Errno::ENOMEM.into());
         }
-        let (mut new, ..) = batch.commit();
-        new.generation = ruleset.generation;
-        Ok(new)
+        self.ruleset.generation = old.generation;
+        Ok(self.commit().0)
     }
 }
 

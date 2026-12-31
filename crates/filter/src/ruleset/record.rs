@@ -97,6 +97,7 @@ impl Ruleset {
         self.live.load(Relaxed)
     }
 
+    /// Writes all but the legacy tables.
     pub(crate) fn record(&self, out: &mut Out) -> Recorded {
         let Ruleset {
             tables,
@@ -146,7 +147,11 @@ impl Ruleset {
                 rules.try_for_each(|rule| all(&rule.expressions))?;
             }
         }
-        Ok(())
+        let mut tables = self.legacy.iter();
+        tables.try_for_each(|table| {
+            let mut each = table.expressions();
+            each.try_for_each(|one| all(core::slice::from_ref(one)))
+        })
     }
 }
 

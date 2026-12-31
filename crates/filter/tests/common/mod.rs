@@ -362,6 +362,10 @@ impl World {
             pieces.push(piece);
             Ok(())
         })?;
+        record::write_legacy(&self.ruleset, &host, &mut |piece| {
+            pieces.push(piece);
+            Ok(())
+        })?;
         record::check(&pieces, &host, self.limits)?;
         Ok((pieces, need))
     }
