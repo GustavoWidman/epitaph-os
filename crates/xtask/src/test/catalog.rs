@@ -1232,7 +1232,7 @@ pub(crate) const KEXEC_DISKS: [(DiskDevice, u64); 4] = [
 pub(crate) const KEXEC_SLOW_MIB_A_SECOND: u32 = 16;
 
 /// The cases of `/libexec/swap` that the swap boot runs, in order.
-const SWAP_TESTS: [&str; 38] = [
+const SWAP_TESTS: [&str; 40] = [
     "tools",
     "encrypted",
     "touch",
@@ -1271,6 +1271,8 @@ const SWAP_TESTS: [&str; 38] = [
     "swappiness",
     "who_asks",
     "kept_free",
+    "in_memory",
+    "in_memory_hogs",
 ];
 
 /// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy
