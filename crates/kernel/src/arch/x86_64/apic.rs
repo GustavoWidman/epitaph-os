@@ -442,6 +442,8 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
     }
     if vector == TIMER_VECTOR {
         crate::irq::count::timer();
+        #[cfg(feature = "kvm")]
+        let user = user || percpu::this().has_run_guest.load(Ordering::Relaxed);
         crate::sched::on_timer_interrupt(user);
     } else if vector == KICK_VECTOR {
         // Acknowledged first: the handler may kick back.
