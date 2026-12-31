@@ -48,12 +48,10 @@ fcntl36 fcntl36_64 futex_wait05 getcwd04 gettimeofday02 kill02 kill11 mount03
 msgstress01 nanosleep01 poll02 prctl09 profil01 pselect01 pselect01_64 pty06
 pty07 rename14 select02 semop05 sendmsg02 setrlimit06 times03
 # Flaky on Linux.
-clock_settime01 leapsec01 rename13
+leapsec01
 # LTP could not verify the required kernel configuration.
 fsetxattr02 ftruncate04 ftruncate04_64 keyctl09 keyctl30 kill13 quotactl01
 quotactl04 quotactl06 quotactl08 quotactl09
-# Linux refused the filesystem with EINVAL.
-fsconfig01 fsmount01 fsmount02 fsopen01 mount01 move_mount01 move_mount02
 # Missing TTY line discipline.
 pty03 pty04 pty05
 # Missing filesystem tools.
@@ -110,32 +108,30 @@ bpf_prog05 bpf_prog06 bpf_prog07
 readdir21
 # Exceeds four seconds on Linux.
 preadv203_64
+# IPV6_ADDRFORM returns ENOPROTOOPT.
+connect02
+# LOOP_CHANGE_FD returns EOPNOTSUPP.
+ioctl_loop02 ioctl_loop03
 # Expects an error that Linux gives up to 7.1.
 fanotify20
 
 # Epitaph on aarch64.
 # No /proc/kpageflags.
 msync04
-# No swap support.
-swapon03
 # The cache pressure sysctl is missing.
 fanotify10 fanotify23
+# swapon refuses loop disks and files on them.
+swapoff01 swapoff02 swapon01 swapon02 swapon03 swapon04
 # Epitaph refuses the ext4 features these enable.
 statx05 statx09
-# No swap support.
-swapoff01 swapoff02 swapon01 swapon02
-# swapon returns ENOSYS.
-swapon04
-# MCAST_JOIN_GROUP returns ENOPROTOOPT.
+# MCAST_JOIN_GROUP on a TCP socket returns EPROTO.
 accept02
-# BPF_MAP_CREATE returns EINVAL.
-bpf_map01 bpf_prog01 bpf_prog02 bpf_prog03 bpf_prog04
+# SO_ATTACH_BPF returns ENOPROTOOPT.
+bpf_prog01 bpf_prog02
 # No hugetlbfs or usable huge page size.
 cachestat03 futex_wake04 memfd_create03 memfd_create04
 # Opening /proc/sys/net/ipv4/conf/lo/tag returns ENOENT.
 clone09
-# IPV6_ADDRFORM returns ENOPROTOOPT.
-connect02
 # delete_module returns ENOSYS.
 delete_module02
 # No events that wait for an answer.
@@ -157,8 +153,10 @@ perf_event_open01
 # SCHED_DEADLINE returns EINVAL.
 sched_getattr01 sched_setattr01
 # userfaultfd returns ENOSYS.
-userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
+mremap07 userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
 userfaultfd06 userfaultfd07
+# FSCONFIG_SET_PATH returns EINVAL.
+fsconfig01
 # F_NOTIFY returns EINVAL.
 fcntl38 fcntl38_64 fcntl39 fcntl39_64
 # acct returns ENOSYS.
@@ -167,10 +165,6 @@ acct01 acct02
 ioctl_pidfd06
 # KEYCTL_DH_COMPUTE returns EOPNOTSUPP.
 keyctl25 keyctl26 keyctl27 keyctl28
-# userfaultfd returns ENOSYS.
-mremap07
-# PACKET_VERSION and PACKET_VNET_HDR return ENOPROTOOPT.
-sendto03 setsockopt02 setsockopt09
 # LTP reads a limit from the kernel configuration.
 shmget02
 # LTP expects EPERM for user.* on a socket below version 7.1, the kernel allows
