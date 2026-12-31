@@ -37,6 +37,7 @@ mod inode;
 mod lock;
 mod mount;
 mod mount_ns;
+mod name_map;
 mod names;
 pub mod notify;
 mod page;
@@ -83,6 +84,7 @@ pub use self::lock::{
 };
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{nothing, MountNs, NewMount, NOTHING};
+pub use self::name_map::NameMap;
 pub use self::names::{
     bucket_count as name_buckets, forget_idle as forget_idle_names, init as init_names, Known,
 };

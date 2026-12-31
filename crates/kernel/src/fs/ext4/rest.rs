@@ -129,7 +129,7 @@ impl Shared {
             directories.iter().find_map(|node| {
                 let names = node.names.lock();
                 let mut named = names.iter().filter(|(_, ino)| **ino == Some(below));
-                named.next().map(|(name, _)| (node.ino, name.clone()))
+                named.next().map(|(name, _)| (node.ino, name.to_vec()))
             })
         };
         let mut parts = Vec::new();

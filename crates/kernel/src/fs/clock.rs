@@ -12,7 +12,7 @@ use core::{
     time::Duration,
 };
 
-use vfs::{Inode, PageSet, PAGE_SIZE};
+use vfs::{Inode, NameMap, PageSet, PAGE_SIZE};
 
 use crate::{
     block::{
@@ -51,7 +51,11 @@ impl<T: HasPages + Inode + 'static> InMemory for T {}
 
 /// The names that a directory was asked for: the number of the inode that each
 /// names, or `None` for a name it does not have.
-pub(crate) type Names<K> = BTreeMap<Vec<u8>, Option<K>>;
+pub(crate) type Names<K> = NameMap<Option<K>>;
+
+/// The most names a directory keeps, so that a program that asks for ever
+/// more of them does not fill memory.
+pub(crate) const MAX_NAMES: usize = 1 << 16;
 
 /// Forgets `names`, and returns about how many pages that frees.
 pub(crate) fn forget_names<K>(mut names: SpinLockGuard<'_, Names<K>>) -> usize {
@@ -304,6 +308,13 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
             }
             gone
         })
+    }
+
+    /// How many names the directories keep, `names` of each.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn names_kept(&self, names: impl Fn(&N) -> &SpinLock<Names<K>>) -> usize {
+        let files: Vec<Arc<N>> = self.files.lock().values().cloned().collect();
+        files.iter().map(|file| names(file).lock().len()).sum()
     }
 
     /// Forgets the names of directories, `names` of each, until about `want`
