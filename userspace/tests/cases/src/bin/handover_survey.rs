@@ -243,12 +243,18 @@ fn look_at_volume() {
 /// for as long as it is.
 fn look_at_disks() {
     let layers = Layers::new("/tmp/handover-survey");
-    layers.mount("");
+    // Each kernel makes the files of the lower layer itself.
+    let own = format!("{}:/sys/kernel", layers.at("low2"));
+    let options = layers.options("").replace(&layers.at("low2"), &own);
+    must(
+        overlays::mount(&layers.at("merged"), &options),
+        "an overlay",
+    );
     let path = layers.at("merged/image");
     fs::write(&path, [0; 1 << 16]).unwrap();
     let file = File::options().read(true).write(true).open(&path).unwrap();
     let (number, disk) = free_disk();
-    let why = "a file on overlay, which is neither on a disk nor in memory";
+    let why = "a file on an overlay with a layer that the next kernel cannot have";
     let line = format!("disks: loop{number} is made of {why}");
     let is_told = || {
         let all = fs::read_to_string(FILE).unwrap();

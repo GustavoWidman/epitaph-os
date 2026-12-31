@@ -4,7 +4,9 @@
 //! two others. A file there, whose name is gone, is a disk with a filesystem as
 //! well. Another one is suspended all the while. Two more are on files that only
 //! mounts in no namespace show, and one of them has a filesystem that is mounted
-//! in no namespace either.
+//! in no namespace either. The last two are on files of an overlay, one that was
+//! copied to its upper layer and has a filesystem, and one that is still in a
+//! layer below.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -45,6 +47,9 @@ const OLD: &str = "/old";
 const DATA: &str = "/data";
 const LOOP: &str = "/loop";
 const MEMORY: &str = "/memory";
+/// The overlay, with layers on both of these, and what is on a file of it.
+const LAYERS: &str = "/layers";
+const COPIED: &str = "/copied";
 const KEY: &str = "/key";
 const MOVE: u64 = 1 << 13;
 const O_DIRECT: i32 = if cfg!(target_arch = "aarch64") {
@@ -70,6 +75,9 @@ const ON_DEVICE: &str = "/dev/loop21";
 /// kernel has the tree of the second one no more.
 const IN_TREE: &str = "/dev/loop2";
 const OUT_OF_TREE: &str = "/dev/loop4";
+/// Those on files of the overlay.
+const ON_COPY: &str = "/dev/loop1";
+const ON_LAYER: &str = "/dev/loop7";
 const LOOP_SET_FD: u64 = 0x4c00;
 /// Where the one in memory starts in its file.
 const OFFSET: u64 = 512;
@@ -130,7 +138,7 @@ fn move_on() -> ! {
     mount(&mapped("root"), NEW, "ext4", 0, "");
     let within = |path: &str| format!("{NEW}{path}");
     for path in [
-        OLD, DATA, LOOP, MEMORY, "/etc", "/nix", "/dev", "/proc", "/sys", "/run",
+        OLD, DATA, LOOP, MEMORY, LAYERS, COPIED, "/etc", "/nix", "/dev", "/proc", "/sys", "/run",
     ] {
         make(&within(path));
     }
@@ -246,12 +254,7 @@ impl Apart {
     }
 
     fn look(&self, kernels: u32) {
-        let path = apart::within(&self.above, "lines");
-        let line = |at| format!("under kernel {at}\n");
-        let lines: String = (0..kernels).map(line).collect();
-        expect(must(fs::read_to_string(&path), &path), lines, "its lines");
-        let file = OpenOptions::new().append(true).open(&path);
-        must(must(file, &path).write_all(line(kernels).as_bytes()), &path);
+        has_line_of_each(&apart::within(&self.above, "lines"), kernels);
         let path = apart::within(&self.below, "apart");
         let len = must(fs::metadata(&path), &path).len();
         expect(len, 4 << 20, "the file of a loop disk");
@@ -272,6 +275,49 @@ impl Apart {
     }
 }
 
+/// Looks whether the file at `path` has a line of each kernel before this one,
+/// and adds its own.
+fn has_line_of_each(path: &str, kernels: u32) {
+    let line = |at| format!("under kernel {at}\n");
+    let lines: String = (0..kernels).map(line).collect();
+    expect(must(fs::read_to_string(path), path), lines, "its lines");
+    let file = OpenOptions::new().append(true).open(path);
+    must(must(file, path).write_all(line(kernels).as_bytes()), path);
+}
+
+/// Two disks on files of an overlay, whose upper layer is on the encrypted disk
+/// and whose lower ones are there and in memory.
+fn layers() {
+    for path in ["low", "up", "work"].map(|name| format!("{DATA}/{name}")) {
+        make(&path);
+    }
+    let in_memory = format!("{MEMORY}/low");
+    make(&in_memory);
+    let image = format!("{DATA}/low/image");
+    must(must(File::create(&image), &image).set_len(4 << 20), &image);
+    let image = format!("{in_memory}/below");
+    must(fs::write(&image, bytes_from(0, 1 << 20)), &image);
+    let options = format!("lowerdir={DATA}/low:{in_memory},upperdir={DATA}/up,workdir={DATA}/work");
+    mount("overlay", LAYERS, "overlay", 0, &options);
+    // It is opened to be written, which copies it.
+    tool("losetup", &[ON_COPY, &format!("{LAYERS}/image")]);
+    tool("mkfs.ext4", &["-q", ON_COPY]);
+    mount(ON_COPY, COPIED, "ext4", 0, "");
+    let lines = format!("{COPIED}/lines");
+    must(fs::write(&lines, ""), &lines);
+    let below = format!("{LAYERS}/below");
+    tool("losetup", &["--read-only", ON_LAYER, &below]);
+}
+
+fn end_layers() {
+    must(unmount(COPIED, 0), COPIED);
+    tool("e2fsck", &["-fn", ON_COPY]);
+    for disk in [ON_COPY, ON_LAYER] {
+        tool("losetup", &["--detach", disk]);
+    }
+    must(unmount(LAYERS, 0), LAYERS);
+}
+
 impl Disks {
     fn new() -> Self {
         let mut own = Self {
@@ -284,6 +330,7 @@ impl Disks {
         own.pair();
         own.parts();
         own.loops();
+        layers();
         own.apart = Some(Apart::new());
         own.look(0);
         own
@@ -440,6 +487,9 @@ impl Disks {
     /// Reads what the disks have that no program works with.
     fn look(&self, kernels: u32) {
         self.apart.iter().for_each(|apart| apart.look(kernels));
+        has_line_of_each(&format!("{COPIED}/lines"), kernels);
+        let in_layer = Ok(bytes_from(0, START));
+        expect(read_at(ON_LAYER, 0) == in_layer, true, "one in a layer");
         let patches = &mapped("patches");
         let [first, second] = PARTS.map(|at| bytes_from(at * SECTOR, START));
         expect(
@@ -465,6 +515,7 @@ impl Disks {
     /// The suspended disk goes on with its other table, and all of them end.
     fn end(mut self) {
         self.apart.take().into_iter().for_each(Apart::end);
+        end_layers();
         let resting = &mapped("resting");
         tool("dmsetup", &["resume", "resting"]);
         let second = bytes_from(PARTS[1] * SECTOR, START);

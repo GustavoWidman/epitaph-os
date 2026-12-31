@@ -228,6 +228,26 @@ fn move_to(record: &mut Record, place: Place) {
     }
 }
 
+/// Has the loop disk that is on a file have one of the overlay.
+fn on_overlay(record: &mut Record) {
+    let mount = Mount {
+        number: 41,
+        id: 40,
+        mounted: 9,
+        root: 14,
+        ..record.mounts[8].clone()
+    };
+    record.mounts.push(mount);
+    record.next_numbers.as_mut().unwrap().mount = 41;
+    move_to(
+        record,
+        Place {
+            mount: 41,
+            file: 15,
+        },
+    );
+}
+
 fn file_of(record: &mut Record) -> &mut LoopFile {
     record.loop_disks[0].file.as_mut().unwrap()
 }
@@ -254,28 +274,25 @@ fn a_loop_disk_has_what_it_is_on() {
         ("loop disk: a file that the kernel makes itself", |record| {
             move_to(record, Place { mount: 2, file: 4 })
         }),
-        // It is on an overlay.
+        // A server has it.
         (
             "loop disk: on a file that is neither on a disk nor in memory",
             |record| {
-                let mount = Mount {
-                    number: 41,
-                    id: 40,
-                    mounted: 9,
-                    root: 14,
-                    ..record.mounts[8].clone()
-                };
-                record.mounts.push(mount);
-                record.next_numbers.as_mut().unwrap().mount = 41;
                 move_to(
                     record,
                     Place {
-                        mount: 41,
-                        file: 15,
+                        mount: 40,
+                        file: 61,
                     },
-                );
+                )
             },
         ),
+        ("loop disk: a file of no layer", |record| {
+            on_overlay(record);
+            record.overlay_files[0].files[1].lower.clear();
+        }),
+        // Its data is in a layer on a disk.
+        ("fits", on_overlay),
         ("loop disk: a disk on itself", |record| {
             let place = Place { mount: 2, file: 4 };
             file_of(record).on = LoopOn::Device(LoopDevice {
