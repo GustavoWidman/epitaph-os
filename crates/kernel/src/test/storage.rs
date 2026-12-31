@@ -121,6 +121,7 @@ pub(super) const TESTS: &[Test] = &[
         "rests_under_writes_that_do_not_end",
         rest::under_writes_that_do_not_end,
     ),
+    ("rests_with_little_to_write", rest::little_is_left_to_write),
     (
         "rests_with_a_deleted_file_that_is_open",
         rest::with_a_deleted_file_that_is_open,

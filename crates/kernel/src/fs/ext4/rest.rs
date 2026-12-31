@@ -71,8 +71,18 @@ impl CanRest for Shared {
         self.freezing.is_frozen()
     }
 
-    fn sync(&self) -> Result<(), Errno> {
-        self.sync(Without::Fails)
+    /// The journal may have the changes of hours, as nothing but a full one has
+    /// it bring them to their places.
+    fn write_ahead(&self) -> Result<(), Errno> {
+        self.sync(Without::Fails)?;
+        if self.is_read_only() || self.is_frozen() {
+            return Ok(());
+        }
+        let _one = self.turn_to_commit();
+        match self.fs.takes_changes() {
+            true => self.checkpoint(),
+            false => Ok(()),
+        }
     }
 
     fn why_no_rest(&self) -> Option<String> {
@@ -197,7 +207,7 @@ impl super::Ext4Fs {
     /// Writes out and freezes as before a start, and returns what each came to.
     pub fn come_to_rest(&self) -> [Result<(), Errno>; 2] {
         let shared: &dyn CanRest = &*self.shared;
-        [shared.sync(), shared.freeze()]
+        [shared.write_ahead(), shared.freeze()]
     }
 
     /// Whether the next kernel gets every inode in memory that has a name, each
