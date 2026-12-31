@@ -285,6 +285,7 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
 
     // Nothing fails from here on, so nobody finds a child that never runs.
     heritage.go_to(&task);
+    perf::made(current.task(), &task);
     FORKS.fetch_add(1, Ordering::Relaxed);
     if let Some(pidfd) = pidfd {
         pidfd.keep();

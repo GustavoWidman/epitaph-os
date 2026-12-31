@@ -18,6 +18,7 @@ use abi::{Errno, OpenFlags, Siginfo, Signal};
 use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use crate::{
+    perf::EventFile,
     process::{
         self,
         signal::{
@@ -314,7 +315,7 @@ pub fn set_async(file: &OpenFile, fd: i32, on: bool) -> Result<(), Errno> {
     let kind = FileType::from_mode(file.stat().mode);
     let head = match kind {
         Some(FileType::Socket | FileType::Fifo) => file.poll_head(),
-        _ => None,
+        _ => EventFile::signals(file).map(|head| head as _),
     };
     let head = head.ok_or(Errno::ENOTTY)?;
     let notice = Notice::of(file);

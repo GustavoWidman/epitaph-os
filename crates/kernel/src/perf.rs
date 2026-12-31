@@ -20,6 +20,9 @@
 
 mod event;
 mod file;
+mod output;
+mod records;
+mod sample;
 mod watched;
 
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -28,20 +31,35 @@ use ::perf::{Level, Occurs, Wants};
 use abi::Errno;
 use cred::Capability;
 
+use sample::{At, Moment};
+
 pub use event::{Event, Target};
-pub use file::EventFile;
+pub use file::{map, EventFile};
+pub use records::{made, mapped, named};
+pub use sample::{check as check_sample, DEEPEST};
 use watched::Events;
 pub use watched::Watched;
 
 use crate::{
-    percpu::{PerCpu, MAX_CPUS},
+    percpu::{self, PerCpu, MAX_CPUS},
     process::{self, FaultFrom, Thread},
-    sched::{self, Task},
-    time,
+    sched::{self, State, Task},
+    time, uaccess,
 };
 
 /// `kernel.perf_event_paranoid`.
 pub static PARANOID: AtomicI32 = AtomicI32::new(2);
+
+/// `kernel.perf_event_max_sample_rate`: the most samples in a second that a
+/// program may ask for.
+pub static MOST_IN_A_SECOND: AtomicU32 = AtomicU32::new(100_000);
+
+/// `kernel.perf_event_mlock_kb`: how large a ring may be, in KiB, that takes no
+/// right to lock memory.
+pub static RING_KIB: AtomicU32 = AtomicU32::new(516);
+
+/// The open events that want records of what threads do beside what is counted.
+static OF_RECORDS: AtomicU32 = AtomicU32::new(0);
 
 /// The open events that count page faults.
 static OF_FAULTS: AtomicU32 = AtomicU32::new(0);
@@ -61,42 +79,75 @@ pub fn check(wants: Wants) -> Result<(), Errno> {
     allowed.or_else(|err| is_privileged().then_some(()).ok_or(err))
 }
 
+/// `EINVAL` if `rate` is more samples in a second than a program may ask for.
+pub fn check_rate(rate: u64) -> Result<(), Errno> {
+    match rate > MOST_IN_A_SECOND.load(Ordering::Relaxed).into() {
+        true => Err(Errno::EINVAL),
+        false => Ok(()),
+    }
+}
+
 /// `cpu`, the calling one, whose interrupts are masked, goes from `prev` to
 /// `next`, one of which has events, or the CPU has. Nothing else runs `next`
 /// any more.
 #[cold]
 pub(crate) fn switch(cpu: &PerCpu, prev: &Task, next: &Task) {
-    let now = time::now().as_nanos();
     let whole = &WHOLE[cpu.id];
-    if let Some(thread) = prev.user() {
-        thread.perf.leave(now);
-    }
-    whole.count(Occurs::Switch, true);
-    let Some(thread) = next.user() else {
-        return;
+    // The CPU still has the address space of the last one.
+    let moment = |task, has_memory| Moment {
+        task,
+        cpu: cpu.id,
+        at: At::Kernel(sched::yield_now as *const () as u64),
+        address: 0,
+        has_memory,
+        now: time::now().as_nanos(),
     };
-    let has_moved = thread.parked.is_elsewhere(cpu.id);
-    if thread.perf.arrive(cpu.id, now, has_moved) {
-        thread.notify();
+    let last = moment(prev, true);
+    records::switched(&last, next, true, prev.state() == State::Running);
+    if let Some(thread) = prev.user() {
+        thread.perf.leave(&last);
     }
-    if has_moved {
-        whole.count(Occurs::Migration, true);
+    whole.count(Occurs::Switch, &last);
+    let first = moment(next, false);
+    if let Some(thread) = next.user() {
+        let has_moved = thread.parked.is_elsewhere(cpu.id);
+        if thread.perf.arrive(&first, has_moved) {
+            thread.notify();
+        }
+        if has_moved {
+            whole.count(Occurs::Migration, &first);
+        }
     }
+    records::switched(&first, prev, false, false);
 }
 
-/// `thread`, the caller, had a page fault that is over.
+/// `thread`, the caller, had a page fault at `address` that is over.
 #[inline]
-pub fn fault(thread: &Thread, has_read: bool, from: FaultFrom) {
+pub fn fault(thread: &Thread, address: u64, has_read: bool, from: FaultFrom) {
     if OF_FAULTS.load(Ordering::Relaxed) != 0 {
-        count_fault(thread, has_read, from == FaultFrom::Kernel);
+        count_fault(thread, address, has_read, from);
     }
 }
 
 #[cold]
-fn count_fault(thread: &Thread, has_read: bool, in_kernel: bool) {
+fn count_fault(thread: &Thread, address: u64, has_read: bool, from: FaultFrom) {
     let what = Occurs::Fault { has_read };
-    let cpu = thread.perf.count(what, in_kernel);
-    WHOLE[cpu].count(what, in_kernel);
+    sched::with_current(|task| {
+        // It stays on its CPU, as nobody has it switch here.
+        let moment = Moment {
+            task,
+            cpu: percpu::this().id,
+            at: match from {
+                FaultFrom::User => At::Program,
+                FaultFrom::Kernel => At::Kernel(uaccess::copy_from_user as *const () as u64),
+            },
+            address,
+            has_memory: true,
+            now: time::now().as_nanos(),
+        };
+        thread.perf.count(what, &moment);
+        WHOLE[moment.cpu].count(what, &moment);
+    });
 }
 
 /// The events that a new thread inherits.
@@ -134,6 +185,7 @@ pub fn exec(task: &Task, thread: &Thread, is_guarded: bool) {
 
 /// The calling thread ends.
 pub fn exit(task: &Task, thread: &Thread) {
+    records::ended(task, thread);
     thread.perf.end(task);
 }
 

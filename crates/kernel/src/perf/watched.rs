@@ -12,10 +12,9 @@ use core::{
 use ::perf::{Flags, Occurs};
 use abi::Errno;
 
-use super::Event;
+use super::{sample::Moment, Event};
 use crate::{
     mm::asked,
-    percpu,
     sched::{self, Task},
     sync::IrqSpinLock,
     time,
@@ -129,6 +128,9 @@ impl Watched {
             if !self.any.swap(true, Ordering::Relaxed) {
                 state.on = whose.follow(true);
             }
+            if let Whose::Thread(_) = whose {
+                event.gain_thread();
+            }
             if let Some(cpu) = state.on {
                 event.arrive(cpu, time::now().as_nanos());
             }
@@ -170,25 +172,37 @@ impl Watched {
                 whose.follow(false);
             }
             state.events = new;
+            drop(state);
+            if let Whose::Thread(_) = whose {
+                gone.iter().for_each(|event| event.lose_thread());
+            }
             return;
         }
     }
 
-    /// The thread leaves the CPU that it ran on.
-    pub(super) fn leave(&self, now: u64) {
+    /// Runs `f` on each event.
+    pub(super) fn each(&self, f: impl Fn(&Event)) {
+        if self.has_any() {
+            self.state.lock().events().for_each(|event| f(event));
+        }
+    }
+
+    /// The thread leaves the CPU that it ran on, at `moment`.
+    pub(super) fn leave(&self, moment: &Moment<'_>) {
         let mut state = self.state.lock();
         let Some(cpu) = state.on.take() else {
             return;
         };
         for event in state.events() {
-            event.count(cpu, Occurs::Switch, true);
-            event.leave(cpu, now);
+            event.count(Occurs::Switch, moment);
+            event.leave(cpu, moment.now);
         }
     }
 
-    /// The thread is about to run on `cpu`, and ran on another one last if it
-    /// `has_moved`. Returns whether it has something to drop.
-    pub(super) fn arrive(&self, cpu: usize, now: u64, has_moved: bool) -> bool {
+    /// The thread is about to run on the CPU of `moment`, and ran on another one
+    /// last if it `has_moved`. Returns whether it has something to drop.
+    pub(super) fn arrive(&self, moment: &Moment<'_>, has_moved: bool) -> bool {
+        let cpu = moment.cpu;
         let mut state = self.state.lock();
         // An event may have come since the switch began, and counts already.
         if state.events.is_none() || state.on.replace(cpu).is_some() {
@@ -196,24 +210,20 @@ impl Watched {
         }
         let mut is_stale = false;
         for event in state.events() {
-            event.arrive(cpu, now);
+            event.arrive(cpu, moment.now);
             if has_moved {
-                event.count(cpu, Occurs::Migration, true);
+                event.count(Occurs::Migration, moment);
             }
             is_stale |= event.is_closed();
         }
         is_stale && !self.stale.swap(true, Ordering::Relaxed)
     }
 
-    /// Counts what happens to the calling thread, or on the calling CPU.
-    /// Returns which CPU that is.
-    pub(super) fn count(&self, what: Occurs, in_kernel: bool) -> usize {
+    /// Counts what happens to the calling thread, or on the calling CPU, at
+    /// `moment`.
+    pub(super) fn count(&self, what: Occurs, moment: &Moment<'_>) {
         let state = self.state.lock();
-        let cpu = percpu::this().id;
-        for event in state.events() {
-            event.count(cpu, what, in_kernel);
-        }
-        cpu
+        state.events().for_each(|event| event.count(what, moment));
     }
 
     /// Those that a new thread inherits from this one. `is_thread` says whether it
@@ -233,6 +243,7 @@ impl Watched {
 
     /// Gives the thread of `task`, which has yet to run, `events`.
     pub(super) fn take_over(&self, task: &Task, events: Events) {
+        events.iter().for_each(|event| event.gain_thread());
         self.state.lock().events = Some(events);
         self.any.store(true, Ordering::Relaxed);
         Whose::Thread(task).follow(true);

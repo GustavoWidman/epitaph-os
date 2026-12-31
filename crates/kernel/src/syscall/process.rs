@@ -825,6 +825,7 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
             let mut name = [0u8; process::COMM_LEN];
             read_name(arg2, &mut name)?;
             thread.thread().set_comm(&name);
+            perf::named(thread.task(), false);
             Ok(0)
         }
         PR_GET_NAME => {

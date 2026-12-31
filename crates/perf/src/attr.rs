@@ -50,7 +50,7 @@ impl Flags {
     pub const USE_CLOCKID: Flags = Flags(1 << 25);
     pub const CONTEXT_SWITCH: Flags = Flags(1 << 26);
     const WRITE_BACKWARD: Flags = Flags(1 << 27);
-    pub const NAMESPACES: Flags = Flags(1 << 28);
+    const NAMESPACES: Flags = Flags(1 << 28);
     const AUX_OUTPUT: Flags = Flags(1 << 31);
     const CGROUP: Flags = Flags(1 << 32);
     const TEXT_POKE: Flags = Flags(1 << 33);

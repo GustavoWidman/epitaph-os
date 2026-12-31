@@ -21,6 +21,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     netdev::packet,
+    perf,
     process::{self, current, may_lock_more, translation::within_reach, with_mm, Mm},
     uring,
 };
@@ -196,6 +197,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         if populate || comes_at_once(traits) {
             populate_new(mm, pages.clone());
         }
+        perf::mapped(thread.thread(), mm, pages.clone());
         Ok(pages.start)
     };
     let map = |backing, name| with_mm(|mm| map_in(mm, backing, name));
@@ -215,6 +217,10 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     }
     let object = match uring::map(&file, offset)? {
         None => packet::map(&file, offset, len)?,
+        object => object,
+    };
+    let object = match object {
+        None => perf::map(&file, offset, len, protection.contains(Protection::WRITE))?,
         object => object,
     };
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
@@ -352,6 +358,10 @@ pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
         }
         space.protect(at, len as usize, protection)
     })?;
+    if protection.contains(Protection::EXEC) {
+        let range = address..address.saturating_add(len);
+        perf::mapped(current.thread(), &mm, range);
+    }
     Ok(0)
 }
 
