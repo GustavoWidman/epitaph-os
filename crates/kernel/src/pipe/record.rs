@@ -1,7 +1,7 @@
 //! Pipes in the record of the programs that the next kernel goes on with. Those
 //! who wait at one make their calls again there.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 
 use abi::{Errno, OpenFlags};
 use handover::{
@@ -91,10 +91,15 @@ impl Pipe {
                 writers,
                 writers_ever,
                 readers_ever,
-                // Where the bytes are.
+                // Where the bytes are, which are copied from pages of programs
+                // too: what those store there later is not in the pipe.
                 pages: _,
                 head: _,
                 reached: _,
+                first: _,
+                lent: _,
+                // They have some of what is claimed.
+                claimed_pieces: _,
             } = *ring;
             let left = parts::Pipe {
                 number,
@@ -120,7 +125,12 @@ impl Pipe {
             copy.clear();
             // A page at a time, and what asks for memory after that, as
             // interrupts wait for the lock.
-            copy.extend_from_slice(ring.lock().page_from(done));
+            {
+                let ring = ring.lock();
+                let count = ring.len.saturating_sub(done).min(PAGE_SIZE);
+                copy.resize(count, 0);
+                ring.peek_after(done, &mut copy);
+            }
             if copy.is_empty() {
                 return Err(Errno::EAGAIN);
             }
@@ -182,6 +192,9 @@ impl Pipe {
                 size,
                 head: 0,
                 len,
+                first: 0,
+                lent: VecDeque::new(),
+                claimed_pieces: 0,
                 claimed: 0,
                 readers: 0,
                 writers: 0,
@@ -230,19 +243,4 @@ fn counted(user: u32, size: usize) -> Result<Counted, Why> {
     let pages = (size / PAGE_SIZE) as u64;
     let counted = PIPE_PAGES.add(user, pages, u64::MAX);
     counted.ok_or(Why::Value("more pages than there are"))
-}
-
-impl Ring {
-    /// The bytes after the `done` oldest, up to the end of the page that they
-    /// are in. None if there are no more.
-    fn page_from(&self, done: usize) -> &[u8] {
-        let left = self.len.saturating_sub(done);
-        if left == 0 {
-            return &[];
-        }
-        let at = (self.head + done) % self.size;
-        let within = at % PAGE_SIZE;
-        let count = left.min(PAGE_SIZE - within);
-        &self.pages[at / PAGE_SIZE][within..within + count]
-    }
 }

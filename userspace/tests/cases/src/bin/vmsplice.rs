@@ -3,12 +3,12 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
 use std::time::Duration;
 
 use cases::identity::{expect, must};
-use cases::memory::{Region, MAP_PRIVATE, PAGE};
-use cases::raw::{call, Sys, EAGAIN, EBADF, EFAULT, EINVAL};
+use cases::memory::{vmsplice, Region, MAP_PRIVATE, PAGE};
+use cases::raw::{EAGAIN, EBADF, EFAULT, EINVAL};
 use cases::sys;
 
 const NONBLOCK: u64 = 2;
@@ -19,16 +19,6 @@ fn pipe() -> (File, File) {
     let (read, write) = sys::pipe_pair();
     // SAFETY: both are new descriptors.
     unsafe { (File::from_raw_fd(read), File::from_raw_fd(write)) }
-}
-
-fn vmsplice(file: &File, vectors: &[(u64, u64)], flags: u64) -> Result<u64, i32> {
-    let args = [
-        file.as_raw_fd() as u64,
-        vectors.as_ptr() as u64,
-        vectors.len() as u64,
-        flags,
-    ];
-    call(Sys::vmsplice, args)
 }
 
 fn main() {
