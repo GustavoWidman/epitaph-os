@@ -3,6 +3,7 @@
 
 mod access;
 mod advice;
+mod area;
 pub mod arrive;
 mod fault;
 mod file;
@@ -26,6 +27,7 @@ use vfs::ahead::Nearby;
 
 pub use self::{
     advice::Advice,
+    area::Area,
     fault::{Access, Fault, Outcome},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},

@@ -14,7 +14,6 @@ use vfs::OpenFile;
 
 use super::{
     buffers::Group,
-    memory::Area,
     ops::Message,
     resources::{Buffer, Node, Table, MAX_BUFFERS, MAX_FILES},
     submit::find,
@@ -22,7 +21,7 @@ use super::{
 };
 use crate::{
     eventfd::EventFd,
-    mm::{asked, PAGE_SIZE},
+    mm::{asked, user::Area, PAGE_SIZE},
     percpu::CpuSet,
     poll::BY_RING,
     process::{self, cred, current},
