@@ -71,6 +71,13 @@ fn main() {
     );
     setting("vm/swappiness", 0o644, 60, &[0, 100, 200], &["201", "-1"]);
     setting(
+        "vm/vfs_cache_pressure",
+        0o644,
+        100,
+        &[0, 1000, i32::MAX],
+        &["-1", "2147483648"],
+    );
+    setting(
         "kernel/perf_event_paranoid",
         0o644,
         2,
