@@ -5,7 +5,8 @@
 //! through a directory. Whoever is in the middle of a call as a kernel starts
 //! has its result under the next one: a socket that gets its name there,
 //! linked requests of `io_uring`, a script whose interpreter is there, and
-//! programs whose core dumps go there. A server that keeps locks itself knows
+//! programs whose core dumps go there. An overlay has files of a server below,
+//! and a program runs from another. A server that keeps locks itself knows
 //! who has them under every kernel, and others wait for them meanwhile. In the
 //! end each server has every file forgotten that the kernel looked up.
 //!
@@ -40,8 +41,9 @@ use cases::supervise::{end_with_parent, poll, put_down, ready, shared, until};
 use cases::uring::{sqe, Op, Ring, Sqe, Time};
 use cases::watches::{Inotify, IN_MODIFY};
 use cases::{fail, sys};
+use disk::layers::{self, Below};
 use disk::next::{self, say, Next};
-use disk::stay::{self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID};
+use disk::stay::{self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID, WAIT};
 use fuse::proto::Wire;
 use fuse::proto::{flags, fopen, Opcode, PollIn, PollOut, PollWakeup, POLL_SCHEDULE_NOTIFY, ROOT};
 
@@ -69,8 +71,10 @@ const OVER: &str = "/tmp/over";
 /// Where a part of a filesystem is mounted once more.
 const AGAIN: &str = "/tmp/again";
 
-/// What this program does as one of a server.
-const WAIT: &str = "wait";
+/// What an overlay has below.
+const LAYER: &str = "layer";
+
+/// What this program does as the interpreter of a script.
 const CHECK: &str = "check";
 
 const PAGE: usize = 4096;
@@ -121,7 +125,19 @@ fn main() -> ! {
         Child::new("that waits for a file to be ready", polls),
         Child::new("that has locks", locks),
         Child::new("that others wait for", lets_wait),
-        runs(),
+        Child::running(
+            "that runs from a server",
+            &format!("{CACHED}/program"),
+            || (),
+        ),
+        Child::new("with an overlay on a server", || layers::uses(below(PLAIN))),
+        Child::running(
+            "that runs from an overlay",
+            &layers::path("program"),
+            || {
+                layers::merge(&below(CACHED), "runs");
+            },
+        ),
     ];
     let loops = Loops::start(&servers);
     // After all others, as whoever has the device open is a server and never
@@ -204,6 +220,7 @@ impl Counted {
             tree.put("program", S_IFREG | 0o755, &own);
             let script = format!("#!{on}/program {CHECK}\n");
             tree.put("script", S_IFREG | 0o755, script.as_bytes());
+            fill_layer(tree, &own);
             for name in ["open", "mapped"] {
                 tree.put(name, S_IFREG | 0o644, &numbers());
             }
@@ -843,24 +860,28 @@ fn lets_wait() -> impl FnMut() {
     }
 }
 
-/// Runs a program that is on a server.
-fn runs() -> Child {
-    let (path, wait) = (text(&format!("{CACHED}/program")), text(WAIT));
-    let pid = sys::spawn(|| {
-        let args = [path.as_ptr() as u64, wait.as_ptr() as u64, 0];
-        let none = [0u64];
-        let all = [
-            path.as_ptr() as u64,
-            args.as_ptr() as u64,
-            none.as_ptr() as u64,
-        ];
-        fail(format!(
-            "a program of a server: {:?}",
-            call(Sys::execve, all)
-        ));
-    });
-    let name = "that runs from a server";
-    Child { name, pid }.ready()
+/// What an overlay has below: a directory of the server that is at `on`.
+fn below(on: &str) -> Below {
+    Below {
+        directory: format!("{on}/{LAYER}"),
+        text: numbers(),
+        names: NAMES,
+        kernels: KERNELS,
+    }
+}
+
+fn fill_layer(tree: &mut Tree, program: &[u8]) {
+    let mut put = |name: &str, mode, data: &[u8]| tree.put(&format!("{LAYER}{name}"), mode, data);
+    put("", S_IFDIR | 0o755, b"");
+    put("/program", S_IFREG | 0o755, program);
+    put("/gone", S_IFREG | 0o644, &numbers());
+    for number in 0..=KERNELS {
+        put(&format!("/copied_{number}"), S_IFREG | 0o644, &numbers());
+    }
+    put("/many", S_IFDIR | 0o755, b"");
+    for number in 0..NAMES {
+        put(&format!("/many/file_{number}"), S_IFREG | 0o644, b"");
+    }
 }
 
 /// The device of a filesystem that is mounted no more.

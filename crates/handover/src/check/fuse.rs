@@ -8,14 +8,16 @@ use alloc::vec::Vec;
 use super::{
     each, exists, find, list_of,
     mounts::{filesystem_of, inode_at},
-    namespaces, rising, Checked, NO_FILE,
+    namespaces,
+    overlay::{check_layer, data_at},
+    rising, Checked, NO_FILE,
 };
 use crate::{
     order::sort_by_key,
     parts::{
         File, FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseLockFile,
         FuseLockOwners, FuseLockTable, FuseOpen, FuseOpens, FuseSession, KernelFilesystem, Kind,
-        NamedFile, To, Watches, FUSE,
+        NamedFile, OverlayFiles, To, Watches, FUSE,
     },
     section::Section,
     Error, Record, Why,
@@ -49,6 +51,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
         let mut watches = own.watches.iter();
         watches.try_for_each(|watch| all.is_there(watch.filesystem, Some(watch.inode)))
     })?;
+    each(&record.overlay_files, |own| all.check_layers(own))?;
     all.check_opens().map_err(|why| why.of(FuseOpens::NAME))?;
     let owners = all.check_lock_owners();
     owners.map_err(|why| why.of(FuseLockOwners::NAME))?;
@@ -70,6 +73,14 @@ struct All<'a> {
     devices: Vec<(u64, &'a FuseDevice)>,
     lock_tables: Vec<(u64, &'a FuseLockTable)>,
     lock_files: Vec<(u64, &'a FuseLockFile)>,
+}
+
+/// A file on FUSE.
+struct At {
+    connection: u64,
+    number: u64,
+    /// The open one is of an overlay, and this is in a layer.
+    is_of_layer: bool,
 }
 
 /// The things of all sections, each with the number of its connection.
@@ -228,6 +239,21 @@ impl<'a> All<'a> {
         }
     }
 
+    /// Whether what the files of an overlay stand for is there, as far as it is
+    /// on one of these.
+    fn check_layers(&self, own: &OverlayFiles) -> Checked {
+        if self.served.is_empty() {
+            return Ok(());
+        }
+        let overlay = find(&self.record.overlays, |at| at.filesystem, own.filesystem);
+        let layers = &overlay.ok_or("no such overlay")?.layers;
+        let mut below = own.files.iter().flat_map(|file| &file.lower);
+        below.try_for_each(|file| {
+            let layer = layers.get(file.layer as usize).ok_or("no such layer")?;
+            self.is_there(check_layer(self.record, layer)?, Some(file.inode))
+        })
+    }
+
     fn check_opens(&self) -> Result<(), Why> {
         let in_order = in_order(&self.opens, |open| open.file)
             && in_order(&self.devices, |device| device.file);
@@ -264,7 +290,10 @@ impl<'a> All<'a> {
             return Err("a number that is still free");
         }
         let at = find(&self.record.files, |at| at.number, open.file).ok_or(NO_FILE)?;
-        match self.at(at)? == Some((connection, open.of)) && is_opened(file) {
+        let is_it = self.at(at)?.is_some_and(|at| {
+            (at.connection, at.number) == (connection, open.of) && at.is_opened(file)
+        });
+        match is_it {
             true => Ok(()),
             false => Err("another file than the one that is open"),
         }
@@ -303,6 +332,12 @@ impl<'a> All<'a> {
             if self.open(*connection, own.file).is_none() {
                 return Err(Why::Value(NOT_OPEN));
             }
+            let all = &self.record.files;
+            let at = find(all, |at| at.number, own.file).ok_or(NO_FILE);
+            let at = at.and_then(|at| self.at(at)).map_err(Why::Value)?;
+            if at.is_some_and(|at| at.is_of_layer) {
+                return Err(Why::Value("locks on a file of an overlay"));
+            }
             names.push((*connection, own.name));
         }
         match is_once(&mut names) {
@@ -311,9 +346,9 @@ impl<'a> All<'a> {
         }
     }
 
-    /// The connection and the number of the file, if it is on FUSE and stands for
-    /// more than its place.
-    fn at(&self, file: &File) -> Result<Option<(u64, u64)>, &'static str> {
+    /// Where on FUSE the file is, or what has its data in a layer of an overlay,
+    /// if it is there and stands for more than its place.
+    fn at(&self, file: &File) -> Result<Option<At>, &'static str> {
         let To::Node(node) = &file.to else {
             return Ok(None);
         };
@@ -321,20 +356,25 @@ impl<'a> All<'a> {
             return Ok(None);
         }
         // One that the kernel makes itself has no number.
-        let Ok((filesystem, inode)) = inode_at(self.record, &node.place) else {
+        let Ok(place) = inode_at(self.record, &node.place) else {
             return Ok(None);
         };
+        let (filesystem, number) = data_at(self.record, &node.place, node.is_from_below)?;
         let connection = self.connection_of(filesystem);
-        Ok(connection.map(|connection| (connection, inode)))
+        Ok(connection.map(|connection| At {
+            connection,
+            number,
+            is_of_layer: place != (filesystem, number),
+        }))
     }
 
     /// Whether `file` is open at the server if it is of a kind that is.
     fn check_opened(&self, file: &File) -> Checked {
-        let Some((connection, number)) = self.at(file)? else {
+        let Some(at) = self.at(file)? else {
             return Ok(());
         };
-        let own = self.file(connection, number).ok_or(NO_FILE)?;
-        match !is_opened(own) || self.open(connection, file.number).is_some() {
+        let own = self.file(at.connection, at.number).ok_or(NO_FILE)?;
+        match !at.is_opened(own) || self.open(at.connection, file.number).is_some() {
             true => Ok(()),
             false => Err(NOT_OPEN),
         }
@@ -366,7 +406,14 @@ fn check_file(file: &FuseFile) -> Checked {
     }
 }
 
-/// Whether a file of this kind is open at the server if it is open here.
-fn is_opened(file: &FuseFile) -> bool {
-    matches!(file.attributes.mode & KIND, REGULAR | DIRECTORY)
+impl At {
+    /// Whether `file`, which is here, is of a kind that is open at the server if
+    /// it is open here. An overlay opens a directory of a layer only to list it.
+    fn is_opened(&self, file: &FuseFile) -> bool {
+        match file.attributes.mode & KIND {
+            REGULAR => true,
+            DIRECTORY => !self.is_of_layer,
+            _ => false,
+        }
+    }
 }

@@ -3938,7 +3938,7 @@ fn of_layers(record: &mut Record, at: usize) -> &mut OverlayFile {
 
 #[test]
 fn an_overlay_has_its_layers() {
-    let cases: [(&str, Damage); 32] = [
+    let cases: [(&str, Damage); 31] = [
         (
             "kernel filesystem: an overlay without its state",
             |record| record.overlays.clear(),
@@ -4029,14 +4029,6 @@ fn an_overlay_has_its_layers() {
             |record| {
                 record.mounts[7].mounted = 3;
                 record.mounts[7].root = 4;
-            },
-        ),
-        // Of FUSE, whose server is a program that the next kernel has later.
-        (
-            "overlay: a layer whose files are not found again",
-            |record| {
-                record.mounts[7].mounted = 39;
-                record.mounts[7].root = 50;
             },
         ),
         ("overlay: an overlay before its layers", |record| {

@@ -12,7 +12,6 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{chown, fchown, FileExt, MetadataExt, PermissionsExt};
@@ -22,18 +21,18 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cases::fail;
 use cases::identity::{expect, must};
 use cases::locks::{flock, record, F_OFD_SETLK, F_SETLK, F_WRLCK, LOCK_EX, LOCK_NB};
-use cases::namespaces::{unshare, CLONE_NEWNS, MS_PRIVATE, MS_REC};
 use cases::nfs_beside::{
     numbers, serve, serves, try_mount_of, Beside, AT, BELOW, SERVER, SLOW_PORT,
 };
 use cases::nfs_use::{entries, look_at_survey, same, soon, Mapped};
 use cases::raw::{call, Sys, EACCES, EAGAIN, EBUSY, ECANCELED, EIO};
 use cases::uring::{brief, enter, setup, Op, Ring, Sqe};
-use cases::{fail, sys};
+use disk::layers::{self, Below};
 use disk::next::{self, is_emulated, say, Next};
-use disk::stay::{self, compare, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID};
+use disk::stay::{self, compare, make, mount, unmount, Child, NODEV, NOEXEC, NOSUID, WAIT};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 6;
@@ -56,12 +55,8 @@ const SLOW: [(u32, &str); 2] = [(JOINED, "slow 50 50"), (REFUSING, "slow 1 300")
 const AGAIN: &str = "/tmp/again";
 /// A file that nobody reads but for requests of `io_uring`.
 const ASKED: &str = "asked";
-/// Has this program do nothing but wait.
-const WAIT: &str = "wait";
-/// What an overlay has below, and where it is, with its other layers.
+/// What an overlay has below.
 const LAYER: &str = "layer";
-const ABOVE: &str = "/tmp/above";
-const MERGED: &str = "/tmp/merged";
 /// How many lines the files have that the server's machine made.
 const LINES: usize = 40_000;
 const PAGE: usize = 4096;
@@ -103,12 +98,14 @@ fn main() -> ! {
         Child::new("that is half through a directory", lists),
         Child::new("of another user", is_another),
         Child::new("that loses changes", loses),
-        runs("that runs from the server", format!("{AT}/program"), || ()),
-        Child::new("with an overlay on the server", layers),
-        runs(
+        Child::running("that runs from the server", &format!("{AT}/program"), || ()),
+        Child::new("with an overlay on the server", || layers::uses(below())),
+        Child::running(
             "that runs from an overlay",
-            format!("{MERGED}/program"),
-            || merge("runs"),
+            &layers::path("program"),
+            || {
+                layers::merge(&below(), "runs");
+            },
         ),
     ];
     // Its changes are lost right before the first start.
@@ -582,117 +579,14 @@ fn loses() -> impl FnMut() {
     }
 }
 
-/// Has an overlay on what the server has, which only this process sees. Changes
-/// go to a directory `name` in memory.
-fn merge(name: &str) {
-    must(unshare(CLONE_NEWNS), "unshare");
-    mount("none", "/", "", MS_REC | MS_PRIVATE, "");
-    let above = format!("{ABOVE}/{name}");
-    for path in [&format!("{above}/upper"), &format!("{above}/work"), MERGED] {
-        make(path);
+/// What an overlay has below.
+fn below() -> Below {
+    Below {
+        directory: format!("{AT}/{LAYER}"),
+        text: numbers(LINES),
+        names: NAMES,
+        kernels: KERNELS,
     }
-    let options = format!("lowerdir={AT}/{LAYER},upperdir={above}/upper,workdir={above}/work");
-    mount("overlay", MERGED, "overlay", 0, &options);
-}
-
-/// Has files of an overlay open and mapped whose data the server has. Under each
-/// kernel one of them is copied, which its descriptor from before then reads,
-/// but does not map, and names are asked for that nobody had. One lost its name
-/// in the overlay, a directory is half read, and a lock stays.
-fn layers() -> impl FnMut() {
-    fn path(name: &str) -> String {
-        format!("{MERGED}/{name}")
-    }
-    fn open(name: &str) -> File {
-        must(File::open(path(name)), name)
-    }
-    fn copied(number: u32) -> String {
-        format!("copied_{number}")
-    }
-    merge("layers");
-    let text = numbers(LINES);
-    let begin = |number| {
-        let file = open(&copied(number));
-        let mapped = Mapped::to_read(&file, text.len());
-        (file, mapped)
-    };
-    let files: Vec<_> = (0..=KERNELS).map(begin).collect();
-    let gone = open("gone");
-    must(fs::remove_file(path("gone")), "a file of the overlay");
-    let last = &files[KERNELS as usize].0;
-    expect(flock(last, LOCK_EX | LOCK_NB), 0, "flock");
-    let directory = open("many");
-    let mut names = BTreeSet::new();
-    let mut turn = 0;
-    move || {
-        let page = |at: usize| &text[at * PAGE..][..PAGE];
-        // Another one under each kernel.
-        let place = 3 + 5 * turn as usize;
-        let mut is = [0; PAGE];
-        must(gone.read_exact_at(&mut is, (place * PAGE) as u64), "read");
-        same("a file without a name", &is, page(place));
-        expect(Path::new(&path("gone")).exists(), false, "its name");
-
-        // It looks more often than there are kernels.
-        let own = path(&copied(turn.min(KERNELS)));
-        let writer = OpenOptions::new().write(true).open(&own);
-        must(must(writer, &own).write_all_at(b"copied", 0), &own);
-        for (number, (file, mapped)) in (0..).zip(&files) {
-            let mut is = [0; 6];
-            must(file.read_exact_at(&mut is, 0), "read");
-            let wanted = if number <= turn {
-                b"copied"
-            } else {
-                &text[..6]
-            };
-            same("the start of a file", &is, wanted);
-            mapped.get(0, &mut is);
-            same("what it maps", &is, &text[..6]);
-            let mut is = [0; PAGE];
-            must(file.read_exact_at(&mut is, (place * PAGE) as u64), "read");
-            same("the rest of a file", &is, page(place));
-            mapped.get((place + 1) * PAGE, &mut is);
-            same("the rest of what it maps", &is, page(place + 1));
-        }
-        let name = format!("many/file_{turn}");
-        expect(Path::new(&path(&name)).exists(), true, "a name");
-        let another = open(&copied(KERNELS));
-        expect(flock(&another, LOCK_EX | LOCK_NB), EAGAIN, "flock");
-
-        turn += 1;
-        let mut left = if turn > KERNELS { usize::MAX } else { 1 };
-        while left != 0 {
-            let more = stay::entries(&directory, 1024);
-            left = if more.is_empty() { 0 } else { left - 1 };
-            for name in more {
-                expect(names.insert(name.clone()), true, &name);
-            }
-        }
-        if turn > KERNELS {
-            expect(names.len(), NAMES + 2, "how many names there were");
-        }
-    }
-}
-
-/// Runs the program at `path`, after `begin`.
-fn runs(name: &'static str, path: String, begin: impl FnOnce()) -> Child {
-    let path = must(CString::new(path), "a path");
-    let wait = must(CString::new(WAIT), "an argument");
-    let pid = sys::spawn(|| {
-        begin();
-        let args = [path.as_ptr() as u64, wait.as_ptr() as u64, 0];
-        let none = [0u64];
-        let call = call(
-            Sys::execve,
-            [
-                path.as_ptr() as u64,
-                args.as_ptr() as u64,
-                none.as_ptr() as u64,
-            ],
-        );
-        fail(format!("a program of the server: {call:?}"));
-    });
-    Child { name, pid }.ready()
 }
 
 /// The file that is written all the while by the mount `at`.

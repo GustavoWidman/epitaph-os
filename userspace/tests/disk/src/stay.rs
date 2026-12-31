@@ -17,6 +17,9 @@ use cases::sys::{self, Pid, SIGUSR1, SIGUSR2};
 
 use crate::next::say;
 
+/// Has a program do nothing but [`answer`].
+pub const WAIT: &str = "wait";
+
 pub const RDONLY: u64 = 1;
 pub const NOSUID: u64 = 1 << 1;
 pub const NODEV: u64 = 1 << 2;
@@ -131,6 +134,19 @@ impl Child {
     /// that returns: once here, and then whenever it is asked.
     pub fn new<L: FnMut()>(name: &'static str, begin: impl FnOnce() -> L) -> Self {
         let pid = sys::spawn(|| answer(begin()));
+        Self { name, pid }.ready()
+    }
+
+    /// One that runs the program at `path` after `begin`, which gets [`WAIT`] as
+    /// its argument.
+    pub fn running(name: &'static str, path: &str, begin: impl FnOnce()) -> Self {
+        let (program, wait) = (text(path), text(WAIT));
+        let pid = sys::spawn(|| {
+            begin();
+            let (args, none) = ([at(&program), at(&wait), 0], [0u64]);
+            let all = [at(&program), args.as_ptr() as u64, none.as_ptr() as u64];
+            fail(format!("{path}: {:?}", call(Sys::execve, all)));
+        });
         Self { name, pid }.ready()
     }
 

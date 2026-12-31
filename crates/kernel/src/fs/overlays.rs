@@ -29,20 +29,29 @@ use crate::{
 /// Has the credentials in the record, and says which number they have there.
 pub type Credentials<'a> = dyn FnMut(&Arc<Cred>, &mut Record) -> Result<u32, Errno> + 'a;
 
+/// Who has the files of a filesystem that the kernel has to ask for them.
+#[derive(Clone, Copy)]
+enum Server {
+    Machine,
+    Program,
+}
+
 /// Whether a server has the files of a layer of `filesystem`.
 pub fn has_served_layer(filesystem: &Arc<dyn FileSystem>) -> bool {
-    let layers = (0..).map_while(|at| filesystem.layer(at));
-    layers.map(Path::filesystem).any(is_served)
+    server_of_layer(filesystem).is_some()
 }
 
-fn is_served(filesystem: &Arc<dyn FileSystem>) -> bool {
-    let any: &dyn Any = &**filesystem;
-    any.is::<NfsFs>()
+fn server_of_layer(filesystem: &Arc<dyn FileSystem>) -> Option<Server> {
+    let mut layers = (0..).map_while(|at| filesystem.layer(at));
+    layers.find_map(|layer| server_of(layer.filesystem()))
 }
 
-fn is_of_program(filesystem: &Arc<dyn FileSystem>) -> bool {
+fn server_of(filesystem: &Arc<dyn FileSystem>) -> Option<Server> {
     let any: &dyn Any = &**filesystem;
-    any.is::<FuseFs>()
+    if any.is::<NfsFs>() {
+        return Some(Server::Machine);
+    }
+    any.is::<FuseFs>().then_some(Server::Program)
 }
 
 /// The filesystem without layers that has `held`, the pages of the file at
@@ -62,18 +71,18 @@ pub fn filesystem_with(path: &Path, held: &Arc<dyn Inode>) -> Arc<dyn FileSystem
 /// What keeps the next kernel from having `overlay` while it can have each of
 /// its layers.
 pub fn why_not_left(overlay: &Overlay) -> Option<&'static str> {
-    if overlay
-        .upper()
-        .is_some_and(|upper| is_served(upper.filesystem()))
-    {
-        return Some("an overlay whose upper layer another machine has");
+    let upper = overlay.upper().map(Path::filesystem);
+    if let Some(server) = upper.and_then(server_of) {
+        return Some(match server {
+            Server::Machine => "an overlay whose upper layer another machine has",
+            Server::Program => "an overlay whose upper layer a program has",
+        });
     }
-    let layers = || overlay.layers().map(Path::filesystem);
-    if layers().any(is_of_program) {
-        return Some("an overlay with a layer whose files a program has");
-    }
-    let is_deep = layers().any(has_served_layer);
-    is_deep.then_some("an overlay on one with a layer whose files another machine has")
+    let mut layers = overlay.layers().map(Path::filesystem);
+    Some(match layers.find_map(server_of_layer)? {
+        Server::Machine => "an overlay on one with a layer whose files another machine has",
+        Server::Program => "an overlay on one with a layer whose files a program has",
+    })
 }
 
 /// Has `file`, which goes on with these `flags`, go through what its filesystem

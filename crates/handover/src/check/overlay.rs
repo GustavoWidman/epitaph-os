@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use super::{
     check_synchrony, each, find, list_of,
-    mounts::{filesystem_of, inode_at, keeps_numbers},
+    mounts::{filesystem_of, has_file_again, inode_at, is_elsewhere},
     rising,
     tmpfs::LONGEST_NAME,
     Checked, NO_FILE,
@@ -140,7 +140,7 @@ fn check_overlay(record: &Record, own: &Overlay) -> Checked {
     let mut depth = 1;
     for (at, layer) in own.layers.iter().enumerate() {
         let filesystem = check_layer(record, layer)?;
-        if own.has_upper && at == 0 && is_served(record, filesystem) {
+        if own.has_upper && at == 0 && is_elsewhere(record, filesystem) {
             return Err("changes that go to a server");
         }
         if has_served_layer(record, filesystem)? {
@@ -166,26 +166,22 @@ pub fn check_layer(record: &Record, layer: &OverlayLayer) -> Result<u32, &'stati
         return Err("a layer that others see");
     }
     let filesystem = filesystem_of(record, mount.mounted)?;
-    match keeps_numbers(record, filesystem) || is_served(record, filesystem) {
+    match has_file_again(record, filesystem) {
         true => Ok(filesystem),
         false => Err("a layer whose files are not found again"),
     }
 }
 
-fn is_served(record: &Record, number: u32) -> bool {
-    find(&record.nfs_mounts, |own| own.filesystem, number).is_some()
-}
-
-/// Whether the filesystem `number` is an overlay with a layer on NFS.
+/// Whether the filesystem `number` is an overlay with a layer of a server.
 fn has_served_layer(record: &Record, number: u32) -> Result<bool, &'static str> {
-    if record.nfs_mounts.is_empty() {
+    if record.nfs_mounts.is_empty() && record.fuse_connections.is_empty() {
         return Ok(false);
     }
     for layer in find_overlay(record, number)
         .iter()
         .flat_map(|own| &own.layers)
     {
-        if is_served(record, check_layer(record, layer)?) {
+        if is_elsewhere(record, check_layer(record, layer)?) {
             return Ok(true);
         }
     }

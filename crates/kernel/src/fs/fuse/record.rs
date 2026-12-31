@@ -97,9 +97,18 @@ pub fn leave_open(
             let connection = link.map_or(Ok(0), |link| place_of(&link.connection))?;
             push(&mut devices, (connection, left))?;
         }
-        if let Some(view) = view_of(own) {
+        let Some(opening) = own.holder() else {
+            continue;
+        };
+        // One of an overlay has that of the file in a layer, also once the data
+        // were copied to another one: it still maps that.
+        if let Some(view) = View::of(&*opening) {
             let connection = place_of(&view.node.connection)?;
             push(&mut opens, (connection, view.recorded(file)))?;
+        }
+        // An overlay keeps the locks on its files to itself.
+        if let Some(view) = view_of(own) {
+            let connection = place_of(&view.node.connection)?;
             if let Some(owner) = view.lock_owner(file, Arc::as_ptr(own).addr() as u64) {
                 push(&mut owners, (connection, owner))?;
             }
@@ -157,7 +166,7 @@ fn lock_tables(
     Ok(())
 }
 
-/// What `file` has open at a server of FUSE, if it has anything.
+/// What `file`, which is on FUSE itself, has open at the server.
 fn view_of(file: &OpenFile) -> Option<&View> {
     file.view().and_then(|view| View::of(&**view))
 }

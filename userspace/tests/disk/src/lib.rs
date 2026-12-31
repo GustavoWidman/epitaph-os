@@ -10,6 +10,7 @@ pub mod consoles;
 pub mod daemons;
 pub mod disciplines;
 pub mod ends;
+pub mod layers;
 pub mod manager;
 pub mod many;
 pub mod next;

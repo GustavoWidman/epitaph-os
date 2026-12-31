@@ -233,7 +233,7 @@ sections! {
     52 VariableFile "file of a firmware variable" version 1,
     103 GroupOpening "opening of a control group" version 2,
     31 Devpts "devpts" version 1,
-    24 Overlay "overlay" version 1,
+    24 Overlay "overlay" version 2 with the bytes of 1,
     25 OverlayFiles "files of an overlay" version 1,
     144 NfsMount "mount of NFS" version 1,
     145 NfsFiles "files of NFS" version 1,
