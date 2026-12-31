@@ -24,7 +24,7 @@ use abi::Errno;
 use crate::{
     context::{Hook, Host},
     data::Verdict,
-    expr::{Counter, Expression},
+    expr::{Counter, Expression, Kind},
     ruleset::{self, Batch, Limits, Ruleset},
     wire::Result,
 };
@@ -93,6 +93,26 @@ impl Which {
             Which::Filter | Which::Security => LOCAL,
         }
     }
+
+    /// Where it is among the chains of a hook, `NF_IP_PRI_*`.
+    pub(crate) fn priority(self, hook: Hook) -> i32 {
+        match self {
+            Which::Raw => -300,
+            Which::Mangle => -150,
+            Which::Nat if matches!(hook, Hook::Prerouting | Hook::Output) => -100,
+            Which::Nat => 100,
+            Which::Filter => 0,
+            Which::Security => 50,
+        }
+    }
+
+    pub(crate) fn kind(self, hook: Hook) -> Kind {
+        match (self, hook) {
+            (Which::Nat, _) => Kind::Nat,
+            (Which::Mangle, Hook::Output) => Kind::Route,
+            _ => Kind::Filter,
+        }
+    }
 }
 
 /// An entry as packets run through it.
@@ -141,6 +161,8 @@ pub struct Table {
     hooks: [Option<(u32, u32)>; HOOKS],
     /// The most chains that a packet is in at once, by calls.
     depth: u16,
+    /// [`need`](crate::expr::need), of all entries.
+    pub(crate) needs: u32,
     /// Where in the blob each entry is.
     places: Vec<u32>,
     entries: Vec<Entry>,
