@@ -338,8 +338,11 @@ impl Cache {
     /// the cache holds takes the new bytes and is written from; any other is
     /// written from a page of its own and stays out of the cache, so a
     /// journal written once and never read costs no cache.
+    ///
+    /// It is for what a filesystem keeps for everybody, so it counts for no
+    /// control group.
     pub fn write_many(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
-        self.write_batches(|| Batch::new(device), device, writes, false)
+        self.write_batches(|| Batch::new(device).paid_by(0), device, writes, false)
     }
 
     /// Writes as [`Cache::write_many`] does, and leaves the whole pages that
@@ -347,7 +350,7 @@ impl Cache {
     /// first to go when memory is short, as nobody has used them yet. A page
     /// written while memory is short stays out.
     pub fn write_kept(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
-        self.write_batches(|| Batch::new(device), device, writes, true)
+        self.write_batches(|| Batch::new(device).paid_by(0), device, writes, true)
     }
 
     /// Writes as [`Cache::write_many`] does, and returns once these writes,
@@ -358,7 +361,7 @@ impl Cache {
         writes: &[(u64, &[u8])],
     ) -> Result<(), Errno> {
         if device.disk.features().fua {
-            let batch = || Batch::new(device).write_through();
+            let batch = || Batch::new(device).paid_by(0).write_through();
             return self.write_batches(batch, device, writes, false);
         }
         self.write_many(device, writes)?;

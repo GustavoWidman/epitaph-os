@@ -140,10 +140,20 @@ pub fn count_disk_read(bytes: u64) {
 
 /// The control group that a request of the calling thread counts for, or 0.
 pub fn io_group() -> Id {
-    sched::with_current(|task| {
-        let thread = task.user();
-        thread.map_or(0, |thread| thread.process.membership().io_group())
+    sched::with_current(|task| match task.user() {
+        Some(thread) => thread.process.membership().io_group(),
+        None => task.io_group.load(Ordering::Relaxed),
     })
+}
+
+/// Runs `call`, in which the requests of the calling thread, one of the
+/// kernel's, count for the control group `group`, or for none if that is 0.
+pub fn count_io_for<R>(group: Id, call: impl FnOnce() -> R) -> R {
+    let set = |group| sched::with_current(|task| task.io_group.swap(group, Ordering::Relaxed));
+    let before = set(group);
+    let result = call();
+    set(before);
+    result
 }
 
 /// Charge the writer when it creates the work, before a flusher takes it.

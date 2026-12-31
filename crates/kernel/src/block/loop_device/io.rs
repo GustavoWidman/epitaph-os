@@ -10,6 +10,7 @@ use vfs::{Result, WriteAt, PAGE_SIZE};
 use super::{Backing, Data, Loop, On, MAX_SECTORS};
 use crate::{
     block::{cache, Bounce, Op, Piece, Request, SECTOR_SIZE},
+    process,
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex, MutexGuard},
     time::Instant,
@@ -258,7 +259,8 @@ impl<'a> Cursor<'a> {
 
 impl Work {
     /// Consecutive one-request batches can share one call into the file.
-    /// A flush, a gap or a change of direction always ends a run.
+    /// A flush, a gap, another group that they count for or a change of
+    /// direction always ends a run.
     fn perform(mut waiting: &mut [Self]) {
         while let Some((first, rest)) = waiting.split_first() {
             // A file in memory has nothing to sleep for.
@@ -273,6 +275,7 @@ impl Work {
                         break;
                     };
                     if next.op != start.op
+                        || next.done.payer != start.done.payer
                         || next.sector != start.sector + sectors
                         || sectors + next.sectors > MAX_SECTORS
                     {
@@ -287,7 +290,10 @@ impl Work {
             let (backing, requests) = (&group[0].backing, &group[0].requests);
             let mut cursor = Cursor::new(group);
             let mut transfer = |request: &Request, sectors| {
-                let moved = backing.transfer(request.op, request.sector, sectors, &mut cursor);
+                let (op, sector) = (request.op, request.sector);
+                let moved = process::count_io_for(request.done.payer, || {
+                    backing.transfer(op, sector, sectors, &mut cursor)
+                });
                 moved.is_ok()
             };
             let mut ok = transfer(&requests[0], sectors);

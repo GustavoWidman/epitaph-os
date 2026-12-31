@@ -170,8 +170,9 @@ impl Sending {
                 continue;
             }
             let parent = self.parent.insert(parent);
+            let payer = parent.done.payer;
             if let Some(batch) = self.flight.table.step(&mut self.done, parent) {
-                return Some(batch);
+                return Some(batch.paid_by(payer));
             }
         }
     }
@@ -262,6 +263,16 @@ impl Mapped {
             .flat_map(|table| table.lowers())
             .cloned()
             .collect()
+    }
+
+    /// The device that has all of the disk's sectors, or one of them if these
+    /// are parts of the same disk. `None` if several disks have them.
+    pub(super) fn only_below(&self) -> Option<Arc<BlockDevice>> {
+        let table = self.table()?;
+        let (first, others) = table.parts.split_first()?;
+        let mut others = others.iter();
+        let is_only = others.all(|other| Arc::ptr_eq(&other.disk, &first.disk));
+        is_only.then(|| first.clone())
     }
 
     /// Its name and UUID; empty for what it does not have.

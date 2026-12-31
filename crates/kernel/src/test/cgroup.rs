@@ -9,7 +9,7 @@ use core::{
     time::Duration,
 };
 
-use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
+use ::cgroup::{memory::Kind, Controllers, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::UserNs;
 use vfs::{
@@ -19,11 +19,11 @@ use vfs::{
 
 use super::{check, sched::Join, smp::only, storage::Spare, Test, TestResult};
 use crate::{
-    block::{self, Batch, BlockDevice, Op},
+    block::{self, Batch, BlockDevice, Op, Segment},
     cgroup::{
         self,
         files::{filesystem, Dir},
-        memory, with_tree,
+        io, memory, with_tree,
     },
     dev,
     mm::{frame, user::AddressSpace, PAGE_SIZE},
@@ -45,6 +45,10 @@ pub(super) const TESTS: &[Test] = &[
     ("object_races", object_races),
     ("turn_goes_on", turn_goes_on),
     ("requests_count_for_groups", requests_count_for_groups),
+    (
+        "written_pages_count_for_who_has_them",
+        written_pages_count_for_who_has_them,
+    ),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -118,15 +122,22 @@ impl World {
     /// Writes `change` to the `cgroup.subtree_control` of group `id`, which
     /// takes a user thread otherwise.
     fn control(&self, id: Id, change: &[u8]) -> TestResult {
-        with_tree(|tree| match tree.write(id, File::SubtreeControl, change)? {
-            Effect::Control(enabled, disabled) => {
-                cgroup::control(tree, id, (enabled, disabled), &self.cred);
-                Ok(cgroup::processes_within(tree, id))
-            }
-            _ => Err(Errno::EINVAL),
+        let _still = io::hold_still();
+        let (processes, uncounted) = with_tree(|tree| {
+            let effect = tree.write(id, File::SubtreeControl, change)?;
+            let Effect::Control(enabled, disabled) = effect else {
+                return Err(Errno::EINVAL);
+            };
+            cgroup::control(tree, id, (enabled, disabled), &self.cred);
+            let mut children = tree.children(id);
+            children.retain(|_| disabled.contains(Controllers::IO));
+            let uncounted: Vec<_> = children.iter().map(|(_, child)| child.id()).collect();
+            Ok((cgroup::processes_within(tree, id), uncounted))
         })
-        .map(cgroup::grant_each)
-        .map_err(|_| "the controller stays as it is")
+        .map_err(|_| "the controller stays as it is")?;
+        io::fold(&uncounted, id);
+        cgroup::grant_each(processes);
+        Ok(())
     }
 
     /// Has group `id` ask for `cpus`, which takes a user thread otherwise.
@@ -824,6 +835,68 @@ fn send(disk: &BlockDevice, group: Id) -> TestResult {
         batch.submit().wait().map_err(|_| "a request failed")?;
     }
     Ok(())
+}
+
+/// What somebody writes out for others counts for the group that each page is
+/// charged to, once that is gone for the one above it, and otherwise for nobody.
+fn written_pages_count_for_who_has_them() -> TestResult {
+    let world = World::new()?;
+    let (disk, _ram) = Spare::disk("written", 79, alloc::vec![0; 8 * PAGE_SIZE])?;
+    let entry = block::publish(None, disk.clone());
+    let result = (|| {
+        world.control(ROOT, b"+io")?;
+        world.control(ROOT, b"+memory")?;
+        let top = world.create("/top")?;
+        world.control(top, b"+memory")?;
+        world.control(top, b"+io")?;
+        let (payer, a) = parent_in(&world, "/top/a")?;
+        let frames = [0; 3].map(|_| frame::alloc_frames(0));
+        let [Some(own), Some(above), Some(nobodys)] = frames else {
+            return Err("no frames");
+        };
+        memory::charge_to(payer.thread(), own, Kind::File);
+        payer.move_to(top);
+        memory::charge_to(payer.thread(), above, Kind::Private);
+        // Nobody may be in a group that gives those below it controllers.
+        payer.move_to(a);
+        let write = || {
+            let mut batch = Batch::new(&disk).paid_by_pages();
+            for (at, frame) in (0..).zip([nobodys, own, above]) {
+                let segment = Segment {
+                    phys: frame.as_u64(),
+                    len: PAGE_SIZE as u32,
+                };
+                // Apart from each other, so that none joins another.
+                let added = batch.write(2 * at * SECTORS, segment);
+                added.map_err(|_| "a write was refused")?;
+            }
+            batch.submit().wait().map_err(|_| "a write failed")
+        };
+        write()?;
+        check(sent(&world.read("/top/a/io.stat")?)? == [0, 1], "a's page")?;
+        check(sent(&world.read("/top/io.stat")?)? == [0, 2], "both pages")?;
+        world.control(top, b"-io")?;
+        write()?;
+        check(sent(&world.read("/top/io.stat")?)? == [0, 4], "without io")?;
+        world.control(top, b"+io")?;
+        check(
+            world.read("/top/a/io.stat")?.is_empty(),
+            "a has its line back",
+        )?;
+        payer.end();
+        world.remove("/top/a").map_err(|_| "a stays busy")?;
+        write()?;
+        check(sent(&world.read("/top/io.stat")?)? == [0, 6], "without a")?;
+        for frame in [own, above, nobodys] {
+            frame::put_frames(frame);
+        }
+        Ok(())
+    })();
+    block::withdraw(&entry);
+    result?;
+    world.remove("/top").map_err(|_| "a group stays busy")?;
+    world.control(ROOT, b"-memory")?;
+    world.control(ROOT, b"-io")
 }
 
 /// The reads and the writes in the text of an `io.stat`, which has one line. All

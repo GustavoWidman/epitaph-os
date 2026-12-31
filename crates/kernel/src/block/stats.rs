@@ -178,10 +178,14 @@ impl IoStats {
         self.parts.iter().map(count).fold(0, u64::wrapping_add)
     }
 
-    /// Counts what `group` `sent` to the disk. The first request of a group from
-    /// a CPU needs memory for its line, and goes uncounted if there is none to
-    /// spare. Where interrupts are off, nobody reclaims any for it.
-    pub(super) fn count(&self, group: Id, sent: Counts) {
+    /// Counts what `group` `sent` to the disk, unless that is 0 for none. The
+    /// first request of a group from a CPU needs memory for its line, and goes
+    /// uncounted if there is none to spare. Where interrupts are off, nobody
+    /// reclaims any for it.
+    pub(crate) fn count(&self, group: Id, sent: Counts) {
+        if group == 0 || sent.requests == [0; 3] {
+            return;
+        }
         let groups = &self.part().groups;
         let Err(Full(places)) = groups.lock().add(group, sent) else {
             return;
@@ -346,6 +350,9 @@ pub(crate) struct Ticket {
     pub(super) merges: u64,
     start: u64,
     sectors: u64,
+    /// The control group that it counts for, 0 for none. Whoever carries it out
+    /// with requests of another disk has those count for the same.
+    pub(super) payer: Id,
     /// Whether it may change the first page of the disk, and that of the
     /// partition.
     starts: [bool; 2],
@@ -368,6 +375,7 @@ impl Ticket {
             merges: 0,
             start: 0,
             sectors: 0,
+            payer: 0,
             starts,
         }
     }

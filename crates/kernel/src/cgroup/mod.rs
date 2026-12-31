@@ -394,10 +394,12 @@ pub(crate) fn control(
             process.charge(tree);
         }
         before.iter().for_each(|account| memory::close(account));
+        io::charge(tree, id);
     } else if changed.contains(Controllers::IO) {
         for process in processes_within(tree, id) {
             process.charge(tree);
         }
+        io::charge(tree, id);
     }
     if changed.contains(Controllers::CPU) {
         children.iter().for_each(|(_, child)| child.cpu().reset());

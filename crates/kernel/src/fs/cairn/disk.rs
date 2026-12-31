@@ -364,7 +364,9 @@ impl Writes {
         let mut parts = parts.iter();
         let mut part: &[u8] = &[];
         let mut row = Row::default();
-        let mut batch = Batch::new(&self.device);
+        // What the volume writes of its own is for everybody.
+        let batch_of_none = || Batch::new(&self.device).paid_by(0);
+        let mut batch = batch_of_none();
         let mut pages = Vec::with_capacity(count as usize);
         // Where the pages of the batch start.
         let mut start = sector;
@@ -374,7 +376,7 @@ impl Writes {
                 Ok(page) => Arc::new(page),
                 Err(_) => {
                     if !pages.is_empty() {
-                        let part = core::mem::replace(&mut batch, Batch::new(&self.device));
+                        let part = core::mem::replace(&mut batch, batch_of_none());
                         self.submit(part, Some(start..at), core::mem::take(&mut pages));
                         start = at;
                     }
@@ -462,6 +464,26 @@ impl Disk {
 }
 
 impl Disk {
+    /// Writes blocks, each to the place that comes with it, for the control group
+    /// `payer`, or for none if that is 0.
+    fn write_for(&self, places: Vec<(u32, Block)>, payer: u64) -> cairn::Result<()> {
+        self.before_write()?;
+        let mut batch = Batch::new(&self.0.device).paid_by(payer);
+        let mut sectors: Vec<Range<u64>> = Vec::new();
+        for (block, data) in &places {
+            let at = u64::from(*block) * SECTORS_PER_BLOCK;
+            let added = batch.page(Op::Write, at, &data.0, 0, PAGE_SIZE);
+            added.map_err(|_| Error::Io)?;
+            match sectors.last_mut() {
+                Some(last) if last.end == at => last.end += SECTORS_PER_BLOCK,
+                _ => sectors.push(at..at + SECTORS_PER_BLOCK),
+            }
+        }
+        let pages = places.into_iter().map(|(_, data)| data.0).collect();
+        self.0.submit(batch, sectors, pages);
+        Ok(())
+    }
+
     /// Waits while too much is under way, and fails if a write did before.
     fn before_write(&self) -> cairn::Result<()> {
         self.0.wait_below(MOST_UNDER_WAY);
@@ -531,21 +553,16 @@ impl Device for Disk {
     }
 
     fn write_each(&mut self, places: Vec<(u32, Block)>) -> cairn::Result<()> {
-        self.before_write()?;
-        let mut batch = Batch::new(&self.0.device);
-        let mut sectors: Vec<Range<u64>> = Vec::new();
-        for (block, data) in &places {
-            let at = u64::from(*block) * SECTORS_PER_BLOCK;
-            let added = batch.page(Op::Write, at, &data.0, 0, PAGE_SIZE);
-            added.map_err(|_| Error::Io)?;
-            match sectors.last_mut() {
-                Some(last) if last.end == at => last.end += SECTORS_PER_BLOCK,
-                _ => sectors.push(at..at + SECTORS_PER_BLOCK),
-            }
-        }
-        let pages = places.into_iter().map(|(_, data)| data.0).collect();
-        self.0.submit(batch, sectors, pages);
-        Ok(())
+        self.write_for(places, 0)
+    }
+
+    fn write_data(&mut self, block: u32, blocks: Vec<Block>, payer: u64) -> cairn::Result<()> {
+        self.write_for((block..).zip(blocks).collect(), payer)
+    }
+
+    fn shares(&mut self, payer: u64, bytes: usize) {
+        let bytes = bytes.next_multiple_of(SECTOR) as u64;
+        self.0.device.count_share(payer, bytes);
     }
 
     fn flush(&mut self) -> cairn::Result<()> {

@@ -97,8 +97,8 @@ use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::trace::{access::Exception, Trace};
 pub use self::usage::{
-    count_disk_read, count_disk_write, count_read, count_write, events_of, faults, io_group,
-    Events, Usage,
+    count_disk_read, count_disk_write, count_io_for, count_read, count_write, events_of, faults,
+    io_group, Events, Usage,
 };
 use self::usage::{FaultCounter, IoCounter};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};

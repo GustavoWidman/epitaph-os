@@ -15,7 +15,7 @@ use cgroup::{
 };
 use vfs::Dev;
 
-use super::{with_tree, Tree};
+use super::{memory, with_tree, Tree};
 use crate::{
     block::{self, BlockDevice},
     sync::{Mutex, MutexGuard},
@@ -27,7 +27,7 @@ use crate::{
 static MOVING: Mutex<()> = Mutex::new(());
 
 /// Keeps every line with the group that has it.
-pub(super) fn hold_still() -> MutexGuard<'static, ()> {
+pub(crate) fn hold_still() -> MutexGuard<'static, ()> {
     MOVING.lock()
 }
 
@@ -72,10 +72,21 @@ fn ids(tree: &Tree, id: Id) -> Vec<Id> {
     tree.within(id).iter().map(|dir| dir.id()).collect()
 }
 
+/// Has what is written of the pages of group `id` and of those below it count for
+/// the nearest group that has the controller, which may have changed.
+pub(super) fn charge(tree: &Tree, id: Id) {
+    for dir in tree.within(id) {
+        if let Some(account) = dir.memory() {
+            let group = tree.nearest_with(dir.id(), Controllers::IO);
+            memory::count_io_for(&account, group.unwrap_or(0));
+        }
+    }
+}
+
 /// Gives the lines of `groups`, which nothing counts for any more, to `above`,
 /// which was directly above them. The caller holds them [still](hold_still) since
 /// before they went.
-pub(super) fn fold(groups: &[Id], above: Id) {
+pub(crate) fn fold(groups: &[Id], above: Id) {
     if groups.is_empty() {
         return;
     }

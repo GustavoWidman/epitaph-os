@@ -151,6 +151,9 @@ pub struct Task {
     dozes: AtomicBool,
     /// Set while a call of the task's must not wait; see `sched::attempt`.
     pub(super) impatient: AtomicBool,
+    /// The control group that requests to disks of a task without a user side
+    /// count for, or 0; see `process::count_io_for`.
+    pub io_group: AtomicU64,
     /// In how many scopes the task is where nobody pays for what it has the
     /// kernel allocate; see `cgroup::memory::ForAll`.
     for_all: AtomicU32,
@@ -314,6 +317,7 @@ impl Task {
             woken: AtomicBool::new(false),
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
+            io_group: AtomicU64::new(0),
             for_all: AtomicU32::new(0),
             time: Counter::new(),
             deferred: AtomicBool::new(false),
@@ -372,6 +376,7 @@ impl Task {
             woken: AtomicBool::new(false),
             dozes: AtomicBool::new(false),
             impatient: AtomicBool::new(false),
+            io_group: AtomicU64::new(0),
             for_all: AtomicU32::new(0),
             time: Counter::new(),
             deferred: AtomicBool::new(false),

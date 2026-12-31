@@ -213,7 +213,7 @@ impl Shared {
 
     /// Flushes the device after a write that is to be durable.
     fn make_durable(&self, written: Written) {
-        let mut batch = Batch::below(&written.device);
+        let mut batch = Batch::below(&written.device).paid_by(written.parent.done.payer);
         let pushed = batch.push(Op::Flush, 0, 0, None);
         let done = batch.submit().wait();
         if let Some(block) = written.block {
@@ -284,7 +284,8 @@ impl Out<'_> {
         at: u64,
         segments: impl Iterator<Item = Segment>,
     ) -> Result<Arc<Completion>, Errno> {
-        let mut batch = Batch::below(self.log);
+        // No program asked for what the log has besides.
+        let mut batch = Batch::below(self.log).paid_by(0);
         let mut sector = at;
         for segment in segments {
             batch.raw(Op::Write, sector, segment)?;
