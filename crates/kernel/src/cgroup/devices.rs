@@ -7,7 +7,7 @@ use cgroup::devices::{Attached, Hook, Program};
 use vfs::{Access, Dev, DeviceUse, Errno, FileType, Path};
 
 use super::{files::Dir, with_tree, Id, Tree};
-use crate::process;
+use crate::sched;
 
 /// Whether any group ever had a program.
 static IN_USE: AtomicBool = AtomicBool::new(false);
@@ -27,7 +27,11 @@ pub fn permit_device(kind: FileType, rdev: Dev, what: DeviceUse) -> vfs::Result<
         major: rdev.major,
         minor: rdev.minor,
     };
-    let process = process::current().process().clone();
+    // The kernel itself is in no group.
+    let task = sched::current();
+    let Some(process) = task.user().map(|thread| thread.process().clone()) else {
+        return Ok(());
+    };
     let filters =
         with_tree(|tree| tree.effective_filters(process.membership().group(), Hook::Device));
     match filters
