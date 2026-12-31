@@ -202,15 +202,8 @@ fn until(words: &mut Words<'_>) -> Outcome<i64> {
 pub fn ask_domain(address: &Address) -> Outcome<Vec<u8>> {
     let mut line = Line::new();
     line.word(CLASS);
-    line.plain(ip_address(address));
+    line.plain(address);
     line.finish()
-}
-
-fn ip_address(address: &Address) -> IpAddr {
-    match address.as_v4() {
-        Some(bytes) => IpAddr::from(bytes),
-        None => IpAddr::from(address.0),
-    }
 }
 
 /// `nfsd ADDRESS UNTIL [DOMAIN]`
