@@ -139,8 +139,8 @@ impl Traits {
     pub const PINNED: Self = Self::bit(9);
     /// Nobody may change the mapping, nor take its contents.
     pub const SEALED: Self = Self::bit(10);
-    /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it
-    /// never does. It cannot be locked, and a child always finds it empty.
+    /// `MAP_DROPPABLE`: its pages are dropped where others go to swap. It
+    /// cannot be locked, and a child always finds it empty.
     pub const DROPPABLE: Self = Self::bit(11);
     /// A stack: a fault below it makes it longer, up to a limit.
     pub const GROWS_DOWN: Self = Self::bit(12);
