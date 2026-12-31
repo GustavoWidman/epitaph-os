@@ -11,9 +11,9 @@ use crate::{
     parts::{
         Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskInode, DiskInodes,
         DiskKind, DiskSettings, FatVolume, File, GoesOn, Gone, Handlers, Host, Interest, Interests,
-        Life, Mapping, Marks, News, Object, Owner, Phase, Pipe, Place, PortShare, Process,
-        ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection, TcpEnds, TcpLife,
-        TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
+        Life, Mapping, Marks, MemoryFrames, News, Object, Owner, Phase, Pipe, Place, PortShare,
+        Process, ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection, TcpEnds,
+        TcpLife, TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -68,6 +68,7 @@ pub(crate) use mounts::filesystem_of;
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
 pub const MOST_AROUND: usize = 4;
+const NOT_KEPT: &str = "a frame that was not kept, or is there twice";
 /// The highest number of a signal.
 const SIGNALS: u32 = 64;
 
@@ -198,6 +199,8 @@ impl Record {
             && self.spaces.is_empty()
             && self.files.is_empty()
             && self.loop_disks.is_empty()
+            && self.memory_disks.is_empty()
+            && self.memory_frames.is_empty()
             && self.lower_disks.is_empty()
             && self.mapped_disks.is_empty()
             && self.mapped_targets.is_empty()
@@ -589,12 +592,15 @@ impl Record {
     /// Each frame is one that the old kernel kept, and is there once unless
     /// everybody who has it says otherwise.
     fn check_frames(&self, take: &mut dyn FnMut(u64) -> bool) -> Result<(), Error> {
+        for own in &self.memory_frames {
+            if !own.frames.iter().all(|&frame| take(frame.into())) {
+                return Err(Why::Value(NOT_KEPT).of(MemoryFrames::NAME));
+            }
+        }
         let wrong = |why: Why| why.of(Runs::NAME);
         let mut taken = |mut frames: core::ops::Range<u64>| match frames.all(&mut *take) {
             true => Ok(()),
-            false => Err(wrong(Why::Value(
-                "a frame that was not kept, or is there twice",
-            ))),
+            false => Err(wrong(Why::Value(NOT_KEPT))),
         };
         let runs = || self.runs.iter().flat_map(|runs| &runs.runs);
         for run in runs() {

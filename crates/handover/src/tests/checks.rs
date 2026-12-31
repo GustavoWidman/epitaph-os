@@ -211,7 +211,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 65] = [
+    let of_a_program: [fn(&mut Record); 67] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -274,6 +274,8 @@ fn files_go_on_without_a_program() {
         |record| record.queue_directories = sample::x86().queue_directories,
         |record| record.posix_queues = sample::x86().posix_queues,
         |record| record.loop_disks = sample::x86().loop_disks,
+        |record| record.memory_disks = sample::x86().memory_disks,
+        |record| record.memory_frames = sample::x86().memory_frames,
         |record| record.lower_disks = sample::x86().lower_disks,
         |record| record.mapped_disks = sample::x86().mapped_disks,
         |record| record.mapped_targets = sample::x86().mapped_targets,

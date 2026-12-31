@@ -157,6 +157,8 @@ fn least(mut record: Record) -> Vec<u8> {
     record.mapped_disks.clear();
     record.mapped_targets.clear();
     record.loop_disks.clear();
+    record.memory_disks.clear();
+    record.memory_frames.clear();
     record.disk_filesystems.clear();
     record.cairn_volumes.clear();
     record.memory_filesystems.clear();

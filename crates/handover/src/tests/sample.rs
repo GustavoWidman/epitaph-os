@@ -3057,6 +3057,8 @@ fn machine_and_program() -> Record {
         unix_sockets: unix_sockets(),
         files: files(),
         loop_disks: Vec::new(),
+        memory_disks: Vec::new(),
+        memory_frames: Vec::new(),
         interests: interests(),
         handles: Vec::new(),
         queue_events: Vec::new(),

@@ -22,6 +22,9 @@ const PARTITION: u64 = 0x1_0300;
 const VOLUME: u64 = 0xfd00;
 const SECRET: u64 = 0xfd01;
 const SWAP: u64 = 0xfd05;
+/// Disks in memory: one without a size and one with pages.
+const NEW_MEMORY: u64 = 0xfc00;
+const MEMORY: u64 = 0xfc01;
 
 fn linear(device: u64, start: u64) -> TargetKind {
     TargetKind::Linear(TargetPart { device, start })
@@ -196,6 +199,53 @@ pub fn add(record: &mut Record) {
         disk(EMPTY_LOOP, 4, None),
         disk(LOOP_ON_MAPPED, 22, Some(on_mapped)),
     ];
+    add_in_memory(record);
+}
+
+/// Adds the disks in memory. The one with pages has two parts, of which the
+/// second has nothing.
+fn add_in_memory(record: &mut Record) {
+    let part = |pages, objects| StorePart {
+        pages,
+        filled: pages / 4,
+        whole_ever: pages / 2,
+        bytes: pages * 1000,
+        objects,
+    };
+    let store = MemoryStore {
+        pages: 3000,
+        algorithm: Bytes(b"lz4".into()),
+        most_frames: 9,
+        failed_reads: 1,
+        failed_writes: 2,
+        erased: 3,
+        parts: vec![part(8, vec![0, 5, 1]), part(0, vec![0, 0, 0])],
+    };
+    let disk = |device, sequence, limit, store| MemoryDisk {
+        device,
+        sequence,
+        read_ahead: 256,
+        is_protected: false,
+        limit,
+        store,
+    };
+    record.memory_disks = vec![
+        disk(NEW_MEMORY, 23, 0, None),
+        disk(MEMORY, 24, 1 << 20, Some(store)),
+    ];
+    let list = |list, frames: &[u32], uses: &[u32]| MemoryFrames {
+        disk: MEMORY,
+        part: 0,
+        list,
+        frames: frames.to_vec(),
+        uses: uses.to_vec(),
+    };
+    record.memory_frames = vec![
+        list(FrameList::Table, &[0x1f4, 0x1f0], &[0, 2]),
+        list(FrameList::Objects(1), &[0x1f1], &[]),
+        list(FrameList::Objects(2), &[0x1f3], &[]),
+        list(FrameList::Whole, &[0x1f2], &[1027]),
+    ];
 }
 
 /// What the checks say of a record after `change`.
@@ -246,6 +296,71 @@ fn on_overlay(record: &mut Record) {
             file: 15,
         },
     );
+}
+
+#[test]
+fn frames_in_memory_are_of_a_list() {
+    const NOT_KEPT: &str =
+        "frames of a disk in memory: a frame that was not kept, or is there twice";
+    assert_eq!(after(|_| ()), "fits");
+    all_are_wrong(&[
+        ("disk in memory: numbers out of order", |record| {
+            record.memory_disks.swap(0, 1)
+        }),
+        ("disk in memory: a number that is two devices'", |record| {
+            record.memory_disks[0].device = VOLUME;
+            record.memory_disks[1].device = 0xfd09;
+            let frames = &mut record.memory_frames;
+            frames.iter_mut().for_each(|own| own.disk = 0xfd09);
+        }),
+        ("disk in memory: no such length", |record| {
+            store_of(record).pages = 0
+        }),
+        ("disk in memory: no such length", |record| {
+            store_of(record).pages = 1 << 52
+        }),
+        ("disk in memory: one without a part", |record| {
+            store_of(record).parts.clear()
+        }),
+        ("frames of a disk in memory: no such disk", |record| {
+            record.memory_disks[1].store = None
+        }),
+        ("frames of a disk in memory: no such part", |record| {
+            store_of(record).parts.truncate(1);
+            record.memory_frames[3].part = 1
+        }),
+        ("frames of a disk in memory: lists out of order", |record| {
+            record.memory_frames.swap(1, 2)
+        }),
+        ("frames of a disk in memory: not a use for each", |record| {
+            record.memory_frames[0].uses.truncate(1)
+        }),
+        ("frames of a disk in memory: not a use for each", |record| {
+            record.memory_frames[1].uses.push(1)
+        }),
+        (NOT_KEPT, |record| record.memory_frames[2].frames[0] = 0x1f1),
+        (NOT_KEPT, |record| record.memory_frames[2].frames[0] = 0x200),
+    ]);
+}
+
+#[test]
+fn others_are_made_of_a_disk_in_memory() {
+    // It has 24000 sectors.
+    let mapped = |start| {
+        after(move |record| {
+            let target = &mut record.mapped_targets[6];
+            (target.sectors, target.kind) = (8192, linear(MEMORY, start));
+        })
+    };
+    assert_eq!(mapped(24000 - 8192), "fits");
+    assert_eq!(
+        mapped(24001 - 8192),
+        "target of a mapped disk: sectors past the end of the disk below"
+    );
+}
+
+fn store_of(record: &mut Record) -> &mut MemoryStore {
+    record.memory_disks[1].store.as_mut().unwrap()
 }
 
 fn file_of(record: &mut Record) -> &mut LoopFile {
