@@ -11,9 +11,9 @@ use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
-        self, Fifo, GroupOpening, Handle, Handles, IoRing, Line, LogReader, LoopDisk, Master,
-        Messages, NativeQueue, NfsLocks, Node, PollRequest, PosixQueue, QueueFile, Requests,
-        Serves, To, TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
+        self, Fifo, FuseLockOwners, GroupOpening, Handle, Handles, IoRing, Line, LogReader,
+        LoopDisk, Master, Messages, NativeQueue, NfsLocks, Node, PollRequest, PosixQueue,
+        QueueFile, Requests, Serves, To, TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
     },
     section::Section,
     Error, Record, Why,
@@ -231,6 +231,10 @@ impl Needs<'_> {
             .served()
             .go_on_with_locks(record, file, |number| self.tables.get(number));
         of_servers.map_err(of(NfsLocks::NAME))?;
+        let of_programs = among
+            .of_programs()
+            .go_on_with_locks(record, file, |number| self.tables.get(number));
+        of_programs.map_err(of(FuseLockOwners::NAME))?;
         for left in &record.posix_queues {
             self.tell(left, among).map_err(of(PosixQueue::NAME))?;
         }

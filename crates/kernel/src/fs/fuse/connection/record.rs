@@ -1,7 +1,7 @@
 //! Connections on their way to the next kernel, which has the same server.
 //! Neither has anything to do for the other when the record is made.
 
-use alloc::sync::Arc;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::Ordering;
 
 use ::fuse::{
@@ -56,7 +56,8 @@ impl Connection {
             last_request: last,
             last_watch: self.watches.last(),
             next_device,
-            key: self.key,
+            // By the old one an owner there could get the name of one from here.
+            key: super::new_key(),
         })
     }
 
@@ -110,6 +111,12 @@ impl Connection {
             .store(*filesystem == 0, Ordering::Relaxed);
         connection.is_arriving.store(true, Ordering::Relaxed);
         Arc::new(connection)
+    }
+
+    /// The names that the server has for owners of locks, by what stands for
+    /// them here.
+    pub fn know_owners(&self, names: BTreeMap<u64, u64>) {
+        self.known_owners.call_once(|| names);
     }
 
     /// Has lookups find `node`, which comes from the last kernel, unless the

@@ -20,6 +20,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    array,
     ops::Bound,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -188,6 +189,9 @@ pub struct Connection {
     /// a change is told.
     changes: AtomicU64,
     key: [u32; 4],
+    /// The names of owners of locks that the server knows from the last
+    /// kernel, by what stands for them here.
+    known_owners: Once<BTreeMap<u64, u64>>,
     nodes: SpinLock<BTreeMap<u64, Weak<Node>>>,
     /// Held to change which directory another is in. Whoever has it may sleep:
     /// it goes all the way up, and lets go of directories that nobody else has.
@@ -211,6 +215,14 @@ pub struct Connection {
     next_place: AtomicU64,
 }
 
+/// A key for the names of owners of locks.
+fn new_key() -> [u32; 4] {
+    let mut key = [0; 16];
+    random::fill(&mut key);
+    let (words, _) = key.as_chunks();
+    array::from_fn(|at| u32::from_ne_bytes(words[at]))
+}
+
 impl Connection {
     /// A connection to the server that reads requests as `readers` tells.
     /// Returns it with the number of the device it is read through.
@@ -221,16 +233,12 @@ impl Connection {
         readers: Arc<Head>,
         disk: Option<BlockFile>,
     ) -> (Arc<Connection>, u32) {
-        let mut key = [0; 16];
-        random::fill(&mut key);
-        let word = |at: usize| u32::from_ne_bytes([key[at], key[at + 1], key[at + 2], key[at + 3]]);
-        let key = [word(0), word(4), word(8), word(12)];
         let mut queue = Queue::new();
         let device = queue.open_device();
         let connection = Connection {
             readers,
             disk: Mutex::new(disk),
-            ..Connection::with_queue(rules, owner, pids, queue, key)
+            ..Connection::with_queue(rules, owner, pids, queue, new_key())
         };
         (Arc::new(connection), device)
     }
@@ -257,6 +265,7 @@ impl Connection {
             watches: Watches::new(),
             changes: AtomicU64::new(1),
             key,
+            known_owners: Once::new(),
             nodes: SpinLock::new(BTreeMap::new()),
             tree: Mutex::new(()),
             unsaved: Unsaved::new(worker::wake, ServedFrom::Here),
@@ -491,7 +500,8 @@ impl Connection {
 
     /// The number that stands for the owner `owner` of locks.
     pub fn lock_owner(&self, owner: u64) -> u64 {
-        ::fuse::scramble(self.key, owner)
+        let known = self.known_owners.get().and_then(|all| all.get(&owner));
+        known.map_or_else(|| ::fuse::scramble(self.key, owner), |&name| name)
     }
 
     /// The number of the last change to attributes: see [`Connection::changed`].

@@ -489,7 +489,7 @@ impl Numbers<'_> {
             push(&mut record.descriptors, table)?;
         }
         nfs::record::leave_open(self.files, self.tables, self.credentials, places, record)?;
-        fuse::record::leave_open(self.files, users, number_of, record)?;
+        fuse::record::leave_open(self.files, self.tables, users, number_of, record)?;
         locks::record::leave(self.files, self.tables, record)
     }
 

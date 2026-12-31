@@ -5,10 +5,11 @@
 //! through a directory. Whoever is in the middle of a call as a kernel starts
 //! has its result under the next one: a socket that gets its name there,
 //! linked requests of `io_uring`, a script whose interpreter is there, and
-//! programs whose core dumps go there. In the end each
-//! server has every file forgotten that the kernel looked up.
+//! programs whose core dumps go there. A server that keeps locks itself knows
+//! who has them under every kernel, and others wait for them meanwhile. In the
+//! end each server has every file forgotten that the kernel looked up.
 //!
-//! No kernel starts while a server owes an answer or has locks.
+//! No kernel starts while a server owes an answer.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -28,11 +29,11 @@ use std::time::{Duration, Instant};
 use cases::corefile::{self, DUMPED, PATTERN, SIGQUIT};
 use cases::ev::{epoll_add, epoll_create1, epoll_events, EPOLLIN};
 use cases::identity::{expect, must};
+use cases::kept_locks::{self, Kind};
 use cases::kernel_log::KernelLog;
-use cases::locks::{record, F_SETLK, F_UNLCK, F_WRLCK};
 use cases::namespaces::umount;
 use cases::nfs_use::{same, Mapped};
-use cases::raw::{at, call, text, Sys, EBUSY};
+use cases::raw::{at, call, text, Sys, EAGAIN, EBUSY};
 use cases::served::{self, done, mount as mount_served, open_device, Answer, Hook, Server, Setup};
 use cases::served::{Tree, S_IFDIR, S_IFREG};
 use cases::supervise::{end_with_parent, poll, put_down, ready, shared, until};
@@ -50,9 +51,7 @@ const KERNELS: u32 = 4;
 const JOINED: u32 = 2;
 /// The kernel that gets no more memory to go on with than was counted.
 const TIGHT: u32 = 3;
-/// The one that does not start as long as a server has a lock.
-const LOCKED: u32 = 2;
-/// And the one that does not as long as a server says nothing.
+/// The one that does not start as long as a server says nothing.
 const SILENT: u32 = 3;
 
 /// A server that keeps nothing here.
@@ -63,6 +62,7 @@ const CACHED: &str = "/tmp/cached";
 const SLOW: &str = "/tmp/slow";
 /// One that says when a file is ready, and reads through a second device.
 const POLLED: &str = "/tmp/polled";
+/// One that keeps the locks itself.
 const LOCKS: &str = "/tmp/locks";
 const LATER: &str = "/tmp/later";
 const OVER: &str = "/tmp/over";
@@ -110,7 +110,7 @@ fn main() -> ! {
     make(AGAIN);
     mount(&format!("{CACHED}/many"), AGAIN, "", BIND, "");
     let polled = Child::new("that serves through another device", serves_polled);
-    let locked = served::spawn(LOCKS, with(flags::POSIX_LOCKS), one_file, takes_locks());
+    let locked = kept_locks::spawn(LOCKS, files_to_lock, |_| ());
     let mut others = Vec::new();
     let children = [
         Child::new("with a file open", opened),
@@ -119,6 +119,8 @@ fn main() -> ! {
         Child::new("that is half through a directory", lists),
         Child::new("that watches a file", watches),
         Child::new("that waits for a file to be ready", polls),
+        Child::new("that has locks", locks),
+        Child::new("that others wait for", lets_wait),
         runs(),
     ];
     let loops = Loops::start(&servers);
@@ -130,10 +132,8 @@ fn main() -> ! {
             TIGHT => next.load_with(number, "epitaph.handover=tight"),
             _ => next.load(number),
         }
-        match number {
-            LOCKED => refused_for_locks(),
-            SILENT => refused_for_an_answer(),
-            _ => {}
+        if number == SILENT {
+            refused_for_an_answer();
         }
         let seen = look();
         start();
@@ -282,7 +282,11 @@ fn start() {
     while next::reboot() == Err(EBUSY) {
         busy += 1;
         let is_stuck = |line: &String| {
-            let ways = ["does not come to rest", "has yet to answer POLL"];
+            let ways = [
+                "does not come to rest",
+                "has yet to answer POLL",
+                "has yet to answer SETLKW",
+            ];
             ways.iter().any(|way| line.contains(way))
         };
         if let Some(line) = log.find(is_stuck) {
@@ -735,6 +739,110 @@ fn polls() -> impl FnMut() {
     }
 }
 
+fn files_to_lock(tree: &mut Tree) {
+    for kind in Kind::ALL {
+        for name in [locked_as(kind), waited_for_as(kind)] {
+            tree.put(&name, S_IFREG | 0o644, b"");
+        }
+    }
+}
+
+fn locked_as(kind: Kind) -> String {
+    format!("locked_{kind:?}")
+}
+
+fn waited_for_as(kind: Kind) -> String {
+    format!("waited_for_{kind:?}")
+}
+
+fn to_lock(name: &str) -> File {
+    let path = format!("{LOCKS}/{name}");
+    must(OpenOptions::new().read(true).write(true).open(&path), &path)
+}
+
+/// Has a lock of each kind that keeps others out under each kernel, and that it
+/// can let go of. The last time it closes the files instead.
+fn locks() -> impl FnMut() {
+    let take = |kind: Kind| {
+        let file = to_lock(&locked_as(kind));
+        expect(kind.take(&file, false), 0, "a lock");
+        (kind, file)
+    };
+    let mut all = Vec::from(Kind::ALL.map(take));
+    let mut turns = 0;
+    // What another program hears that wants the same lock.
+    let other = |kind: Kind| {
+        let pid = sys::spawn(|| {
+            let file = to_lock(&locked_as(kind));
+            let error = kind.take(&file, false);
+            // A server hears of no other end of a lock of an open file.
+            if error == 0 && kind == Kind::File {
+                return kind.let_go(&file);
+            }
+            error
+        });
+        sys::exit_code(sys::wait(pid))
+    };
+    move || {
+        turns += 1;
+        for (kind, file) in &all {
+            expect(other(*kind), Some(EAGAIN), "a lock that is taken");
+            expect(kind.let_go(file), 0, "the end of a lock");
+            expect(other(*kind), Some(0), "a lock that is free");
+            // The file of the other one closes a little later.
+            until("a lock that is free again", || kind.take(file, false) == 0);
+        }
+        if turns > KERNELS {
+            for (kind, file) in all.drain(..) {
+                if kind == Kind::File {
+                    expect(kind.let_go(&file), 0, "the end of a lock");
+                }
+                drop(file);
+                until("the end of a file", || other(kind) == Some(0));
+            }
+        }
+    }
+}
+
+/// Has locks that other programs wait for as a kernel starts, and gives them to
+/// those under the next one.
+fn lets_wait() -> impl FnMut() {
+    let counts = shared::<64>();
+    let all = Kind::ALL.map(|kind| {
+        let file = to_lock(&waited_for_as(kind));
+        expect(kind.take(&file, false), 0, "a lock");
+        let [turn, taken] = [0, 1].map(|at| &counts[2 * kind as usize + at]);
+        sys::spawn(|| {
+            end_with_parent();
+            let file = to_lock(&waited_for_as(kind));
+            // Once at the start and once under each kernel.
+            for number in 1..=1 + u64::from(KERNELS) {
+                expect(kind.take(&file, true), 0, "a wait for a lock");
+                taken.store(number, Ordering::Relaxed);
+                expect(kind.let_go(&file), 0, "the end of a lock");
+                until("the next turn", || turn.load(Ordering::Relaxed) == number);
+            }
+            0
+        });
+        (kind, file, turn, taken)
+    });
+    let mut turns = 0;
+    move || {
+        turns += 1;
+        for (kind, file, turn, taken) in &all {
+            // It waits by now, whichever kernel it began under.
+            thread::sleep(Duration::from_millis(10));
+            expect(taken.load(Ordering::Relaxed), turns - 1, "who has a lock");
+            expect(kind.let_go(file), 0, "the end of a lock");
+            until("a lock for who waits", || {
+                taken.load(Ordering::Relaxed) == turns
+            });
+            expect(kind.take(file, true), 0, "a wait for a lock");
+            turn.store(turns, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs a program that is on a server.
 fn runs() -> Child {
     let (path, wait) = (text(&format!("{CACHED}/program")), text(WAIT));
@@ -773,31 +881,6 @@ fn joins(device: &File) -> sys::Pid {
     let path = format!("{LATER}/file");
     expect(must(fs::read(&path), &path), b"text".to_vec(), &path);
     server
-}
-
-/// Lets everybody have every lock.
-fn takes_locks() -> Hook {
-    Box::new(|request, _| {
-        let is_lock = request.is(Opcode::Setlk) || request.is(Opcode::Setlkw);
-        is_lock.then(|| Answer::Ok(Vec::new()))
-    })
-}
-
-/// No other kernel could let go of a lock that a server has.
-fn refused_for_locks() {
-    const WHY: &str = "leads to /tmp/locks/file, on a file that its server has locks on";
-    let path = format!("{LOCKS}/file");
-    let file = OpenOptions::new().read(true).write(true).open(&path);
-    let file = must(file, &path);
-    let is_there = |wanted| {
-        expect(in_the_way().contains(WHY), wanted, "whether a lock is said");
-    };
-    is_there(false);
-    expect(record(&file, F_SETLK, F_WRLCK, (0, 10)), 0, "F_SETLK");
-    is_there(true);
-    expect(next::reboot(), Err(EBUSY), "a start with a lock");
-    expect(record(&file, F_SETLK, F_UNLCK, (0, 0)), 0, "F_SETLK");
-    is_there(false);
 }
 
 /// Programs do not rest while one waits for a server that says nothing.

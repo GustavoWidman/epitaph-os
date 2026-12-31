@@ -11,17 +11,17 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ::fuse::options::Options;
+use ::fuse::{options::Options, proto::flags};
 use abi::Errno;
 use cred::record::{Arrived as ArrivedUsers, Leaving as UserNamespaces};
 use handover::{
     parts::{
-        FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseOpen, FuseOpens,
-        KernelFilesystem, INITIAL,
+        FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseLockFile, FuseLockOwners,
+        FuseLockTable, FuseOpen, FuseOpens, KernelFilesystem, INITIAL,
     },
     sort_by_key, Record, Why,
 };
-use vfs::{Dev, FileSystem, Inode, NameLock, OpenFile, PAGE_SIZE};
+use vfs::{Dev, FdTable, FileSystem, Inode, NameLock, OpenFile, PAGE_SIZE};
 
 use super::{
     connection::{Connection, Rules},
@@ -47,22 +47,22 @@ type Made<T> = core::result::Result<T, Why>;
 /// A filesystem with its number in the record.
 pub type Numbered = (u32, Arc<FuseFs>);
 
-/// Why the next kernel cannot have an open file.
-pub const LOCKED: &str = "a file that its server has locks on";
-
 /// Adds what the kernel knows of every server to `record`, with what `files`
-/// have open there and the devices that are among them. `pids` finds the number
-/// of a PID namespace.
+/// have open there and the devices that are among them, and with who of them
+/// and of the processes with these `tables` may have locks there. `pids` finds
+/// the number of a PID namespace.
 pub fn leave_open(
     files: &Numbers<OpenFile>,
+    tables: &Numbers<FdTable>,
     users: &mut UserNamespaces,
     pids: impl Fn(&PidNs) -> Result<u32>,
     record: &mut Record,
 ) -> Result<()> {
-    let mut places = Vec::new();
+    let (mut places, mut owners) = (Vec::new(), Vec::new());
     for (number, connection) in connections(0) {
         let left = leave(number, &connection, users, &pids)?;
         push(&mut record.fuse_connections, left)?;
+        lock_tables(number, &connection, tables, &mut owners)?;
         push(&mut places, (Arc::as_ptr(&connection).addr(), number))?;
         reschedule_if_needed();
     }
@@ -72,7 +72,19 @@ pub fn leave_open(
         let at = places.binary_search_by_key(&address, |own| own.0);
         at.map(|at| places[at].1).map_err(|_| Errno::EAGAIN)
     };
+    let sections = &mut record.fuse_lock_owners;
+    in_sections(
+        &owners,
+        FuseLockOwners::MOST,
+        sections,
+        |connection, own| FuseLockOwners {
+            connection,
+            tables: own,
+            files: Vec::new(),
+        },
+    )?;
     let (mut opens, mut devices) = (Vec::new(), Vec::new());
+    let mut owners = Vec::new();
     for (file, own) in files.all() {
         if let Some(device) = own.ops_as::<Device>() {
             let link = device.link();
@@ -86,15 +98,27 @@ pub fn leave_open(
             push(&mut devices, (connection, left))?;
         }
         if let Some(view) = view_of(own) {
-            if view.is_locked() {
-                return Err(refused(&LOCKED));
-            }
             let connection = place_of(&view.node.connection)?;
             push(&mut opens, (connection, view.recorded(file)))?;
+            if let Some(owner) = view.lock_owner(file, Arc::as_ptr(own).addr() as u64) {
+                push(&mut owners, (connection, owner))?;
+            }
         }
     }
     sort_by_key(&mut opens, |(connection, own)| (*connection, own.file));
     sort_by_key(&mut devices, |(connection, own)| (*connection, own.file));
+    sort_by_key(&mut owners, |(connection, own)| (*connection, own.file));
+    let sections = &mut record.fuse_lock_owners;
+    in_sections(
+        &owners,
+        FuseLockOwners::MOST,
+        sections,
+        |connection, own| FuseLockOwners {
+            connection,
+            tables: Vec::new(),
+            files: own,
+        },
+    )?;
     let sections = &mut record.fuse_opens;
     in_sections(&opens, FuseOpens::MOST, sections, |connection, opens| {
         FuseOpens {
@@ -115,8 +139,26 @@ pub fn leave_open(
     )
 }
 
+/// Adds the `tables` to `owners` if the server of `connection` keeps the locks
+/// of `fcntl`. Which files it has locks on, and for whom, only the server knows.
+fn lock_tables(
+    number: u64,
+    connection: &Connection,
+    tables: &Numbers<FdTable>,
+    owners: &mut Vec<(u64, FuseLockTable)>,
+) -> Result<()> {
+    if !connection.has(flags::POSIX_LOCKS) || connection.with(|queue| queue.is_dead()) {
+        return Ok(());
+    }
+    for (descriptors, table) in tables.all() {
+        let name = connection.lock_owner(Arc::as_ptr(table).addr() as u64);
+        push(owners, (number, FuseLockTable { descriptors, name }))?;
+    }
+    Ok(())
+}
+
 /// What `file` has open at a server of FUSE, if it has anything.
-pub fn view_of(file: &OpenFile) -> Option<&View> {
+fn view_of(file: &OpenFile) -> Option<&View> {
     file.view().and_then(|view| View::of(&**view))
 }
 
@@ -266,6 +308,8 @@ pub struct Arrived {
 }
 
 struct Served {
+    /// That of the connection.
+    number: u64,
     /// 0 if it has none any more.
     filesystem: u32,
     connection: Arc<Connection>,
@@ -386,6 +430,45 @@ impl Arrived {
         self.devices.remove(&file)
     }
 
+    /// Has the servers know the owners of locks in `record` again, who are among
+    /// `files` and `tables`.
+    pub fn go_on_with_locks(
+        &self,
+        record: &Record,
+        files: impl Fn(u32) -> Made<Arc<OpenFile>>,
+        tables: impl Fn(u32) -> Made<Arc<FdTable>>,
+    ) -> Made<()> {
+        for served in &self.served {
+            let own = record.fuse_lock_owners.iter();
+            let own = own.filter(|own| own.connection == served.number);
+            let mut names = BTreeMap::new();
+            // Without `..`, as whoever adds a field has to see to it here.
+            for left in own.clone().flat_map(|own| &own.tables) {
+                let FuseLockTable { descriptors, name } = *left;
+                let table = tables(descriptors)?;
+                names.insert(Arc::as_ptr(&table).addr() as u64, name);
+            }
+            for left in own.flat_map(|own| &own.files) {
+                let FuseLockFile {
+                    file,
+                    name,
+                    is_whole,
+                } = *left;
+                let file = files(file)?;
+                let address = Arc::as_ptr(&file).addr() as u64;
+                names.insert(address, name);
+                if is_whole {
+                    let view = view_of(&file).ok_or(Why::Value("a file that is not open"))?;
+                    view.flock_owner.store(address, Ordering::Relaxed);
+                }
+            }
+            if !names.is_empty() {
+                served.connection.know_owners(names);
+            }
+        }
+        Ok(())
+    }
+
     /// The servers are there, so that others may wait for them.
     pub fn begin(&self) {
         self.served.iter().for_each(|own| own.connection.begin());
@@ -442,6 +525,7 @@ fn served(
         .lock()
         .insert(left.number, Arc::downgrade(&connection));
     Ok(Served {
+        number: left.number,
         filesystem: left.filesystem,
         shared: shared.transpose()?,
         connection,
