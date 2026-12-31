@@ -71,7 +71,7 @@ The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an E
 | A LUKS device in `boot.initrd.luks.devices` | Refuses it, unless a filesystem or a swap of the configuration names it by `/dev/mapper`. The rows above then say whether Epitaph can do without what is on it |
 | A swap file with a `size` and `randomEncryption` | Refuses it: its volume needs a loop disk, and Epitaph takes no swap on one. The file without encryption works, and so does a partition with it |
 | ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages`, `virtualisation.libvirtd` | Warns, as the machine runs without them |
-| `services.nfs.server` | Warns: it has NFS 4.1 and 4.2 alone and no Kerberos, and `epitaph-next-kernel` starts no kernel while it runs |
+| `services.nfs.server` | Warns: it has NFS 4.1 and 4.2 alone and no Kerberos |
 
 The firewall of Epitaph's half is NixOS's [with nftables](nixos.md#firewall), unless `networking.firewall.extraCommands` needs iptables. Ports that a program opens for itself with rules of iptables are closed there, and belong in `networking.firewall`. The module does that for the port of Tailscale alone.
 
