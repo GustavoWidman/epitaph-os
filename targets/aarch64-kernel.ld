@@ -34,13 +34,14 @@ SECTIONS
     *(.got .got.*)
   } :rodata
 
-  /* What /sys/kernel/notes gives. */
+  /* What /sys/kernel/notes gives. The file has a header for them too, as the
+   * build ID tells whether a file is that of the running kernel. */
   .notes : ALIGN(4) {
     __notes_start = .;
     KEEP(*(.note.gnu.build-id))
     KEEP(*(.note.Linux))
     __notes_end = .;
-  } :rodata
+  } :rodata :note
 
   .note.epitaph : ALIGN(4) {
     KEEP(*(.note.epitaph))
