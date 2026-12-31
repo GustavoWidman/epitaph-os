@@ -22,7 +22,11 @@ use crate::{
     eventfd::EventFd,
     fs::vfs,
     inotify::Inotify,
-    process::{self, signal::Restart, slack, work},
+    process::{
+        self,
+        signal::{self, Restart},
+        slack, work,
+    },
     signalfd::SignalFd,
     time::wall::Deadline,
     timerfd::{Setting, TimerFd, CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM},
@@ -196,14 +200,15 @@ fn wait(
         return Err(Errno::EINVAL);
     }
     let (_, epoll) = epoll(epfd)?;
-    let harvest = || match collect(&epoll, personality, address, max as usize) {
-        Ok(0) => None,
-        other => Some(other),
-    };
+    let collect = || collect(&epoll, personality, address, max as usize);
     if timeout == Some(Duration::ZERO) {
-        return collect(&epoll, personality, address, max as usize);
+        return collect();
     }
     let deadline = timeout.map(deadline_after);
+    let harvest = || match signal::interrupted_by_rest(Restart::Never, deadline) {
+        Some(why) => Some(Err(why)),
+        None => Some(collect()).filter(|result| *result != Ok(0)),
+    };
     let end = Deadline::from(deadline).within(slack::of_poll(deadline));
     let ready = work::through(|| {
         epoll

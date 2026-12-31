@@ -1607,6 +1607,15 @@ pub(crate) fn is_interrupted() -> bool {
     })
 }
 
+/// What a wait for files until `deadline` fails with, which ends with
+/// `restart`, if the caller is to rest and nothing else interrupts it. It is
+/// made again after the rest, and looks then. A look at a file of FUSE before
+/// that would ask a server that may rest already, and wait for the answer.
+pub(crate) fn interrupted_by_rest(restart: Restart, deadline: Option<Instant>) -> Option<Errno> {
+    let is_all = with_thread(|thread| rest::is_due(thread) && !is_disturbed(thread));
+    is_all.then(|| interrupted_until(restart, deadline_of(restart, deadline)))
+}
+
 /// When a call that ends with `restart` gives up: at `deadline`, unless the
 /// kernel makes it again after a rest.
 pub fn deadline_of(restart: Restart, deadline: Option<Instant>) -> Option<Instant> {
