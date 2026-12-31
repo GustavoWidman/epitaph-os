@@ -19,6 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use cases::fail;
@@ -45,6 +46,8 @@ const KILLED: usize = 3;
 /// take. A rest waits for less than that before it lets a circle go on.
 const ASKED: usize = 20;
 const PATIENCE: Duration = Duration::from_millis(1500);
+/// After how long all are asked to rest again that went on from a rest.
+const BEGUN: Duration = Duration::from_millis(100);
 /// For how long servers come and go.
 const COME: Duration = Duration::from_secs(1);
 
@@ -96,7 +99,7 @@ fn changes(more: u64) {
         counts[request.header.opcode as usize].fetch_add(1, Ordering::Relaxed);
         // It is slow now and then, so that others are in the middle of a call.
         if request.header.unique % 64 == 0 {
-            std::thread::sleep(Duration::from_millis(3));
+            sleep(Duration::from_millis(3));
         }
         None
     });
@@ -221,6 +224,11 @@ fn silent() {
     let path = format!("{HERE}/file");
     let mut log = KernelLog::from_now();
     let reader = sys::spawn(|| i32::from(fs::read(&path).is_err()));
+    if are_there_rests() {
+        until("a line about the server", || {
+            log.by_ref().any(|line| line.ends_with(NAMED))
+        });
+    }
     for _ in 0..KILLED {
         // It asks for what the server does answer.
         let other = sys::spawn(|| {
@@ -229,11 +237,8 @@ fn silent() {
                 must(fs::metadata(&path), "stat");
             }
         });
-        if are_there_rests() {
-            until("a line about the server", || {
-                log.by_ref().any(|line| line.ends_with(NAMED))
-            });
-        }
+        // The next rest begins in less, and has it wait for that.
+        sleep(BEGUN);
         let start = Instant::now();
         put_down(other);
         let took = start.elapsed();
