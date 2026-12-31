@@ -68,8 +68,8 @@ pub use self::cpus::init_cpus;
 pub use self::dentry::{dentries, dentries_in_use};
 pub use self::fdtable::{CloseHook, FdTable, Reserved, DEFAULT_NOFILE, NR_OPEN};
 pub use self::file::{
-    gathered, same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, Gather, OpenFile,
-    OwnedInode, PollEvents, PollHead, SpecialFiles, Watcher, Whence,
+    gathered, read_buffered, same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, Gather,
+    OpenFile, OwnedInode, PollEvents, PollHead, SpecialFiles, Watcher, Whence,
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{

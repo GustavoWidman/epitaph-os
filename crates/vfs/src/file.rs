@@ -85,15 +85,7 @@ pub trait FileOps: Send + Sync + Any {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        if len <= FEW && self.copies() {
-            return read_few(self, file, len, sink);
-        }
-        let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
-        let read = self.read(file, &mut buf)?;
-        if read == 0 {
-            return Ok(0);
-        }
-        sink(&buf[..read])
+        read_buffered(self, file, len, sink)
     }
 
     /// The size of the longest message, for a file that passes messages of
@@ -2059,6 +2051,24 @@ impl Drop for OpenFile {
         if let (Some(path), Some(access)) = (&self.path, self.access()) {
             OpenFile::uncount(path, access.writable(), self.writes);
         }
+    }
+}
+
+/// [`FileOps::read_to`] with one read into a buffer, which moves no more than
+/// [`BOUNCE_MAX`](crate::BOUNCE_MAX) bytes.
+pub fn read_buffered<T: FileOps + ?Sized>(
+    ops: &T,
+    file: &OpenFile,
+    len: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+) -> Result<usize> {
+    if len <= FEW && ops.copies() {
+        return read_few(ops, file, len, sink);
+    }
+    let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
+    match ops.read(file, &mut buf)? {
+        0 => Ok(0),
+        read => sink(&buf[..read]),
     }
 }
 
