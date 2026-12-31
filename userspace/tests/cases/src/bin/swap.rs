@@ -12,7 +12,7 @@
 
 use std::ffi::{c_int, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{pipe, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -27,8 +27,8 @@ use cases::groups::{self, spawn_in, Group};
 use cases::identity::must;
 use cases::kernel_log::KernelLog;
 use cases::memory::{
-    self, check, fault, Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW,
-    SIGBUS,
+    self, check, fault, vmsplice, Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ,
+    PROT_RW, SIGBUS,
 };
 use cases::namespaces::{mount, umount};
 use cases::raw::{at, call, text, Sys};
@@ -1939,6 +1939,23 @@ fn forked(disk: &str) {
     area.off();
 }
 
+/// A pipe has the last page of `region`, which is on swap, and gets what is
+/// stored there later, also if the page was to go to swap again meanwhile.
+fn lent(region: &Region) {
+    let last = region.pages - 1;
+    let (mut reader, writer) = must(pipe(), "pipe");
+    let part = [(region.page(last) as u64, 1)];
+    check("vmsplice", vmsplice(&writer, &part, 0), Ok(1));
+    let kept = region.get(last);
+    let advised = region.advise(last..last + 1, MADV_PAGEOUT);
+    check("MADV_PAGEOUT of a page in a pipe", advised, Ok(()));
+    region.set(last, !kept);
+    let mut got = [0];
+    must(reader.read_exact(&mut got), "read");
+    check("what the pipe has", got, [!kept]);
+    region.set(last, kept);
+}
+
 /// What `madvise` does to pages on swap, and how `/proc` reports them.
 fn advice(disk: &str) {
     let area = Area::on(disk, 0);
@@ -1975,6 +1992,8 @@ fn advice(disk: &str) {
     if own_swapped_kib() < swap {
         fail("VmSwap counts less than smaps");
     }
+
+    lent(&region);
 
     // Read back: in memory again. Linux may still have them in its swap
     // cache, being written, and read none.
