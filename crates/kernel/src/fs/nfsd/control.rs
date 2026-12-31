@@ -10,11 +10,12 @@ use core::{
 use ::nfsd::{
     export::flag,
     limits::{bit, MINORS},
+    line::Words,
     serve::{let_go, Home},
-    state::{AboutOpen, ClientKey, State},
+    state::{AboutLocker, AboutOpen, ClientKey, State},
 };
-use abi::Errno;
-use nfs::ops::share;
+use abi::{AtFlags, Errno, AT_FDCWD};
+use nfs::{handle::StateId, ops::share};
 use vfs::{Dev, FileSystem, FsStats, Inode, NameLock, OpenFile, Result, NAME_MAX, PAGE_SIZE};
 
 use super::{
@@ -26,11 +27,13 @@ use super::{
     Nfsd, Settings,
 };
 use crate::{
+    fs::vfs,
     inet::tcp::TcpSocket,
     mm::asked,
     namespace::{Net, NetNs},
     process,
     procfs::Lines,
+    syscall::with_caller,
 };
 
 /// `NFSD_SUPER_MAGIC`
@@ -124,6 +127,10 @@ fn root(nfsd: Arc<Nfsd>, net: NetNs) -> Directory {
             Entry::new("max_block_size", Leaf::new(8, 0o400, Block(nfsd.clone()))),
             Entry::new("export_features", Leaf::new(9, 0o444, Features)),
             Entry::new("exports", Leaf::new(10, 0o400, Exports(nfsd.clone()))),
+            Entry::new(
+                "unlock_filesystem",
+                Leaf::new(12, 0o200, Unlock(nfsd.clone()))
+            ),
             Entry::new("clients", Directory::new(11, move || clients(&own))),
         ])
     })
@@ -307,6 +314,22 @@ impl Content for EndGrace {
     }
 }
 
+/// Takes away what clients have open of the filesystem that the path written
+/// leads to, so that this can be unmounted.
+struct Unlock(Arc<Nfsd>);
+
+impl Content for Unlock {
+    fn take(&self, text: &[u8]) -> Result<()> {
+        let line = [text, b"\n"].concat();
+        let name = Words::new(&line).ok_or(Errno::EINVAL)?.needed();
+        let name = name.map_err(|_| Errno::EINVAL)?;
+        let path = with_caller(|caller| vfs().lookup(caller, AT_FDCWD, &name, AtFlags::empty()))?;
+        let server = self.0.server().ok_or(Errno::EINVAL)?;
+        server.revoke(path.dev());
+        Ok(())
+    }
+}
+
 /// The most that a client reads at a time.
 struct Block(Arc<Nfsd>);
 
@@ -425,27 +448,38 @@ fn end_of(path: &[u8]) -> &[u8] {
     path.get(start..).unwrap_or_default()
 }
 
-/// An open file of a client, as copied from the state.
+/// An open of a client, or the locks of one of its owners, as copied from the
+/// state.
 struct Opened {
     state: [u8; 16],
-    access: u32,
-    deny: u32,
+    /// What an open does and denies. Locks have none.
+    modes: Option<(u32, u32)>,
     owner: Vec<u8>,
     file: Arc<OpenFile>,
 }
 
 impl Opened {
-    fn new(about: AboutOpen<'_, Arc<OpenFile>>) -> Opened {
+    fn new(id: &StateId, owner: &[u8], file: &Arc<OpenFile>) -> Opened {
         let mut state = [0; 16];
-        state[..4].copy_from_slice(&about.state.sequence.to_be_bytes());
-        state[4..].copy_from_slice(&about.state.other);
+        state[..4].copy_from_slice(&id.sequence.to_be_bytes());
+        state[4..].copy_from_slice(&id.other);
         Opened {
             state,
-            access: about.access,
-            deny: about.deny,
-            owner: about.owner.to_vec(),
-            file: about.file.clone(),
+            modes: None,
+            owner: owner.to_vec(),
+            file: file.clone(),
         }
+    }
+
+    fn of_open(about: AboutOpen<'_, Arc<OpenFile>>) -> Opened {
+        Opened {
+            modes: Some((about.access, about.deny)),
+            ..Opened::new(&about.state, about.owner, about.file)
+        }
+    }
+
+    fn of_locks(about: AboutLocker<'_, Arc<OpenFile>>) -> Opened {
+        Opened::new(&about.state, about.owner, about.file)
     }
 
     fn show(&self, lines: &mut Lines) {
@@ -455,13 +489,16 @@ impl Opened {
         }
         let modes = |of: u32| {
             let sign = |bit, name| if of & bit != 0 { name } else { '-' };
-            [sign(share::READ, 'r'), sign(share::WRITE, 'w')]
+            let [reads, writes] = [sign(share::READ, 'r'), sign(share::WRITE, 'w')];
+            format!("{reads}{writes}")
         };
-        let ([reads, writes], [no_reads, no_writes]) = (modes(self.access), modes(self.deny));
-        let _ = write!(
-            lines,
-            "- 0x{hex}: {{ type: open, access: {reads}{writes}, deny: {no_reads}{no_writes}, "
-        );
+        let what = match self.modes {
+            Some((access, deny)) => {
+                format!("open, access: {}, deny: {}", modes(access), modes(deny))
+            }
+            None => "lock".into(),
+        };
+        let _ = write!(lines, "- 0x{hex}: {{ type: {what}, ");
         if let Some(path) = self.file.path() {
             let (dev, ino) = (path.dev(), path.inode().metadata().ino);
             let name = path.name_from(&path.filesystem_root());
@@ -504,8 +541,10 @@ impl OfClient {
         // The names of the files are looked for when nobody waits for the
         // state.
         let all = self.server.with_state(|state| -> Result<_> {
-            let count = state.opens(self.key).count();
-            asked::list(count, state.opens(self.key).map(Opened::new))
+            let opens = state.opens(self.key).map(Opened::of_open);
+            let locks = state.lockers(self.key).map(Opened::of_locks);
+            let count = state.opens(self.key).count() + state.lockers(self.key).count();
+            asked::list(count, opens.chain(locks))
         })?;
         let mut lines = Lines::default();
         all.iter().for_each(|open| open.show(&mut lines));

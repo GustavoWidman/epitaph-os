@@ -29,7 +29,7 @@ use nfsd::{
     serve::{let_go, serve, write_list, Home, Served},
     state::{Gone, Held, Peer, Random, State},
 };
-use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
+use vfs::{Dev, FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
 
 use super::{
     connection::{prepare, Arrived, Connection, Row},
@@ -310,6 +310,20 @@ impl Server {
             if done.is_none() {
                 return;
             }
+        }
+    }
+
+    /// Takes away what clients have open of a filesystem, for an administrator.
+    pub fn revoke(&self, filesystem: Dev) {
+        let mut from = Some(0);
+        while let Some(place) = from {
+            let is_one = |file: &Arc<OpenFile>| {
+                let path = file.path();
+                path.is_some_and(|path| path.dev() == filesystem)
+            };
+            from = self.with_state(|state| state.revoke(place, is_one));
+            let_go(self);
+            sched::reschedule_if_needed();
         }
     }
 
