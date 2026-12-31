@@ -10,6 +10,8 @@ use super::{
     page_flags, page_floor, AddressSpace, Backing, From, MemoryObject, Missing, Need, Protection,
     Resident, Sharing, Traits, Vma, MMAP_MIN,
 };
+#[cfg(feature = "ktest")]
+use crate::mm::nested::Backed;
 use crate::{
     cgroup::memory,
     mm::{
@@ -53,6 +55,21 @@ pub struct Outcome {
     pub(super) gone: Resident,
     /// For [`Fault::Missing`], or for after a fault that was resolved.
     pub missing: Option<Missing>,
+}
+
+#[cfg(feature = "ktest")]
+impl AddressSpace {
+    /// What a guest gets for the page at `virt`, as it is by now.
+    pub(in crate::mm) fn backing_for_guest(&self, virt: VirtAddr) -> Backed {
+        let Some((frame, flags)) = paging::query(self.root.table(), virt) else {
+            return Backed::Nothing;
+        };
+        let is_device = flags.contains(PageFlags::DEVICE) || flags.contains(PageFlags::COMBINE);
+        if is_device || !flags.contains(PageFlags::USER) || is_guard(frame) {
+            return Backed::Other;
+        }
+        Backed::Page(frame, flags.contains(PageFlags::WRITE))
+    }
 }
 
 impl AddressSpace {

@@ -11,6 +11,11 @@ mod heap;
 mod heap_check;
 pub(crate) mod left;
 pub mod lent;
+#[cfg(feature = "ktest")]
+pub mod nested;
+#[cfg(not(feature = "ktest"))]
+#[path = "nested_none.rs"]
+mod nested;
 pub mod paging;
 pub mod promise;
 mod report;

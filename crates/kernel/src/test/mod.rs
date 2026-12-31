@@ -21,6 +21,7 @@ mod locks;
 mod mapper;
 mod memory;
 mod mm;
+mod nested;
 pub(crate) mod net;
 mod process;
 mod programs;
@@ -67,6 +68,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("last_pages", last_pages::TESTS),
     ("locks", locks::TESTS),
     ("user_mm", user_mm::TESTS),
+    ("nested", nested::TESTS),
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
     ("going", going::TESTS),

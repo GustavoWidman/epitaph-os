@@ -13,7 +13,7 @@ use crate::{
         frame,
         paging::{self, Entry as Place, Leaf, TABLE_SPAN},
         swap::{self, Pushed},
-        tlb::{Batch, Scope},
+        tlb::{Batch, Root, Scope},
         VirtAddr, PAGE_SIZE,
     },
 };
@@ -94,7 +94,7 @@ impl AddressSpace {
                     how: Push::Old,
                 };
                 pieces.walk(
-                    self.root.table(),
+                    &self.root,
                     start..end,
                     &mut batch,
                     &mut gone,
@@ -133,7 +133,7 @@ impl AddressSpace {
         };
         let mut scanned = Scanned::default();
         pieces.walk(
-            self.root.table(),
+            &self.root,
             range,
             &mut batch,
             &mut gone,
@@ -206,7 +206,7 @@ struct PushPieces<'a> {
 impl PushPieces<'_> {
     fn walk(
         &self,
-        root: crate::mm::PhysAddr,
+        root: &Root,
         range: Range<u64>,
         batch: &mut Batch,
         gone: &mut Resident,
@@ -215,12 +215,13 @@ impl PushPieces<'_> {
     ) {
         let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
         let droppable = self.vma.traits.contains(Traits::DROPPABLE);
-        paging::leaves(root, start, end, |mut leaf| {
+        paging::leaves(root.table(), start, end, |mut leaf| {
             if !self.wanted(&leaf) {
                 return;
             }
             let frame = leaf.frame();
-            if self.how != Push::Now && leaf.is_young() {
+            // The note of a guest goes as well, whatever the program did.
+            if self.how != Push::Now && (root.guest_used(leaf.virt) | leaf.is_young()) {
                 self.choice.count(frame, Looks::AGED);
                 leaf.make_old();
                 return;

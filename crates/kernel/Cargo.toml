@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 # Runs the tests in the kernel instead of `/init`. With `probe` on its command
 # line, the kernel waits for the exceptions that xtask causes instead.
-ktest = ["cred/ktest", "ext4/craft"]
+ktest = ["cred/ktest", "ext4/craft", "dep:kvm"]
 # Samples the CPUs while `/proc/profile` is told to, for
 # `cargo xtask test --profile`.
 profile = []
@@ -76,6 +76,7 @@ net = { path = "../net" }
 nfs = { path = "../nfs" }
 intel-net = { path = "../intel-net" }
 queue = { path = "../queue" }
+kvm = { path = "../kvm", optional = true }
 mapper = { path = "../mapper" }
 nvme = { path = "../nvme" }
 pids = { path = "../pids" }

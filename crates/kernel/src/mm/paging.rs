@@ -196,6 +196,13 @@ impl LeafTable {
         })
     }
 
+    /// The table that covers `virt` under a root of [`new_nested_root`], made
+    /// if it is missing.
+    #[cfg(feature = "ktest")]
+    pub(super) fn make_nested(root: PhysAddr, virt: VirtAddr) -> Result<LeafTable, MapError> {
+        Self::make_from(root, virt, allocate_user_table, || {})
+    }
+
     /// [`LeafTable::make`] out of the zeroed frames of `allocate`. Calls
     /// `count` for each table that comes under the root.
     fn make_from(
@@ -306,6 +313,16 @@ impl LeafTable {
             entry.store(leaf_entry(frame, flags), Ordering::Release);
         }
         free
+    }
+
+    /// Maps the page at `virt`, which the table covers, to `frame`, whatever
+    /// was there. The table is a guest's, whose TLBs may hold the old entry:
+    /// it has less rights to the same frame.
+    #[cfg(feature = "ktest")]
+    pub(super) fn replace(&mut self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) {
+        debug_assert!(self.covers(virt) && virt.is_page_aligned());
+        let entry = &table(self.frame)[index(virt, 1)];
+        entry.store(leaf_entry(frame, flags), Ordering::Release);
     }
 }
 
@@ -709,6 +726,12 @@ pub fn new_user_root() -> Option<PhysAddr> {
     let root = allocate_user_table()?;
     CurrentArch::init_user_root(root);
     Some(root)
+}
+
+/// A new root for the memory of a virtual machine, without a kernel half.
+#[cfg(feature = "ktest")]
+pub(super) fn new_nested_root() -> Option<PhysAddr> {
+    allocate_user_table()
 }
 
 /// The tables that the table in `frame` leads to.

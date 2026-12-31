@@ -391,7 +391,7 @@ impl AddressSpace {
     ) {
         let table = self.root().table();
         self.each_mapped(inode, pages, |at, vma, virt, is_read_only| {
-            used[at] |= paging::take_young(table, virt)
+            used[at] |= self.root().guest_used(virt) | paging::take_young(table, virt)
                 || !is_read_only
                 || vma.traits.contains(Traits::LOCKED);
         });

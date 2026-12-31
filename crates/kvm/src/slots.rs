@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 
 use abi::Errno;
 
-/// The slots a machine can have.
-pub const MOST: usize = 64;
+/// The slots a machine can have. QEMU ends if it needs more, for shadowed
+/// firmware, devices that a guest has for itself and memory that comes later.
+pub const MOST: usize = 512;
 /// What is above has no memory: four levels of tables lead to twice as much.
 pub const GUEST_END: u64 = 1 << 47;
 
