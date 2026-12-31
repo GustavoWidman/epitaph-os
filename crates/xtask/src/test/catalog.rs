@@ -949,7 +949,7 @@ const CAIRN_TESTS: [&str; 80] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 65] = [
+const NOT_ON_CAIRN: [(&str, &str); 66] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -1063,6 +1063,7 @@ const NOT_ON_CAIRN: [(&str, &str); 65] = [
         "zeroed_range",
         "`FALLOC_FL_ZERO_RANGE`, which Cairn does not have",
     ),
+    ("zram.sh", "its own ext4 on a disk in memory"),
 ];
 
 /// The pressure boot's memory, the file it writes and the memory its
