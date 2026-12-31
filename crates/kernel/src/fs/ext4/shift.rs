@@ -16,7 +16,7 @@ impl Node {
         {
             let _io = self.alone();
             self.usage.check_swap()?;
-            self.uninline()?;
+            self.uninline(Without::Waits)?;
             if !self.raw.lock().has_extents() {
                 return Err(Errno::EOPNOTSUPP);
             }
