@@ -20,6 +20,7 @@ use crate::{
     cmdline, log,
     log::{say, Level},
     pci::Function,
+    percpu,
     sched::{self, WaitQueue},
     sync::IrqSpinLock,
     time::{self, Instant},
@@ -36,6 +37,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// A step that takes longer is in the log, with what its disks had to do: few
 /// such ones use up the limit of all.
 const LONG: Duration = Duration::from_millis(100);
+/// One that takes longer is named if there was not enough time.
+const SHORT: Duration = Duration::from_millis(10);
 
 type Outcome = Result<(), &'static str>;
 
@@ -185,17 +188,81 @@ fn keep_from_memory(devices: &[Arc<Device>]) -> Outcome {
     result
 }
 
-/// Takes one of `steps` after the other. None starts after `deadline`.
+/// Takes one of `steps` after the other. None starts after `deadline`. If that
+/// comes, the log says what the time went to.
 pub(crate) fn in_turn(steps: impl Iterator<Item = Step>, deadline: Instant) -> Outcome {
+    let mut spent = Spent::new();
     let mut result = Ok(());
     for step in steps {
         if time::now() >= deadline {
             log!(Error, "Epitaph {}: no time is left to stop it", step.who);
+            spent.tell();
             return Err("the devices do not stop in time");
         }
-        result = result.and(start(step).wait_until(deadline));
+        let begun = time::now();
+        let step = start(step);
+        let (who, end) = (step.who.clone(), step.end.clone());
+        result = result.and(step.wait_until(deadline));
+        spent.add(&who, begun, &end);
+    }
+    if time::now() >= deadline {
+        spent.tell();
     }
     result
+}
+
+/// What the time went to in which devices stopped one by one.
+struct Spent {
+    begun: Instant,
+    /// What the host had taken of the CPUs' time by then.
+    stolen: Duration,
+    /// The steps that held the others up for [`SHORT`] or longer.
+    by: String,
+    /// How long these did.
+    known: Duration,
+}
+
+impl Spent {
+    fn new() -> Self {
+        Self {
+            begun: time::now(),
+            stolen: stolen(),
+            by: String::new(),
+            known: Duration::ZERO,
+        }
+    }
+
+    /// Adds the step of `who`, which began at `begun`. It may have come to its
+    /// `end` long before anybody heard of that.
+    fn add(&mut self, who: &str, begun: Instant, end: &End) {
+        let held = time::now().saturating_duration_since(begun);
+        if held < SHORT {
+            return;
+        }
+        self.known += held;
+        let held = held.as_millis();
+        let worked = match *end.outcome.lock() {
+            Some((_, took)) => format!("done after {}", took.as_millis()),
+            None => "not done".into(),
+        };
+        self.by += &format!("{who} {held} ms ({worked}), ");
+    }
+
+    fn tell(&self) {
+        let all = time::now().saturating_duration_since(self.begun);
+        let rest = all.saturating_sub(self.known).as_millis();
+        let stolen = stolen().saturating_sub(self.stolen).as_millis();
+        let (all, by) = (all.as_millis(), &self.by);
+        log!(
+            Error,
+            "Epitaph devices took {all} ms: {by}all else {rest} ms; the host took {stolen} ms of the CPUs"
+        );
+    }
+}
+
+/// What the host has taken of the time of all CPUs, if it says so.
+fn stolen() -> Duration {
+    Duration::from_nanos(percpu::all().map(sched::stolen).sum())
 }
 
 /// Takes all of `steps` at once and waits for them until `deadline`.
