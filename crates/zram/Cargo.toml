@@ -1,0 +1,9 @@
+[package]
+name = "zram"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Without its `std`, and without `unsafe`, as the kernel reads what it finds.
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["alloc", "safe-encode", "safe-decode"] }

@@ -1,0 +1,382 @@
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec, vec::Vec};
+use core::cell::Cell;
+
+use super::{
+    row::{Piece, Row},
+    *,
+};
+
+/// A frame that counts how many there are.
+struct Counted(Box<[u8; PAGE]>, Rc<Cell<usize>>);
+
+impl Counted {
+    fn new(count: &Rc<Cell<usize>>) -> Self {
+        count.set(count.get() + 1);
+        // What was in memory before must not matter.
+        Self(Box::new([0xa5; PAGE]), count.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.set(self.1.get() - 1);
+    }
+}
+
+impl Frame for Counted {
+    fn read(&self, at: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[at..at + out.len()]);
+    }
+
+    fn write(&mut self, at: usize, data: &[u8]) {
+        self.0[at..at + data.len()].copy_from_slice(data);
+    }
+}
+
+/// Small numbers that look random and are the same each time.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, end: usize) -> usize {
+        (self.next() >> 16) as usize % end
+    }
+}
+
+/// A store with what it needs beside it.
+struct Store {
+    shard: Shard<Counted>,
+    stream: Stream,
+    spare: Spare<Counted>,
+    count: Rc<Cell<usize>>,
+}
+
+impl Store {
+    fn new(pages: u32) -> Self {
+        Self {
+            shard: Shard::new(pages).unwrap(),
+            stream: Stream::new().unwrap(),
+            spare: Spare::new(),
+            count: Rc::default(),
+        }
+    }
+
+    fn write(&mut self, page: u32, data: &[u8; PAGE], room: usize) -> Result<(), Short> {
+        while self.spare.lacks() {
+            self.spare.give(Counted::new(&self.count));
+        }
+        let written = self.put(page, data, room);
+        if written != Err(Short::List) {
+            return written;
+        }
+        self.spare.lengthen().unwrap();
+        self.put(page, data, room)
+    }
+
+    fn put(&mut self, page: u32, data: &[u8; PAGE], room: usize) -> Result<(), Short> {
+        *self.stream.page() = *data;
+        let mut whole;
+        let what = match self.stream.pack() {
+            Packed::Filled(value) => What::Filled(value),
+            Packed::Short(data) => What::Packed(data),
+            Packed::Long(page) => {
+                let mut frame = Counted::new(&self.count);
+                frame.write(0, page);
+                whole = Some(frame);
+                What::Whole(&mut whole)
+            }
+        };
+        self.shard.put(page, what, room, &mut self.spare)
+    }
+
+    fn read(&mut self, page: u32) -> Result<[u8; PAGE], Broken> {
+        let got = self.shard.get(page, self.stream.packed())?;
+        self.stream.open(got).copied()
+    }
+
+    fn forget(&mut self, page: u32) -> bool {
+        self.shard.forget(page, &mut self.spare)
+    }
+
+    /// How many frames the store has itself.
+    fn frames(&mut self) -> usize {
+        self.spare = Spare::new();
+        self.count.get()
+    }
+}
+
+/// A page of which `random` bytes are so, and the others a pattern.
+fn page(numbers: &mut Random, random: usize) -> [u8; PAGE] {
+    let first = numbers.next() as u8;
+    let mut page = [0; PAGE];
+    for (at, byte) in page.iter_mut().enumerate() {
+        *byte = match at < random {
+            true => numbers.next() as u8,
+            false => first ^ (at % 7) as u8,
+        };
+    }
+    page
+}
+
+#[test]
+fn long_lists() {
+    let mut row = Row::new(100_000).unwrap();
+    let mut spare = None;
+    let mut numbers = Random(3);
+    let mut model = Vec::new();
+    // Over the end of a group, there and back.
+    for target in [100_000, 10, 70_000, 0] {
+        while model.len() < target {
+            if row.make_room(&mut spare) == Err(Short::List) {
+                spare = Some(Piece::new().unwrap());
+                row.make_room(&mut spare).unwrap();
+                assert!(spare.is_none());
+            }
+            row.make_room(&mut spare).unwrap();
+            row.push(model.len() as u32);
+            model.push(model.len() as u32);
+        }
+        while model.len() > target {
+            let at = numbers.below(model.len());
+            assert_eq!(row.swap_remove(at), Some(model.swap_remove(at)));
+        }
+        assert_eq!(row.len(), model.len());
+        let is_same = |at: usize| row.get(at) == model.get(at);
+        assert!((0..=model.len()).all(is_same));
+    }
+    assert_eq!((row.pop(), row.swap_remove(0)), (None, None));
+
+    // It is never longer than it was made for, but for the end of a group.
+    let mut none = Row::<u32>::new(0).unwrap();
+    spare = Some(Piece::new().unwrap());
+    assert_eq!(none.make_room(&mut spare), Err(Short::Room));
+}
+
+#[test]
+fn pages_come_back() {
+    let mut numbers = Random(11);
+    let mut stream = Stream::new().unwrap();
+    for random in (0..=PAGE).step_by(37) {
+        let data = page(&mut numbers, random);
+        *stream.page() = data;
+        let packed = match stream.pack() {
+            Packed::Filled(_) => panic!("the page is not the same all over"),
+            Packed::Short(packed) => packed.to_vec(),
+            Packed::Long(long) => {
+                assert!(random > 3000 && *long == data);
+                continue;
+            }
+        };
+        assert!(random < 3300 && packed.len() <= LONGEST);
+        stream.page().fill(0);
+        stream.packed()[..packed.len()].copy_from_slice(&packed);
+        assert_eq!(stream.open(Got::Packed(packed.len())), Ok(&data));
+    }
+}
+
+#[test]
+fn the_same_all_over() {
+    let mut stream = Stream::new().unwrap();
+    assert_eq!(stream.pack(), Packed::Filled(0));
+    for (at, byte) in stream.page().iter_mut().enumerate() {
+        *byte = (at % 4) as u8;
+    }
+    let value = u32::from_le_bytes([0, 1, 2, 3]);
+    assert_eq!(stream.pack(), Packed::Filled(value));
+    let last = stream.open(Got::Filled(value)).unwrap()[PAGE - 4..].to_vec();
+    assert_eq!(last, [0, 1, 2, 3]);
+    stream.page()[PAGE - 1] = 0;
+    assert!(matches!(stream.pack(), Packed::Short(_)));
+}
+
+/// What a disk has after any number of writes, discards and writes that found no
+/// room is what a map of pages has.
+#[test]
+fn as_a_map_of_pages() {
+    const PAGES: usize = 1500;
+    let mut store = Store::new(PAGES as u32);
+    let mut model: BTreeMap<u32, [u8; PAGE]> = BTreeMap::new();
+    let mut numbers = Random(5);
+    let mut most = 0;
+    for round in 0..60_000 {
+        let at = numbers.below(PAGES) as u32;
+        // Rounds in which it grows, and some in which it shrinks.
+        let is_write = numbers.below(8) < if round / 10_000 % 2 == 0 { 6 } else { 2 };
+        if is_write {
+            let random = [0, 100, 1500, 3000, PAGE][numbers.below(5)];
+            let random = numbers.below(random + 1);
+            let data = match numbers.below(10) {
+                0 => [numbers.next() as u8; PAGE],
+                _ => page(&mut numbers, random),
+            };
+            let room = if numbers.below(8) == 0 { 0 } else { usize::MAX };
+            match store.write(at, &data, room) {
+                Ok(()) => {
+                    model.insert(at, data);
+                }
+                Err(why) => assert_eq!((why, room), (Short::Room, 0)),
+            }
+        } else {
+            assert_eq!(store.forget(at), model.remove(&at).is_some());
+        }
+        let look = numbers.below(PAGES) as u32;
+        let there = model.get(&look).copied().unwrap_or([0; PAGE]);
+        assert!(
+            store.read(look) == Ok(there),
+            "page {look} in round {round}"
+        );
+        most = most.max(store.shard.stored().frames);
+    }
+    assert!(most > 200, "{most}");
+    for at in 0..PAGES as u32 {
+        let there = model.get(&at).copied().unwrap_or([0; PAGE]);
+        assert!(store.read(at) == Ok(there));
+    }
+    let stored = store.shard.stored();
+    assert_eq!(stored.pages, model.len() as u64);
+    // Its frames are full but for a part of one for each size, and the ends of
+    // the objects.
+    let in_use = stored.bytes + (stored.pages - stored.filled) * 68 + 51 * PAGE as u64;
+    assert!(stored.frames * PAGE as u64 <= in_use, "{stored:?}");
+    let of_table = PAGES.div_ceil(512);
+    assert_eq!(store.frames(), stored.frames as usize + of_table);
+
+    for at in 0..PAGES as u32 {
+        store.forget(at);
+    }
+    let ever = store.shard.stored().whole_ever;
+    let empty = Stored {
+        whole_ever: ever,
+        ..Stored::default()
+    };
+    assert_eq!(store.shard.stored(), empty);
+    assert_eq!(store.frames(), of_table);
+}
+
+#[test]
+fn needs_frames_and_room() {
+    let mut store = Store::new(600);
+    let mut numbers = Random(9);
+    let data = page(&mut numbers, 1000);
+    let packed = vec![1; 1000];
+    let mut spare = Spare::new();
+    let mut put = |spare: &mut _, page, room| {
+        let what = What::Packed(&packed);
+        store.shard.put(page, what, room, spare)
+    };
+    assert_eq!(put(&mut spare, 600, 9), Err(Short::Page));
+    assert_eq!(put(&mut spare, 1, 0), Err(Short::Room));
+    // One for the table, one for the object.
+    spare.give(Counted::new(&Rc::default()));
+    assert_eq!(put(&mut spare, 1, 9), Err(Short::Frames));
+    spare.give(Counted::new(&Rc::default()));
+    // The first object of its size starts a list, for which nothing is there
+    // unless somebody asks.
+    assert_eq!(put(&mut spare, 1, 9), Err(Short::List));
+    spare.lengthen().unwrap();
+    assert_eq!(put(&mut spare, 1, 9), Ok(()));
+    // The next two objects of its size have room there.
+    assert_eq!(put(&mut spare, 2, 0), Ok(()));
+    assert_eq!(put(&mut spare, 3, 0), Ok(()));
+    // Page 512 is in another part of the table.
+    assert_eq!(put(&mut spare, 512, 9), Err(Short::Frames));
+    assert_eq!(store.shard.stored().pages, 3);
+
+    // A page that finds no room has what it had.
+    store.write(7, &data, 9).unwrap();
+    let long = page(&mut numbers, PAGE);
+    assert_eq!(store.write(7, &long, 0), Err(Short::Room));
+    assert!(store.read(7) == Ok(data));
+    store.write(7, &long, 1).unwrap();
+    assert!(store.read(7) == Ok(long));
+}
+
+#[test]
+fn gives_all_frames_back() {
+    let mut store = Store::new(3000);
+    let mut numbers = Random(13);
+    for at in 0..3000 {
+        let random = numbers.below(PAGE + 1);
+        let data = page(&mut numbers, random);
+        store.write(at, &data, usize::MAX).unwrap();
+    }
+    let frames = store.frames();
+    assert!(frames > 1000);
+    let taken = core::iter::from_fn(|| store.shard.take_frame()).count();
+    assert_eq!((taken, store.count.get()), (frames, 0));
+}
+
+/// Whatever becomes of the bytes in the store, a page that it gives is one or
+/// is [`Broken`], and nothing fails for good.
+#[test]
+fn broken_bytes() {
+    const PAGES: usize = 700;
+    let mut numbers = Random(17);
+    let mut broken = 0;
+    for _ in 0..60 {
+        let mut store = Store::new(PAGES as u32);
+        for at in 0..PAGES as u32 {
+            let most = [200, 2000, PAGE][numbers.below(3)];
+            let random = numbers.below(most);
+            let data = page(&mut numbers, random);
+            store.write(at, &data, usize::MAX).unwrap();
+        }
+        for _ in 0..300 {
+            store.shard.damage(|frame| {
+                let at = numbers.below(PAGE);
+                let mut byte = [0];
+                frame.read(at, &mut byte);
+                frame.write(at, &[byte[0] ^ 1 << numbers.below(8)]);
+                numbers.below(40) != 0
+            });
+        }
+        for _ in 0..3000 {
+            let at = numbers.below(PAGES) as u32;
+            match numbers.below(4) {
+                0 => {
+                    let random = numbers.below(PAGE);
+                    let data = page(&mut numbers, random);
+                    if store.write(at, &data, usize::MAX).is_ok() {
+                        broken += usize::from(store.read(at) != Ok(data));
+                    }
+                }
+                1 => {
+                    store.forget(at);
+                    assert!(store.read(at) == Ok([0; PAGE]));
+                }
+                _ => broken += usize::from(store.read(at).is_err()),
+            }
+        }
+    }
+    assert!(broken > 1000, "{broken}");
+}
+
+/// Bytes that no page came to are not read past their end.
+#[test]
+fn packed_bytes_of_anybody() {
+    let mut numbers = Random(19);
+    let mut stream = Stream::new().unwrap();
+    let mut good = 0;
+    for _ in 0..200_000 {
+        let random = numbers.below(300);
+        *stream.page() = page(&mut numbers, random);
+        let len = match stream.pack() {
+            Packed::Short(packed) => packed.len(),
+            _ => continue,
+        };
+        for _ in 0..1 + numbers.below(4) {
+            let at = numbers.below(len);
+            stream.packed()[at] = numbers.next() as u8;
+        }
+        let len = numbers.below(len + 1) + numbers.below(2) * 7;
+        good += usize::from(stream.open(Got::Packed(len)).is_ok());
+    }
+    assert!(good < 200_000);
+    assert_eq!(stream.open(Got::Packed(PAGE * 3)), Err(Broken));
+}
