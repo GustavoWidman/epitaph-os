@@ -454,6 +454,9 @@ pub struct Asked {
     pub device: Option<u32>,
     pub ttl: Option<u8>,
     pub tos: Option<u8>,
+    /// The two bits of `tos` that say how a network is to tell that it is
+    /// full. No route depends on them.
+    pub ecn: Option<u8>,
     /// `UDP_SEGMENT`
     pub segment: Option<u16>,
     /// `IPV6_DONTFRAG`
@@ -471,6 +474,9 @@ impl Asked {
             options.multicast6.hops = ttl;
         }
         options.tos = self.tos.unwrap_or(options.tos);
+        if let Some(ecn) = self.ecn {
+            options.tos = options.tos & !3 | ecn;
+        }
         options.whole6 = self.whole6.unwrap_or(options.whole6);
         let Wishes {
             departure,
