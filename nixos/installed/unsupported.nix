@@ -72,8 +72,8 @@ in
       "Epitaph does not read /etc/crypttab: its volumes stay closed."
     ++ map (table: "Epitaph does not read /etc/${table}: its volumes are not set up.")
       (lib.filter (table: config.environment.etc ? ${table}) [ "veritytab" "integritytab" "clonetab" ])
-    ++ lib.optional (config.services.zram-generator.enable or false)
-      "Epitaph's next kernel cannot take over swap in memory: zramSwap and services.zram-generator have no effect on it."
+    ++ lib.optional (config.zramSwap.enable && config.zramSwap.writebackDevice != null)
+      "Epitaph moves no pages of swap in memory to a disk: zramSwap.writebackDevice has no effect on it."
     ++ lib.optional (config.networking.bonds != { })
       "Epitaph has no bonded network links: networking.bonds has no effect on it."
     ++ lib.optional config.services.nfs.server.enable

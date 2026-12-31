@@ -39,7 +39,8 @@ let
     veritytab = [ { environment.etc.veritytab.text = "usr /dev/sdb1 /dev/sdb2 0"; } "!/etc/veritytab" ];
     integritytab = [ { environment.etc.integritytab.text = "data /dev/sdb1"; } "!/etc/integritytab" ];
     clonetab = [ { environment.etc.clonetab.text = "copy /dev/sdb1 /dev/sdb2 /dev/sdb3"; } "!/etc/clonetab" ];
-    zram = [ { zramSwap.enable = true; } "!zramSwap" ];
+    zram = [ { zramSwap.enable = true; } ];
+    zram-writeback = [ { zramSwap = { enable = true; writebackDevice = "/dev/sda3"; }; } "!zramSwap.writebackDevice" ];
     zfs = [
       { boot.supportedFilesystems.zfs = true; networking.hostId = "deadbeef"; boot.zfs.extraPools = [ "tank" ]; }
       "!no ZFS"
