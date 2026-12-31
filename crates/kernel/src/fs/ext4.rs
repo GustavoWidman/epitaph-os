@@ -4429,6 +4429,7 @@ impl Node {
     fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
         self.shared.takes_writes()?;
         if self.raw.lock().file_type() != ext4::FileType::Regular {
+            // The changes of all other files, too: the NFS server relies on it.
             return self.shared.commit(Without::Waits);
         }
         let written = self.write_back_what(match datasync {

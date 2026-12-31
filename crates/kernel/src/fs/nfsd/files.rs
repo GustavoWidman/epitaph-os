@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
-use abi::{Errno, OpenFlags, Timespec};
+use abi::{Errno, Timespec};
 use buffer::{Buffer, Bytes};
 use cred::Cred;
 use nfs::{
@@ -46,7 +46,7 @@ const FIRST: u64 = 2;
 const ANY_PORT: u16 = 1024;
 
 /// Which attributes there are to be had.
-const SUPPORTED: Bitmap = Bitmap::of(&[
+const READABLE: Bitmap = Bitmap::of(&[
     Attribute::SUPPORTED,
     Attribute::TYPE,
     Attribute::FH_EXPIRE_TYPE,
@@ -88,12 +88,26 @@ const SUPPORTED: Bitmap = Bitmap::of(&[
     Attribute::MOUNTED_ON_FILEID,
     Attribute::SUPPATTR_EXCLCREAT,
 ]);
+/// And with those that can only be set.
+const SUPPORTED: Bitmap = READABLE
+    .with(Attribute::TIME_ACCESS_SET)
+    .with(Attribute::TIME_MODIFY_SET)
+    .with(Attribute::MODE_UMASK);
+/// Those that a file can be made with for its maker alone. Its times are what
+/// the server knows that maker by.
+const EXCLUSIVE: Bitmap = Bitmap::of(&[
+    Attribute::SIZE,
+    Attribute::MODE,
+    Attribute::OWNER,
+    Attribute::OWNER_GROUP,
+    Attribute::MODE_UMASK,
+]);
 
 /// A file with the export that a client reached it by.
 #[derive(Clone)]
 pub struct File {
-    path: Path,
-    export: Arc<Exported>,
+    pub path: Path,
+    pub export: Arc<Exported>,
 }
 
 /// Whose rights hold in an export with these flags and this nobody.
@@ -105,7 +119,7 @@ struct Identity {
 
 /// The files for one request.
 pub struct Files<'a> {
-    server: &'a Server,
+    pub server: &'a Server,
     connection: &'a Connection,
     caller: Option<Caller>,
     until: Instant,
@@ -164,13 +178,13 @@ impl Files<'_> {
 
     /// The flags of an export for the caller. Those for everybody if it does
     /// not take the caller's kind of credential, who gets to hear that then.
-    fn flags(&self, export: &Exported) -> u32 {
+    pub fn flags(&self, export: &Exported) -> u32 {
         let flags = export.export.flags_for(self.flavor());
         flags.unwrap_or(export.export.flags)
     }
 
     /// The way of everybody to a file.
-    fn file(&self, path: Path, export: Arc<Exported>) -> Outcome<File> {
+    pub fn file(&self, path: Path, export: Arc<Exported>) -> Outcome<File> {
         let takes_port = self.flags(&export) & flag::ANY_PORT != 0;
         match takes_port || self.connection.port < ANY_PORT {
             true => Ok(File { path, export }),
@@ -182,7 +196,7 @@ impl Files<'_> {
         self.server.nfsd.caches.export(self.asker()?, path)
     }
 
-    fn cred(&self, export: &Exported) -> Outcome<Arc<Cred>> {
+    pub fn cred(&self, export: &Exported) -> Outcome<Arc<Cred>> {
         let flags = self.flags(export) & (flag::SQUASHES_ALL | flag::SQUASHES_ROOT);
         let anonymous = export.export.anonymous;
         let last = &mut *self.identity.borrow_mut();
@@ -261,8 +275,9 @@ impl Files<'_> {
     fn filesystem(&self, file: &File, wanted: Bitmap) -> Outcome<Filesystem> {
         let limits = &self.server.limits;
         let mut out = Filesystem {
-            has: SUPPORTED,
+            has: READABLE,
             supported: SUPPORTED,
+            exclusive: EXCLUSIVE,
             has_links: true,
             has_symlinks: true,
             lease: u32::try_from(limits.lease / 1_000_000_000).unwrap_or(u32::MAX),
@@ -329,7 +344,7 @@ fn change_of(meta: &Metadata) -> u64 {
 }
 
 /// What tells the filesystem of an export from others.
-fn fsid_of(file: &File) -> Fsid {
+pub fn fsid_of(file: &File) -> Fsid {
     let export = &file.export.export;
     let half = |part: &[u8]| part.iter().fold(0, |all, &byte| all << 8 | u64::from(byte));
     if let Some(uuid) = export.uuid {
@@ -518,7 +533,7 @@ impl Host for Files<'_> {
     }
 
     fn supported(&self) -> Bitmap {
-        SUPPORTED
+        READABLE
     }
 
     fn details(&self, file: &File, wanted: Bitmap) -> Outcome<Details> {
@@ -534,7 +549,7 @@ impl Host for Files<'_> {
         };
         Ok(Details {
             file: Attributes {
-                has: SUPPORTED,
+                has: READABLE,
                 kind: kind_of(meta.file_type),
                 change: change_of(&meta),
                 size: meta.size,
@@ -558,17 +573,31 @@ impl Host for Files<'_> {
         })
     }
 
-    /// Nothing that would change a file: the server only reads.
     fn access(&self, file: &File) -> Outcome<u32> {
-        let mut granted = 0;
-        let runs = match file.path.is_dir() {
+        let is_directory = file.path.is_dir();
+        let runs = match is_directory {
             true => access::LOOKUP,
             false => access::EXECUTE,
         };
-        for (wanted, grants) in [(Access::READ, access::READ), (Access::EXEC, runs)] {
+        let writes = access::MODIFY | access::EXTEND | access::DELETE;
+        // Names are changed by who may also look for them.
+        let changes = match is_directory {
+            true => Access::WRITE | Access::EXEC,
+            false => Access::WRITE,
+        };
+        let is_fixed = self.check_change(file).is_err();
+        let mut granted = 0;
+        for (wanted, grants) in [
+            (Access::READ, access::READ),
+            (Access::EXEC, runs),
+            (changes, writes),
+        ] {
+            if is_fixed && grants == writes {
+                continue;
+            }
             match self.check(file, wanted) {
                 Ok(()) => granted |= grants,
-                Err(Status::ACCESS | Status::PERM) => {}
+                Err(Status::ACCESS | Status::PERM | Status::ROFS) => {}
                 Err(status) => return Err(status),
             }
         }
@@ -579,25 +608,31 @@ impl Host for Files<'_> {
         file.path.readlink().map_err(status)
     }
 
-    /// The owner may always read, and so may who can run the file: a client asks
-    /// for rights when a program opens it, and reads later, or to run it.
-    fn open(&self, file: &File, access: u32, _is_open: bool) -> Outcome<Arc<OpenFile>> {
-        if access & share::WRITE != 0 {
-            return Err(Status::ROFS);
-        }
+    /// Who can run a file may read it: a client cannot run it otherwise.
+    fn open(&self, file: &File, access: u32, is_open: bool) -> Outcome<Arc<OpenFile>> {
         let cred = self.cred(&file.export)?;
         let path = &file.path;
-        if path.metadata().uid != cred.fsuid {
-            let may_read = path.access(&cred, Access::READ);
-            let may_use = match may_read {
-                Err(Errno::EACCES) => path.access(&cred, Access::EXEC),
+        let is_owner = is_open && path.metadata().uid == cred.fsuid;
+        let check = |wanted| match path.access(&cred, wanted) {
+            Err(Errno::EACCES) if is_owner => Ok(()),
+            other => other,
+        };
+        if access & share::WRITE != 0 {
+            self.check_change(file)?;
+            // Nothing keeps a client from writing elsewhere than at the end.
+            if path.has_flag(vfs::flags::APPEND) {
+                return Err(Status::PERM);
+            }
+            check(Access::WRITE).map_err(status)?;
+        }
+        if access & share::READ != 0 {
+            let may_read = match check(Access::READ) {
+                Err(Errno::EACCES) => check(Access::EXEC),
                 other => other,
             };
-            may_use.map_err(status)?;
+            may_read.map_err(status)?;
         }
-        let flags = OpenFlags::O_RDONLY | OpenFlags::O_NONBLOCK;
-        let open = vfs().open_unheard(&cred, path.clone(), flags);
-        open.map_err(status)
+        self.open_any(file, access)
     }
 
     fn read(&self, file: &Arc<OpenFile>, offset: u64, count: u32) -> Outcome<(Vec<Bytes>, bool)> {
@@ -664,47 +699,53 @@ impl Host for Files<'_> {
 
     fn make(
         &self,
-        _: &File,
-        _: &[u8],
-        _: &Changes,
-        _: u32,
+        directory: &File,
+        name: &[u8],
+        changes: &Changes,
+        access: u32,
     ) -> Outcome<(File, Arc<OpenFile>, Bitmap)> {
-        Err(Status::ROFS)
+        self.make_file(directory, name, changes, access)
     }
 
     fn write(
         &self,
-        _: &File,
-        _: &Arc<OpenFile>,
-        _: u64,
-        _: View<'_>,
-        _: Stable,
+        file: &File,
+        open: &Arc<OpenFile>,
+        offset: u64,
+        data: View<'_>,
+        stable: Stable,
     ) -> Outcome<Written> {
-        Err(Status::ROFS)
+        self.write_data(file, open, offset, data, stable)
     }
 
-    fn commit(&self, _: &File, _: u64, _: u32) -> Outcome<Verifier> {
-        Err(Status::ROFS)
+    fn commit(&self, file: &File, _: u64, _: u32) -> Outcome<Verifier> {
+        self.commit_data(file)
     }
 
-    fn create(&self, _: &File, _: &[u8], _: New<'_>, _: &Changes) -> Outcome<(File, Bitmap)> {
-        Err(Status::ROFS)
+    fn create(
+        &self,
+        directory: &File,
+        name: &[u8],
+        new: New<'_>,
+        changes: &Changes,
+    ) -> Outcome<(File, Bitmap)> {
+        self.make_other(directory, name, new, changes)
     }
 
-    fn link(&self, _: &File, _: &File, _: &[u8]) -> Outcome<()> {
-        Err(Status::ROFS)
+    fn link(&self, file: &File, directory: &File, name: &[u8]) -> Outcome<()> {
+        self.link_file(file, directory, name)
     }
 
-    fn remove(&self, _: &File, _: &[u8]) -> Outcome<()> {
-        Err(Status::ROFS)
+    fn remove(&self, directory: &File, name: &[u8]) -> Outcome<()> {
+        self.remove_name(directory, name)
     }
 
-    fn rename(&self, _: (&File, &[u8]), _: (&File, &[u8])) -> Outcome<()> {
-        Err(Status::ROFS)
+    fn rename(&self, from: (&File, &[u8]), to: (&File, &[u8])) -> Outcome<()> {
+        self.move_name(from, to)
     }
 
-    fn set(&self, _: &File, _: Option<&Arc<OpenFile>>, _: &Changes) -> Outcome<()> {
-        Err(Status::ROFS)
+    fn set(&self, file: &File, open: Option<&Arc<OpenFile>>, changes: &Changes) -> Outcome<()> {
+        self.set_attributes(file, open, changes)
     }
 
     fn lock(&self, _: &Arc<OpenFile>, _: u64, _: &Span) -> Outcome<Result<u32, Held>> {
