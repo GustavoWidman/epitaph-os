@@ -110,6 +110,11 @@ fn in_memory(record: &Record, device: u64) -> Option<&MemoryDisk> {
 fn check_in_memory(record: &Record) -> Result<(), Error> {
     rising(&record.memory_disks, |disk| disk.device)?;
     each(&record.memory_disks, |disk| match &disk.store {
+        // It has no size.
+        Some(store) if store.pages == 0 && disk.version() > 1 => match store.parts.is_empty() {
+            true => Ok(()),
+            false => Err("parts without a length"),
+        },
         Some(store) if store.pages == 0 || store.pages > MOST_SECTORS / PAGE_SECTORS => {
             Err("no such length")
         }

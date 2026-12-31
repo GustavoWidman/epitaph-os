@@ -6,6 +6,7 @@ use alloc::{string::ToString, vec, vec::Vec};
 use super::sample;
 use crate::{
     parts::*,
+    section::Section,
     stack::{lower_first, NoOrder, Step, MOST_ON_EACH_OTHER},
     Bytes, Record, Why,
 };
@@ -229,8 +230,17 @@ fn add_in_memory(record: &mut Record) {
         limit,
         store,
     };
+    let chosen = MemoryStore {
+        pages: 0,
+        algorithm: Bytes(b"zstd".into()),
+        most_frames: 0,
+        failed_reads: 0,
+        failed_writes: 0,
+        erased: 0,
+        parts: Vec::new(),
+    };
     record.memory_disks = vec![
-        disk(NEW_MEMORY, 23, 0, None),
+        disk(NEW_MEMORY, 23, 0, Some(chosen)),
         disk(MEMORY, 24, 1 << 20, Some(store)),
     ];
     let list = |list, frames: &[u32], uses: &[u32]| MemoryFrames {
@@ -319,6 +329,10 @@ fn frames_in_memory_are_of_a_list() {
         ("disk in memory: no such length", |record| {
             store_of(record).pages = 1 << 52
         }),
+        ("disk in memory: parts without a length", |record| {
+            store_of(record).algorithm = Bytes(b"zstd".into());
+            store_of(record).pages = 0
+        }),
         ("disk in memory: one without a part", |record| {
             store_of(record).parts.clear()
         }),
@@ -341,6 +355,17 @@ fn frames_in_memory_are_of_a_list() {
         (NOT_KEPT, |record| record.memory_frames[2].frames[0] = 0x1f1),
         (NOT_KEPT, |record| record.memory_frames[2].frames[0] = 0x200),
     ]);
+}
+
+/// A kernel that reads version 1 knows lz4 alone, and goes on with such disks.
+#[test]
+fn only_another_algorithm_needs_version_2() {
+    let mut disk = sample::x86().memory_disks.remove(1);
+    assert_eq!(disk.version(), 1);
+    disk.store.as_mut().unwrap().algorithm = Bytes(b"zstd".into());
+    assert_eq!(disk.version(), 2);
+    disk.store = None;
+    assert_eq!(disk.version(), 1);
 }
 
 #[test]

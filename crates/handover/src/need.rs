@@ -7,8 +7,8 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Keymap, Kind,
-        MadeInterface, MadeOf, MappedTarget, MemoryNode, NexthopWay, Object, Owner, RouteWay, Run,
-        RunMarks, TargetKind, Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
+        MadeInterface, MadeOf, MappedTarget, MemoryDisk, MemoryNode, NexthopWay, Object, Owner,
+        RouteWay, Run, RunMarks, TargetKind, Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -232,6 +232,9 @@ pub struct Costs {
     pub memory_store: u64,
     pub memory_frames: u64,
     pub memory_frame: u64,
+    /// What all of them have together that make pages smaller in another way than
+    /// the first.
+    pub other_algorithms: u64,
     /// What serves the requests of a loop disk that has a file.
     pub loop_file: u64,
     /// A target of a mapped disk, what one that encrypts has more than that, and
@@ -356,13 +359,19 @@ impl Record {
             .iter()
             .filter_map(|disk| disk.store.as_ref());
         // A place for each frame that the table may get.
-        let of_stores = stores.map(|store| costs.memory_store + store.pages / 32);
+        let of_stores = stores
+            .clone()
+            .map(|store| costs.memory_store + store.pages / 32);
+        let has_others = stores
+            .map(|store| &store.algorithm.0)
+            .any(|name| name != MemoryDisk::FIRST_ALGORITHM);
         let frames = &self.memory_frames;
         let of_frames = frames.iter().map(|own| own.frames.len() as u64);
         disks as u64 * costs.made_disk
             + of_stores.sum::<u64>()
             + frames.len() as u64 * costs.memory_frames
             + of_frames.sum::<u64>() * costs.memory_frame
+            + u64::from(has_others) * costs.other_algorithms
             + of_files.sum::<u64>()
             + targets.len() as u64 * costs.target
             + ciphers * costs.cipher
@@ -957,6 +966,7 @@ impl Costs {
             memory_store: 0,
             memory_frames: 0,
             memory_frame: 0,
+            other_algorithms: 0,
             partition: 0,
             loop_file: 0,
             target: 0,
@@ -1276,11 +1286,13 @@ mod tests {
             record.memory_disks.len(),
         ];
         let disks = disks.iter().sum::<usize>() as u64;
-        // One disk in memory has a size, of 3000 pages.
+        // One disk in memory has a size, of 3000 pages, and another one is to have
+        // zstd.
         let of_table = 3000 / 32;
         let count = |record: &Record, change: fn(&mut Costs)| count(record, change) - of_table;
         assert_eq!(count(&record, |costs| costs.made_disk = 1), disks);
-        assert_eq!(count(&record, |costs| costs.memory_store = 1), 1);
+        assert_eq!(count(&record, |costs| costs.memory_store = 1), 2);
+        assert_eq!(count(&record, |costs| costs.other_algorithms = 1), 1);
         assert_eq!(count(&record, |costs| costs.memory_frames = 1), 4);
         assert_eq!(count(&record, |costs| costs.memory_frame = 1), 5);
         // One of the three loop disks has no file.

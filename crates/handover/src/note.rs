@@ -22,6 +22,7 @@ pub const VDSO_DATA: Reads = Reads {
     kind: 1 << 16,
     name: "the vDSO's data page",
     oldest: 1,
+    written: 1,
     newest: 1,
 };
 
@@ -118,6 +119,14 @@ pub fn takes_watchdog(note: &[u8]) -> bool {
         .any(|entry| versions(entry, "").kind == HARDWARE_WATCHDOG)
 }
 
+/// Whether a kernel with this `note` reads `version` of the section `kind`, which
+/// may be more than the least that [`check`] asks for.
+pub fn reads(note: &[u8], kind: u32, version: u16) -> bool {
+    let entries = note.get(HEAD..).unwrap_or_default().as_chunks::<ENTRY>().0;
+    let mut entries = entries.iter().map(|entry| versions(entry, ""));
+    entries.any(|own| own.kind == kind && (own.oldest..=own.newest).contains(&version))
+}
+
 /// Why programs cannot go on under another kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unfit {
@@ -172,7 +181,7 @@ pub fn check(
         _ => X86Registers::KIND,
     };
     let written = READS.iter().filter(|section| section.kind != of_others);
-    let written = written.map(|section| (section, section.newest));
+    let written = written.map(|section| (section, section.written));
     for (section, writes) in written.chain(vdso.iter().map(|&version| (&VDSO_DATA, version))) {
         let reads = sections
             .iter()
@@ -191,11 +200,13 @@ pub fn check(
 
 fn versions(entry: &[u8; ENTRY], name: &'static str) -> Reads {
     let [a, b, c, d, oldest @ .., e, f] = *entry;
+    let newest = u16::from_le_bytes([e, f]);
     Reads {
         kind: u32::from_le_bytes([a, b, c, d]),
         name,
         oldest: u16::from_le_bytes(oldest),
-        newest: u16::from_le_bytes([e, f]),
+        written: newest,
+        newest,
     }
 }
 

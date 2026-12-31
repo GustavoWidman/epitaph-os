@@ -30,6 +30,14 @@ pub trait Section: Field + PartialEq {
     const VERSION: u16;
     /// The first version that [`Section::older`] reads, if it reads any.
     const OLDEST: u16 = Self::VERSION;
+    /// The least that [`Section::version`] gives.
+    const WRITTEN: u16 = Self::VERSION;
+
+    /// The version that this object needs. One that says nothing which is new has
+    /// an older version, if the bytes are the same, so that older kernels take it.
+    fn version(&self) -> u16 {
+        Self::VERSION
+    }
 
     /// Reads an older version, and gives what it did not have the value that
     /// says so.
@@ -41,16 +49,19 @@ pub trait Section: Field + PartialEq {
         kind: Self::KIND,
         name: Self::NAME,
         oldest: Self::OLDEST,
+        written: Self::WRITTEN,
         newest: Self::VERSION,
     };
 }
 
-/// The versions of a section that this kernel reads. It writes the newest.
+/// The versions of a section that this kernel reads. It writes those from
+/// `written` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reads {
     pub kind: u32,
     pub name: &'static str,
     pub oldest: u16,
+    pub written: u16,
     pub newest: u16,
 }
 
@@ -106,7 +117,7 @@ impl<S: Sink> Writer<S> {
         section.put(&mut self.body)?;
         let mut head = [0; Head::LEAST];
         head[0..4].copy_from_slice(&T::KIND.to_le_bytes());
-        head[4..6].copy_from_slice(&T::VERSION.to_le_bytes());
+        head[4..6].copy_from_slice(&section.version().to_le_bytes());
         head[6..8].copy_from_slice(&REQUIRED.to_le_bytes());
         head[8..].copy_from_slice(&(self.body.len() as u64).to_le_bytes());
         for bytes in [&head[..], self.body.bytes()] {

@@ -219,13 +219,15 @@ fields! {
         /// The most bytes that what is written may take, or 0 for as many as
         /// there are.
         pub limit: u64,
-        /// None if it has no size yet.
+        /// None if it has no size yet, unless somebody has chosen how it makes
+        /// pages smaller. That has 0 pages then, and no parts.
         pub store: Option<MemoryStore>,
     }
 
     /// What a disk in memory has. The frames stay where they are, and
     /// [`MemoryFrames`] say which they are. A change to what the `zram` crate
-    /// has in them needs a new version of the disk's section.
+    /// has in them needs a new version of the disk's section, as does another
+    /// algorithm.
     pub struct MemoryStore {
         /// How many pages the disk has.
         pub pages: u64,
@@ -332,6 +334,18 @@ bits! {
 
 impl LowerDisk {
     pub const KNOWN_BY: usize = PAGE_SIZE;
+}
+
+impl MemoryDisk {
+    /// What kernels that read no more than version 1 make pages smaller with.
+    pub const FIRST_ALGORITHM: &[u8] = b"lz4";
+
+    pub(super) fn needs_version(&self) -> u16 {
+        match &self.store {
+            Some(store) if store.algorithm.0 != Self::FIRST_ALGORITHM => 2,
+            _ => 1,
+        }
+    }
 }
 
 impl MemoryFrames {
