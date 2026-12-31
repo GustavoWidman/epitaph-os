@@ -287,15 +287,17 @@ The kernel has the guards that cost little:
 - The number of a system call and the user address of a copy go through instructions that bound them without a branch, so a CPU that guesses the check wrong reads the first entry of the table or no memory of the kernel. On `x86_64` an `lfence` follows the `swapgs` of each exception. Other indexes that a program chooses, such as descriptors, have only their checks.
 - On `x86_64` a program chooses no targets for the kernel's branches where a register sees to that for good: `IA32_SPEC_CTRL.IBRS` on Intel CPUs since Cascade Lake, `EFER.AIBRSE` on AMD ones since Zen 4, and `BHI_DIS_S` for the history of branches. With the last one, the CPU guesses wrong wherever an indirect branch goes elsewhere than the time before, so the kernel is compiled without jump tables, which made opening a file about 10% slower on a Xeon 6. Neither `IBRS` nor `BHI_DIS_S` makes a measurable difference there. `mitigations=off` on the command line leaves these three off, and the next one.
 - On `x86_64` a program that asks with `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE)` is kept apart from others in what the CPU guesses of their branches. The CPU forgets the targets (`IBPB`) whenever the address space changes and the thread before or after asked, and where the threads of a core would share guesses, `STIBP` stops that while the program runs. Nobody is guarded without asking, as on Linux, and `/proc/PID/status` says who is. A process that did not ask costs a comparison at a switch.
-- On AMD CPUs with TSA, `verw` empties the buffers of the CPU before each entry into a guest. Where a guest can choose the targets of its owner's branches (VMSCAPE), the CPU forgets them all whenever the guest's registers leave it. `mitigations=off` leaves out both.
+- Where a guest can choose the targets of its owner's branches (VMSCAPE), the CPU forgets them all whenever the guest's registers leave it, unless `mitigations=off` is there.
 - On Zen 2 with old microcode, outside a virtual machine, a bit of `DE_CFG` keeps `vzeroupper` from showing a program the vector registers of another.
 
-It has none of the guards that cost time at each system call or switch, so a machine that runs programs which do not trust each other needs a CPU without these leaks:
+One guard costs time at each way out of the kernel, and only CPUs that need it pay for it. What a core handled a moment ago stays in its buffers, where a program may find it through MDS, TAA, MMIO stale data, RFDS or TSA. With the right [microcode](#microcode), `verw` clears them. The kernel does so just before a program or a guest goes on, and before a CPU halts where the other thread of the core or a device would see them then. On every other CPU the kernel puts an instruction that does nothing in its place when it starts. Where the microcode does not say that `verw` clears, the kernel runs it all the same against MDS, TAA and MMIO stale data, as a hypervisor may have kept that to itself, and the files say `Vulnerable: Clear CPU buffers attempted, no microcode`. Against RFDS and TSA it does not, and they say `Vulnerable: No microcode`. The options are Linux's: `mds=`, `tsx_async_abort=` and `mmio_stale_data=` with `off` or `full`, `reg_file_data_sampling=` with `off` or `on`, and `tsa=` with `off`, `on`, `user` or `vm`. One of the first four that is on brings the others along. `nosmt` behind them turns off no thread, and two threads of a core still see each other's data on most CPUs with MDS or TAA.
+
+It has none of the other guards that cost time at each system call or switch, so a machine that runs programs which do not trust each other needs a CPU without these leaks:
 
 | Leak | CPUs | What a program can read |
 | --- | --- | --- |
 | Meltdown | Intel before Cascade Lake, Cortex-A75 | All memory, without help from the kernel. A line at boot says so |
-| MDS, TAA, MMIO, RFDS, TSA | Intel up to about Ice Lake and small cores, Zen 3 and 4 | What the same core handled a moment ago |
+| MDS, TAA, MMIO, RFDS, TSA without the microcode | Intel up to about Ice Lake and small cores, Zen 3 to 5 | What the same core handled a moment ago |
 | Spectre v2 | Those without the registers above, and Arm CPUs without `CSV2` | Memory of the kernel, with fitting code in it |
 | Spectre v2 between programs | Most | Memory of another program on the same core, unless one of them asked to be kept apart |
 | Branch history | Arm CPUs from Cortex-A72 to Neoverse V2, Intel without `BHI_DIS_S` | Memory of the kernel, with fitting code in it |
@@ -309,13 +311,13 @@ Arm CPUs without `CSV2` need a call to the firmware against Spectre v2 (`ARCH_WO
 
 A hypervisor guards itself and its guests from each other, and not the programs of one guest.
 
-`cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels. `user::branch_guesses` asks for what the `prctl` has, and `ktest::smp::guarded_branches` counts how often a CPU forgets.
+`cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU and looks at whether each way to a program clears the buffers as it should, and `user::cpu_leaks` reads the files on both kernels. `user::branch_guesses` asks for what the `prctl` has, and `ktest::smp::guarded_branches` counts how often a CPU forgets.
 
 ### Microcode
 
 An update from the maker of the CPU may mend a leak, or give the CPU what a guard needs, such as `IBPB`. The kernel loads it from [the archive in front of the initramfs](boot.md#uefi-path), on the first CPU before it asks what the CPU has and leaks, and on each other CPU as it starts. A CPU keeps its update until the power goes off, so a kernel that another one starts loads only a newer one. Nothing loads an update later, and none is loaded in a virtual machine, whose hypervisor has to do it, or with `dis_ucode_ldr` on the command line.
 
-The `microcode` crate reads the files and chooses. A broken file means that there is no update, and a line in the log says so. An Intel CPU checks the signature of its update itself. So does an AMD one, but Zen CPUs up to a certain revision can be made to take an update that AMD did not sign. As on Linux, such a CPU gets only an update whose SHA-256 digest the kernel has in its list, `crates/microcode/src/digests.txt`, and one for fixed firmware goes only to a CPU that has it. There is no option to turn that off.
+The `microcode` crate reads the files and chooses. A broken file means that there is no update, and a line in the log says so. An Intel CPU checks the signature of its update itself. So does an AMD one, but Zen CPUs up to a certain revision can be made to take an update that AMD did not sign. As on Linux, such a CPU gets only an update whose SHA-256 digest the kernel has in its list, `crates/microcode/src/digests.txt`, and one for fixed firmware goes only to a CPU that has it. The list is made from the releases of linux-firmware, so an update that was never in one is refused. There is no option to turn that off.
 
 The log has the revision under `microcode:`, and so do `/proc/cpuinfo` and, outside a virtual machine, `/sys/devices/system/cpu/cpu*/microcode`.
 
