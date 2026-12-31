@@ -17,7 +17,8 @@ use nfsd::{
     limits::{Limits, SESSIONS, SLOTS, UNCONFIRMED, UNCONFIRMED_BESIDE},
     request::{Introduction, NewSession, Protection},
     state::{
-        ClientKey, NewClient, OpenedSession, Peer, Random, Shape, Started, State, Ticket, EXPIRED,
+        ClientKey, NewClient, News, OpenedSession, Peer, Random, Shape, Started, State, Ticket,
+        EXPIRED,
     },
     Outcome,
 };
@@ -28,6 +29,20 @@ const NOW: u64 = 1_000 * SECOND;
 
 fn state(limits: Limits) -> Known {
     State::new(limits, 5, Random([1, 2]))
+}
+
+/// Does what the caller of the state has to do for those who went.
+fn settle(state: &mut Known) {
+    while state.take_gone().is_some() {}
+    write_list(state);
+}
+
+fn write_list(state: &mut Known) {
+    while let Some(news) = state.news() {
+        assert!(!state.is_listed());
+        state.is_written(&news);
+    }
+    assert!(state.is_listed());
 }
 
 fn peer(last: u8) -> Peer {
@@ -88,6 +103,8 @@ fn client(
         .find(|about| about.key.id() == new.id)
         .unwrap()
         .key;
+    write_list(state);
+    assert_eq!(state.name_to_write(key)?, name.as_bytes());
     state.complete_reclaim(key)?;
     Ok((key, session))
 }
@@ -307,6 +324,7 @@ fn a_silent_client_keeps_what_nobody_wants() {
     assert!(!state.expire(late));
     let has = |state: &Known, key| state.clients(late).any(|about| about.key == key);
     assert!(has(state, first) && !has(state, idle));
+    settle(state);
     // To read is no conflict.
     state
         .open(late, second, b"two", &handle, 1, 0, Rc::new(2))
@@ -317,11 +335,14 @@ fn a_silent_client_keeps_what_nobody_wants() {
     state.finish(late, &back, None);
     let denied = state.open(late, second, b"three", &handle, 2, 0, Rc::new(3));
     assert_eq!(denied, Err(Status::SHARE_DENIED));
+    // It goes, and has nothing back after a restart when the other one gets the
+    // file.
     let later = late + 91 * SECOND;
-    state
-        .open(later, second, b"three", &handle, 2, 0, Rc::new(3))
-        .unwrap();
-    assert!(!has(state, first));
+    let mut open = || state.open(later, second, b"three", &handle, 2, 0, Rc::new(3));
+    assert_eq!([open(), open()], [Err(Status::DELAY); 2]);
+    settle(state);
+    let opened = state.open(later, second, b"three", &handle, 2, 0, Rc::new(3));
+    assert!(opened.is_ok() && !has(state, first));
 }
 
 /// Many whose leases end at once go a few at a time.
@@ -353,9 +374,15 @@ fn silent_clients_in_the_way_go_in_parts() {
     }
     let late = NOW + 91 * SECOND;
     let (key, _) = client(state, late, &peer(99), "late").unwrap();
-    let mut open = || state.open(late, key, b"one", &handle, 1, 1, Rc::new(0));
-    assert_eq!(open().err(), Some(Status::DELAY));
-    assert!(open().is_ok());
+    let mut counts = Vec::new();
+    while state
+        .open(late, key, b"one", &handle, 1, 1, Rc::new(0))
+        .is_err()
+    {
+        settle(state);
+        counts.push(state.clients(late).count());
+    }
+    assert_eq!(counts, [3, 1]);
     assert_eq!(state.clients(late).count(), 1);
 }
 
@@ -510,6 +537,7 @@ fn clients_with_files_stay() {
         client(state, NOW + at, &peer(2), &format!("many{at}")).unwrap();
         assert!(state.clients(NOW).count() <= 21);
     }
+    settle(state);
     assert!(state.clients(NOW).any(|about| about.key == honest));
     // All of them with files: nobody goes while the leases hold.
     let keys: Vec<_> = state.clients(NOW).map(|about| about.key).collect();
@@ -715,7 +743,7 @@ fn opens_are_those_of_a_simple_model() {
                 assert_eq!(state.file(key, id, &handle, access).is_ok(), wanted);
             }
         }
-        while state.take_gone().is_some() {}
+        settle(state);
         // Each has the file once to read and once to write.
         let files: u32 = model.values().map(|one| one.0.count_ones()).sum();
         assert_eq!(Rc::strong_count(&counter) - 1, files as usize);
@@ -733,4 +761,33 @@ fn opens_are_those_of_a_simple_model() {
     }
     clients.iter().for_each(|(key, _)| state.drop_client(*key));
     assert_eq!(state.used(), 0);
+}
+
+/// Somebody may have begun to put a client on the list that has not come to be
+/// told so. It goes from there, too, also if it restarted meanwhile.
+#[test]
+fn a_client_goes_off_the_list_that_may_be_on_it() {
+    let mut state = state(limits());
+    let own = peer(1);
+    let start = |state: &mut Known, name, verifier| {
+        let new = introduce(state, NOW, &own, name, verifier, 0).unwrap();
+        create(state, NOW, &own, &new, CHANNEL).unwrap();
+        let mut all = state.clients(NOW);
+        all.find(|about| about.key.id() == new.id).unwrap().key
+    };
+    let [begun, never, before] = ["begun", "never", "again"].map(|name| start(&mut state, name, 1));
+    state.name_to_write(begun).unwrap();
+    state.name_to_write(before).unwrap();
+    let again = start(&mut state, "again", 2);
+    assert_eq!(state.news(), None);
+    for (key, name) in [
+        (begun, Some("begun")),
+        (never, None),
+        (again, Some("again")),
+    ] {
+        state.drop_client(key);
+        let gone = name.map(|name| News::Gone(name.into()));
+        assert_eq!(state.news(), gone);
+        settle(&mut state);
+    }
 }

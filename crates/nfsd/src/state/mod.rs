@@ -11,6 +11,7 @@
 //! is never taken from it before.
 
 mod clients;
+mod grace;
 mod locks;
 mod opens;
 mod sessions;
@@ -21,6 +22,7 @@ use core::mem::size_of;
 
 use self::{
     clients::Client,
+    grace::Grace,
     locks::{Holding, Locker},
     opens::Open,
     sessions::Session,
@@ -28,6 +30,7 @@ use self::{
 };
 pub use self::{
     clients::{About, ClientKey, NewClient, Peer, Who, EXPIRED},
+    grace::News,
     locks::{AboutLocker, Asker, Blocked, Held, Holder},
     opens::{is_special, AboutOpen, CLOSED},
     sessions::{OpenedSession, Shape, Started, Ticket},
@@ -70,6 +73,10 @@ pub struct State<F> {
     /// The first of the opens that are gone and whose files the caller has not
     /// taken yet.
     gone: Option<u32>,
+    /// Who may have something back from before the server started.
+    grace: Grace,
+    /// Clients that went and are still on the list of those who may next time.
+    leaving: Vec<Vec<u8>>,
     /// Bytes that all of this takes.
     used: usize,
 }
@@ -107,6 +114,8 @@ impl<F: Clone> State<F> {
             holdings: Table::new(),
             number: 0,
             gone: None,
+            grace: Grace::Over,
+            leaving: Vec::new(),
             used: 0,
         }
     }
@@ -169,8 +178,8 @@ impl<F: Clone> State<F> {
         }
     }
 
-    /// Takes something of an open that is gone, its locks first. To let go of it
-    /// may take a while, so the caller does that when nobody waits for this.
+    /// Takes something of what is gone, of an open its locks first. To let go of
+    /// it may take a while, so the caller does that when nobody waits for this.
     pub fn take_gone(&mut self) -> Option<Gone<F>> {
         let place = self.gone?;
         while let Some(number) = self.take_locker(place) {

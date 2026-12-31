@@ -205,7 +205,8 @@ impl<F: Clone> State<F> {
 
     /// Whether nobody denies this `access` to a file, and nobody has what is to
     /// be denied, besides the open at `own`. A client whose lease is over has
-    /// to go if it is in the way.
+    /// to go if it is in the way. It is off the list of those who may have
+    /// something back before another one gets this, so that one asks again.
     fn check_share(
         &mut self,
         now: u64,
@@ -217,7 +218,7 @@ impl<F: Clone> State<F> {
         for _ in 0..DROPPED {
             let against = self.find_against(handle, access, deny, own);
             let Some(open) = against.and_then(|place| self.opens.get(place)) else {
-                return Ok(());
+                return self.check_gone_off_list();
             };
             let holder = open.client.and_then(|key| Some((key, self.client(key)?)));
             match holder {
@@ -233,7 +234,7 @@ impl<F: Clone> State<F> {
     /// Whether a client may have one more open, as far as that can be said
     /// before there is a file. One that is made only then is not made in vain.
     pub fn check_open(&mut self, now: u64, client: ClientKey, owner: &[u8]) -> Outcome<()> {
-        self.check_reclaimed(client)?;
+        self.check_new(client)?;
         let count = self.client(client).ok_or(Status::STALE_CLIENTID)?.opens;
         if count >= limits::OPENS {
             return Err(Status::DELAY);
@@ -258,7 +259,41 @@ impl<F: Clone> State<F> {
         deny: u32,
         file: F,
     ) -> Outcome<StateId> {
-        self.check_reclaimed(client)?;
+        self.check_new(client)?;
+        self.open_as(now, client, owner, handle, access, deny, file)
+    }
+
+    /// The same for one that the client had before the server restarted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen(
+        &mut self,
+        now: u64,
+        client: ClientKey,
+        owner: &[u8],
+        handle: &Handle,
+        access: u32,
+        deny: u32,
+        file: F,
+    ) -> Outcome<StateId> {
+        self.check_reclaim(now, client)?;
+        let opened = self.open_as(now, client, owner, handle, access, deny, file);
+        opened.map_err(|status| match status {
+            Status::SHARE_DENIED => Status::RECLAIM_CONFLICT,
+            status => status,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_as(
+        &mut self,
+        now: u64,
+        client: ClientKey,
+        owner: &[u8],
+        handle: &Handle,
+        access: u32,
+        deny: u32,
+        file: F,
+    ) -> Outcome<StateId> {
         let own = self.find_owner(client, owner, handle);
         self.check_share(now, handle, access, deny, own)?;
         if let Some(place) = own {
@@ -382,6 +417,7 @@ impl<F: Clone> State<F> {
 
     /// Whether somebody without an open may do this to a file.
     pub fn check_unopened(&mut self, now: u64, handle: &Handle, access: u32) -> Outcome<()> {
+        self.check_grace()?;
         let checked = self.check_share(now, handle, access & share::BOTH, 0, None);
         checked.map_err(|status| match status {
             Status::SHARE_DENIED => Status::LOCKED,

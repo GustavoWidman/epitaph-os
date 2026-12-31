@@ -50,8 +50,8 @@ pub const EXPIRED: usize = 64;
 
 #[derive(Debug)]
 pub(super) struct Client {
-    key: ClientKey,
-    name: Vec<u8>,
+    pub(super) key: ClientKey,
+    pub(super) name: Vec<u8>,
     verifier: Verifier,
     pub(super) peer: Peer,
     pub(super) is_confirmed: bool,
@@ -64,8 +64,11 @@ pub(super) struct Client {
     pub(super) opens: u32,
     /// Its owners of locks and the runs of bytes that they have, together.
     pub(super) locks: u32,
-    /// It has said that it takes nothing back from before a restart.
-    has_reclaimed: bool,
+    /// It has said that it takes nothing back from before a restart, and is on the
+    /// list of those who may after the next one.
+    pub(super) has_reclaimed: bool,
+    /// It is on that, or somebody has begun to write it there.
+    pub(super) may_be_listed: bool,
     /// The number of the last request for a session, and its answer.
     pub(super) creation: u32,
     pub(super) created: Option<Outcome<OpenedSession>>,
@@ -216,6 +219,8 @@ impl<F: Clone> State<F> {
             self.drop_client(before);
         }
         self.make_room_for_stranger(peer)?;
+        let gone = self.clients.len().saturating_add(1);
+        (self.leaving.try_reserve(gone)).map_err(|_| Status::DELAY)?;
         let hash = self.secret.hash(&name.as_slice());
         self.names.reserve()?;
         let bytes = bytes_of::<Client>(1)
@@ -233,6 +238,7 @@ impl<F: Clone> State<F> {
             opens: 0,
             locks: 0,
             has_reclaimed: false,
+            may_be_listed: false,
             creation: random,
             created: None,
             used: 0,
@@ -284,6 +290,7 @@ impl<F: Clone> State<F> {
             return Ok(());
         }
         let peer = client.peer;
+        let mut may_be_listed = client.may_be_listed;
         let before = self
             .confirmed(&client.name)
             .map(|known| (known.key, known.busy));
@@ -291,7 +298,12 @@ impl<F: Clone> State<F> {
         match before {
             // A write of it may still be under way.
             Some((_, 1..)) => return Err(Status::DELAY),
-            Some((before, 0)) => self.drop_client(before),
+            // The name stays on the list, as this is the same client, and goes
+            // when this one does.
+            Some((before, 0)) => {
+                let before = self.remove_client(before);
+                may_be_listed |= before.is_some_and(|before| before.may_be_listed);
+            }
             None => {
                 while self.confirmed >= self.limits.clients {
                     self.drop_one_for_another(now, key.place)?;
@@ -300,6 +312,7 @@ impl<F: Clone> State<F> {
         }
         let client = self.client_mut(key).ok_or(Status::STALE_CLIENTID)?;
         client.is_confirmed = true;
+        client.may_be_listed = may_be_listed;
         self.confirmed = self.confirmed.saturating_add(1);
         Ok(())
     }
@@ -341,11 +354,17 @@ impl<F: Clone> State<F> {
         }
     }
 
-    /// Forgets a client and all that it has.
+    /// Forgets a client and all that it has. It must not have any of that back
+    /// after a restart, as others may have it then.
     pub fn drop_client(&mut self, key: ClientKey) {
-        let Some(client) = self.client(key) else {
-            return;
-        };
+        let gone = self.remove_client(key);
+        if let Some(client) = gone.filter(|client| client.may_be_listed) {
+            self.leaving.push(client.name);
+        }
+    }
+
+    fn remove_client(&mut self, key: ClientKey) -> Option<Client> {
+        let client = self.client(key)?;
         let hash = self.secret.hash(&client.name.as_slice());
         if client.is_confirmed {
             self.confirmed = self.confirmed.saturating_sub(1);
@@ -353,9 +372,9 @@ impl<F: Clone> State<F> {
         self.drop_sessions_of(key);
         self.drop_opens_of(key);
         self.names.remove(hash, key.place);
-        if let Some(client) = self.clients.remove(key.place) {
-            self.used = self.used.saturating_sub(client.used);
-        }
+        let client = self.clients.remove(key.place)?;
+        self.used = self.used.saturating_sub(client.used);
+        Some(client)
     }
 
     /// A client that is about to go says so (DESTROY_CLIENTID).
@@ -369,30 +388,12 @@ impl<F: Clone> State<F> {
         Ok(())
     }
 
-    /// A client says that it has all that it takes back (RECLAIM_COMPLETE).
-    pub fn complete_reclaim(&mut self, key: ClientKey) -> Outcome<()> {
-        let client = self.client_mut(key).ok_or(Status::STALE_CLIENTID)?;
-        match core::mem::replace(&mut client.has_reclaimed, true) {
-            true => Err(Status::COMPLETE_ALREADY),
-            false => Ok(()),
-        }
-    }
-
-    /// Whether a client may have something new. First it takes back what it
-    /// had, or says that it does not.
-    pub fn check_reclaimed(&self, key: ClientKey) -> Outcome<()> {
-        let client = self.client(key).ok_or(Status::STALE_CLIENTID)?;
-        match client.has_reclaimed {
-            true => Ok(()),
-            false => Err(Status::GRACE),
-        }
-    }
-
     /// Forgets clients that have been silent for a lease and have nothing open.
     /// Those that do keep it until somebody wants it. Returns whether there may
     /// be more: only [`EXPIRED`] go at once, so that others get at the state in
     /// between.
     pub fn expire(&mut self, now: u64) -> bool {
+        self.look_at_grace(now);
         let mut from = 0;
         for _ in 0..EXPIRED {
             let gone = self.clients.iter_from(from).find(|(_, client)| {

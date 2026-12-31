@@ -140,7 +140,9 @@ impl<F: Clone> State<F> {
 
     /// Gives a client a lock (LOCK). `lock` takes it for the owner with the
     /// number that it gets, and says how many runs of bytes this one has then,
-    /// or what is in the way. It must not wait for long.
+    /// or what is in the way. It must not wait for long. The client may have had
+    /// it before the server restarted.
+    #[allow(clippy::too_many_arguments)]
     pub fn lock(
         &mut self,
         now: u64,
@@ -148,8 +150,16 @@ impl<F: Clone> State<F> {
         asker: &Asker<'_>,
         handle: &Handle,
         span: &Span,
+        is_reclaim: bool,
         lock: impl FnOnce(&F, u64) -> Outcome<Result<u32, Held>>,
     ) -> Result<StateId, Blocked> {
+        match is_reclaim {
+            true => self.check_reclaim(now, client)?,
+            false => self.check_new(client)?,
+        }
+        if !self.are_gone_off_list() {
+            return Err(Blocked::Going);
+        }
         let (place, is_new) = match *asker {
             Asker::Known(state) => (self.find_locker(client, &state, handle)?, false),
             Asker::New { open, owner } => self.make_locker(now, client, &open, owner, handle)?,
@@ -158,7 +168,10 @@ impl<F: Clone> State<F> {
         if taken.is_err() && is_new {
             self.free_locker(place);
         }
-        taken
+        match taken {
+            Err(Blocked::By(_)) if is_reclaim => Err(Status::RECLAIM_CONFLICT.into()),
+            taken => taken,
+        }
     }
 
     fn lock_as(
@@ -375,6 +388,7 @@ impl<F: Clone> State<F> {
         handle: &Handle,
         find: impl FnOnce(Option<u64>) -> Outcome<Option<Held>>,
     ) -> Result<(), Blocked> {
+        self.check_grace()?;
         let known = self.find_lockers(client, owner, handle).next();
         let number = known.map(|(_, locker)| locker.number);
         match find(number)? {
