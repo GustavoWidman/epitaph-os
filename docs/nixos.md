@@ -628,4 +628,4 @@ Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep
 
 ## What does not work
 
-Of systemd's own generators only those for `/etc/fstab`, the gettys and the command line are there: none finds partitions by their GPT type, and none reads `/etc/crypttab` or its like. That for zram is told to make no swap, as a machine that has some in memory cannot go on under the next kernel. There is no KVM for virtual machines and no NFS server.
+Of systemd's own generators only those for `/etc/fstab`, the gettys and the command line are there: none finds partitions by their GPT type, and none reads `/etc/crypttab` or its like. That of zram-generator runs, so `zramSwap` works and what is swapped out there goes on under the next kernel, but the pages are compressed with lz4 whatever `zramSwap.algorithm` says and `zramSwap.writebackDevice` has no effect. There is no KVM for virtual machines and no NFS server.

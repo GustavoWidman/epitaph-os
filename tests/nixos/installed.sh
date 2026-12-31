@@ -130,13 +130,21 @@ follower_said() {
     grep -q "$1" /tmp/said
 }
 
+# in_memory: the swap area that zram-generator made.
+in_memory() {
+    swapon --noheadings --raw --show=NAME,SIZE,PRIO | grep '^/dev/zram0 '
+}
+
 # onward GENERATION [--again]: starts its kernel under the running services,
 # with the word also if it is the one that runs.
 onward() {
     mains | tee /tmp/mains
+    in_memory | tee /tmp/area
     manager=$(readlink /proc/1/exe)
     epitaph-next-kernel start ${2+"$2"}
     mains | cmp - /tmp/mains
+    test -s /tmp/area
+    in_memory | cmp - /tmp/area
     system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
     grep -qw "epitaph.system=$system" /proc/cmdline
     test "$(readlink /run/booted-system)" = "$system"
@@ -315,7 +323,7 @@ runs() {
     # All that was up before is up again, but for what only Epitaph has. The
     # switch does not wait until epitaph-confirm has passed its checks.
     only='^$'
-    [ "$1" != plain ] || only='^(epitaph-confirm|epitaph-watch|nftables|register-nix-paths|systemd-tmpfiles-setup.*)\.service$'
+    [ "$1" != plain ] || only='^(epitaph-confirm|epitaph-watch|nftables|register-nix-paths|systemd-tmpfiles-setup.*|systemd-zram-setup@zram0)\.service$'
     for _ in $(seq 100); do
         up | comm -13 - /run/up | { grep -Ev -e "$only" || :; } | tee /tmp/missing
         [ -s /tmp/missing ] || break

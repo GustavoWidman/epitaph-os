@@ -129,6 +129,8 @@ let
   };
   installed = {
     boot.epitaph.enable = true;
+    # The Linux of the test has no zram.
+    boot.epitaph.configuration.zramSwap.enable = true;
     # It comes after the module's own checks. The steps hold a boot back with
     # either of the files.
     boot.epitaph.confirm = ''
@@ -250,18 +252,6 @@ rec {
   luks-needed = machine "luks-needed" (volume (mapped [ "defaults" ]));
   # Nothing says what is on it, which may be the root.
   luks-unnamed = machine "luks-unnamed" (volume { });
-
-  # Evaluates if the boot entry of a machine with zramSwap turns zram-generator off.
-  zram = (machine "zram" {
-    imports = [ installed ];
-    zramSwap.enable = true;
-    boot.epitaph.configuration = { config, lib, ... }: {
-      assertions = [ {
-        assertion = lib.elem "systemd.zram=0" config.boot.kernelParams;
-        message = "zram-generator is on for a kernel without zram";
-      } ];
-    };
-  }).outPath;
 
   # Evaluates if both halves of a machine have one set of packages, and if
   # Epitaph's has another one with an overlay of its own.

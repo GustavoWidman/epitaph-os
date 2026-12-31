@@ -122,7 +122,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
             refuses(&arguments, generation, reason)?;
         }
         names_the_unsupported(&arguments)?;
-        for claim in ["packages", "restarts", "zram", "luks"] {
+        for claim in ["packages", "restarts", "luks"] {
             evaluates(&arguments, claim)?;
         }
     }
