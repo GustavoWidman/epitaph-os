@@ -108,9 +108,14 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>, restart: Restart) -> 
     let mut others = asked::room(targets.len().saturating_sub(1) / STEP)?;
     let watched = watch_all(targets, &mut first, &mut others);
     let end = Deadline::from(deadline).within(slack::of_poll(deadline));
+    let mut look = || match signal::interrupted_by_rest(restart, deadline) {
+        Some(why) => Some(Err(why)),
+        None => scan(targets).map(Ok),
+    };
     let result = watched
         .map_err(|err| stopped(err, restart))
-        .and_then(|()| work::through(|| poll::block_until(end, Some(restart), || scan(targets))));
+        .and_then(|()| work::through(|| poll::block_until(end, Some(restart), &mut look)))
+        .and_then(Option::transpose);
     for watched in first.iter().chain(others.iter().flatten()) {
         watched.head.unwatch(watched.place());
     }
