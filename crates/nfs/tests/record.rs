@@ -95,6 +95,30 @@ fn a_part_of_a_record_is_none() {
     }
 }
 
+/// Another reader takes the place of one wherever that is in the stream.
+#[test]
+fn what_has_begun_goes_on_in_another_one() {
+    let mut noise = Noise::new(7);
+    for _ in 0..2_000 {
+        let sent = [noise.bytes(200), noise.bytes(200)];
+        let mut stream = Vec::new();
+        for record in &sent {
+            stream.extend(fragments(&mut noise, record, 60));
+        }
+        let (first, second) = stream.split_at(noise.below(stream.len() + 1));
+        let mut before = Records::new();
+        let mut all = read(&mut before, vec![Bytes::copy_from(first)], MOST).unwrap();
+        let mut begun = Vec::new();
+        before.begun(|bytes| begun.extend_from_slice(bytes));
+        assert_eq!(begun.is_empty(), !before.is_amid());
+        let mut after = Records::new();
+        let cut = [&begun[..], second].map(Bytes::copy_from);
+        all.extend(read(&mut after, cut.into(), MOST).unwrap());
+        assert_eq!(all, sent);
+        assert!(!after.is_amid());
+    }
+}
+
 /// It is refused by its length, before any of it is there.
 #[test]
 fn a_record_that_is_too_long_is_an_error_at_once() {
