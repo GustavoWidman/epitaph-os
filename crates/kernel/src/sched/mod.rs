@@ -284,6 +284,7 @@ fn let_go(mut sched: IrqSpinLockGuard<CpuSched>) {
 pub fn init_cpu() {
     let cpu = percpu::this();
     let idle = Arc::new(Task::bootstrap("idle", cpu.id));
+    timer::init_cpu(cpu);
     {
         let mut sched = cpu.sched.lock();
         sched.idle = Some(idle.clone());

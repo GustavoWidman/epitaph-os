@@ -1,14 +1,22 @@
 //! Kernel timers: a callback at an instant of the monotonic clock, run by
 //! the timer interrupt of the CPU that armed it.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
+    mem,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+use sorted::{Member, Place, Sorted};
+
 use super::CpuSched;
-use crate::{irq, percpu, time::Instant};
+use crate::{
+    irq,
+    percpu::{self, PerCpu},
+    sync::IrqSpinLockGuard,
+    time::Instant,
+};
 
 /// Longer than another CPU holds a scheduler, even one of a virtual machine
 /// whose host is busy.
@@ -36,16 +44,50 @@ impl TimerKey {
 
 /// A CPU's armed timers. A program may have a hundred thousand of them, most
 /// of which are far off.
+///
+/// Nothing here takes memory, as the scheduler is locked: who arms one that may
+/// be far brings a [`Far`] along.
 pub(super) struct Timers {
     /// The next ones, latest first, so that one that is due is popped from the
-    /// end. The list keeps its room, so re-arming a periodic timer does not
-    /// allocate.
+    /// end. It has room for all that are near and one more.
     near: Vec<Armed>,
     /// Those after them, with none near only if there are none at all.
-    far: BTreeMap<TimerKey, Arc<dyn Expiry>>,
+    far: Sorted<Far>,
+    /// The last one that was far and left, for the next that is.
+    spare: Option<Arc<Far>>,
 }
 
 type Armed = (TimerKey, Arc<dyn Expiry>);
+
+/// What a timer that is far off has among the others.
+struct Far {
+    place: Place<Far, TimerKey>,
+    /// `None` while it is in no use.
+    expiry: Option<Arc<dyn Expiry>>,
+}
+
+// SAFETY: the place is its own.
+unsafe impl Member for Far {
+    type Key = TimerKey;
+
+    fn place(&self) -> &Place<Far, TimerKey> {
+        &self.place
+    }
+}
+
+impl Far {
+    fn new() -> Arc<Far> {
+        Arc::new(Far {
+            place: Place::new(),
+            expiry: None,
+        })
+    }
+
+    fn expiry(far: &mut Arc<Far>) -> &mut Option<Arc<dyn Expiry>> {
+        let far = Arc::get_mut(far).expect("nobody else has what is not armed");
+        &mut far.expiry
+    }
+}
 
 impl Timers {
     /// The most that are near.
@@ -54,7 +96,8 @@ impl Timers {
     pub(super) const fn new() -> Timers {
         Timers {
             near: Vec::new(),
-            far: BTreeMap::new(),
+            far: Sorted::new(),
+            spare: None,
         }
     }
 
@@ -62,21 +105,30 @@ impl Timers {
         self.near.last().map(|(key, _)| key.deadline)
     }
 
+    /// Whether a timer at `deadline` is far, or has another one be.
+    fn needs_far(&self, deadline: Instant) -> bool {
+        let far = self.far.first();
+        self.near.len() >= Self::NEAR || far.is_some_and(|far| deadline >= far.deadline)
+    }
+
+    /// Adds a timer. One that [needs it](Timers::needs_far) comes with a
+    /// `spare`.
     fn insert(&mut self, key: TimerKey, expiry: Arc<dyn Expiry>) {
-        let is_far = self
-            .far
-            .first_key_value()
-            .is_some_and(|(far, _)| key > *far);
-        if is_far {
-            self.far.insert(key, expiry);
-            return;
+        if self.far.first().is_some_and(|far| key > far) {
+            return self.insert_far(key, expiry);
         }
         let at = self.place(key);
         self.near.insert(at, (key, expiry));
         if self.near.len() > Self::NEAR {
             let (key, expiry) = self.near.remove(0);
-            self.far.insert(key, expiry);
+            self.insert_far(key, expiry);
         }
+    }
+
+    fn insert_far(&mut self, key: TimerKey, expiry: Arc<dyn Expiry>) {
+        let mut far = self.spare.take().expect("a far timer brings its place");
+        *Far::expiry(&mut far) = Some(expiry);
+        self.far.push(far, key);
     }
 
     /// Where `key` is among the near, or would be.
@@ -84,10 +136,18 @@ impl Timers {
         self.near.partition_point(|(other, _)| *other > key)
     }
 
+    /// What `far`, which left, was armed for.
+    fn disarm(&mut self, mut far: Arc<Far>) -> Option<Arc<dyn Expiry>> {
+        let expiry = Far::expiry(&mut far).take();
+        self.spare = Some(far);
+        expiry
+    }
+
     fn remove(&mut self, key: TimerKey) -> Option<Arc<dyn Expiry>> {
         let at = self.place(key);
         if self.near.get(at).is_none_or(|(other, _)| *other != key) {
-            return self.far.remove(&key);
+            let far = self.far.take(key)?;
+            return self.disarm(far);
         }
         let (_, expiry) = self.near.remove(at);
         self.bring_near();
@@ -105,10 +165,26 @@ impl Timers {
         if !self.near.is_empty() || self.far.is_empty() {
             return;
         }
-        let next = core::iter::from_fn(|| self.far.pop_first());
-        self.near.extend(next.take(Self::NEAR / 2));
+        for _ in 0..Self::NEAR / 2 {
+            let Some(key) = self.far.first() else {
+                break;
+            };
+            let far = self.far.pop();
+            if let Some(expiry) = far.and_then(|far| self.disarm(far)) {
+                self.near.push((key, expiry));
+            }
+        }
         self.near.reverse();
     }
+}
+
+/// Gives `cpu` the room for the timers that are near.
+pub(super) fn init_cpu(cpu: &PerCpu) {
+    let mut near = Vec::with_capacity(Timers::NEAR + 1);
+    let mut sched = cpu.sched.lock();
+    near.append(&mut sched.timers.near);
+    mem::swap(&mut near, &mut sched.timers.near);
+    drop(sched);
 }
 
 /// Runs `expiry` at `deadline`, or at the next timer interrupt if that has
@@ -118,14 +194,7 @@ impl Timers {
 /// it drops a packet or anything else that may arm a timer. So whoever does
 /// may hold any other.
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-    let sched = &percpu::this().sched;
-    let mut sched = match cfg!(debug_assertions) {
-        true => sched
-            .lock_within(FOREVER)
-            .expect("a timer armed by who holds the scheduler"),
-        false => sched.lock(),
-    };
-    let key = sched.insert_timer(deadline, expiry);
+    let (sched, key) = insert(percpu::this, deadline, expiry);
     super::let_go(sched);
     key
 }
@@ -133,25 +202,46 @@ pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
 /// [`arm`] on every CPU, each with an `expiry` of its own.
 pub fn arm_everywhere(deadline: Instant, expiry: impl Fn() -> Arc<dyn Expiry>) {
     for cpu in percpu::online().iter().filter_map(percpu::get) {
-        let expiry = expiry();
-        let mut sched = cpu.sched.lock();
-        sched.insert_timer(deadline, expiry);
+        insert(|| cpu, deadline, expiry());
     }
     // Each sets its own timer for what it has.
     super::rearm_timers();
 }
 
-impl CpuSched {
-    fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let key = TimerKey {
-            deadline,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            cpu: self.id,
+/// Adds a timer to those of the CPU that `whose` says, and returns with its
+/// scheduler locked. The caller may go to another CPU until then.
+fn insert(
+    whose: impl Fn() -> &'static PerCpu,
+    deadline: Instant,
+    expiry: Arc<dyn Expiry>,
+) -> (IrqSpinLockGuard<'static, CpuSched>, TimerKey) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut brought = None;
+    let mut sched = loop {
+        let sched = &whose().sched;
+        let sched = match cfg!(debug_assertions) {
+            true => sched
+                .lock_within(FOREVER)
+                .expect("a timer armed by who holds the scheduler"),
+            false => sched.lock(),
         };
-        self.timers.insert(key, expiry);
-        key
+        let timers = &sched.timers;
+        if brought.is_some() || timers.spare.is_some() || !timers.needs_far(deadline) {
+            break sched;
+        }
+        drop(sched);
+        brought = Some(Far::new());
+    };
+    let key = TimerKey {
+        deadline,
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        cpu: sched.id,
+    };
+    if let Some(far) = brought {
+        sched.timers.spare.get_or_insert(far);
     }
+    sched.timers.insert(key, expiry);
+    (sched, key)
 }
 
 /// Takes back a timer that has not run; reports whether it was armed.
