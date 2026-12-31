@@ -1,6 +1,11 @@
 //! When a program wants more memory than is free, what the kernel keeps of
 //! files that nobody uses goes before the pages of a file that is read all the
 //! time.
+//!
+//! A page is in use if somebody read it since the kernel last looked for memory
+//! there. So the file is read once more between any two pieces of memory that
+//! the program takes, however slow the reader is beside it. The program stops
+//! while some of what nobody uses is left: after that the file has to go.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -21,6 +26,9 @@ const FILES: usize = 30_000;
 /// The file that is read all the time.
 const HOT: usize = 16 << 20;
 const PIECE: usize = 1 << 20;
+/// More than the kernel keeps free. It looks for memory only once there is
+/// less.
+const KEPT: usize = 80 << 20;
 
 fn forget() {
     must(call(Sys::sync, [0; 0]), "sync");
@@ -34,18 +42,20 @@ fn read_all(file: &File) {
     }
 }
 
-/// How much memory a program can have that leaves the file that is read all the
-/// time alone, and some of the others.
-fn without_the_hot_file() -> usize {
-    let bytes = (available() - meminfo("SReclaimable") / 4) as usize * 1024;
-    bytes - HOT
-}
-
-/// Takes `bytes` of memory, and returns the longest wait for a page.
-fn take(bytes: usize) -> Duration {
+/// Takes memory for as long as `goes_on` says so, but no more than a program can
+/// have beside the file that is read all the time and some of the others: Linux
+/// keeps more of what nobody uses. Once there is little free, it asks before
+/// each piece. Returns the longest wait for a page.
+fn take(goes_on: impl Fn() -> bool) -> Duration {
     let mut longest = Duration::ZERO;
-    let memory = Region::anonymous(bytes / PAGE, MAP_PRIVATE);
-    for page in 0..bytes / PAGE {
+    let bytes = (available() - meminfo("SReclaimable") / 4) as usize * 1024;
+    let pages = (bytes - HOT) / PAGE;
+    let memory = Region::anonymous(pages, MAP_PRIVATE);
+    let unasked = (meminfo("MemFree") as usize * 1024).saturating_sub(KEPT);
+    for page in 0..pages {
+        if page * PAGE >= unasked && (page * PAGE).is_multiple_of(PIECE) && !goes_on() {
+            return longest;
+        }
         let began = Instant::now();
         memory.set(page, 1);
         longest = longest.max(began.elapsed());
@@ -70,11 +80,20 @@ fn main() {
                 rounds.fetch_add(1, Ordering::Relaxed);
             }
         });
-        while rounds.load(Ordering::Relaxed) < 3 {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let wait_for = |more: usize| {
+            let until = rounds.load(Ordering::Relaxed) + more;
+            while rounds.load(Ordering::Relaxed) < until {
+                thread::sleep(Duration::from_micros(100));
+            }
+        };
+        wait_for(3);
         let before = device::counters(disk);
-        let longest = take(without_the_hot_file());
+        let unused = meminfo("SReclaimable");
+        let longest = take(|| {
+            // The first round to end may have begun before.
+            wait_for(2);
+            meminfo("SReclaimable") > unused / 4
+        });
         let read = device::counters(disk).read_sectors - before.read_sectors;
         is_over.store(true, Ordering::Relaxed);
         (longest, read as usize * 512)
