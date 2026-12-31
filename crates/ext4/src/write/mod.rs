@@ -493,7 +493,7 @@ impl<S: BlockDevice> Filesystem<S> {
     ///
     /// Refuses with `Unsupported` what [`Filesystem::open`] refuses for a
     /// writable open (but `needs_recovery`, which it replays), and
-    /// `meta_bg`, `quota`, `project` or a filesystem without `extent`,
+    /// `quota`, `project` or a filesystem without `extent`,
     /// which this writer does not handle.
     pub fn mount(source: S, now: Time) -> Result<Self, Error> {
         // Each step is its own function so that no step's frame stays on
@@ -537,9 +537,6 @@ impl<S: BlockDevice> Filesystem<S> {
             fs.sb.ro_compat,
             Options { read_only: false },
         )?;
-        if fs.sb.first_meta_bg.is_some() {
-            return Err(Error::Unsupported("meta_bg"));
-        }
         if fs.sb.incompat & superblock::INCOMPAT_EXTENTS == 0 {
             return Err(Error::Unsupported("extent"));
         }

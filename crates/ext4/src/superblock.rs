@@ -400,27 +400,42 @@ impl Superblock {
         !self.sparse_super || sparse_has_super(group)
     }
 
-    /// The blocks of `group` that hold no data in any file: its superblock
-    /// backup, descriptors, bitmaps and inode table, and what is kept for the
-    /// descriptors to grow.
-    pub(crate) fn own_blocks(&self, group: u32) -> u64 {
+    /// The descriptor blocks that `group` holds, itself or as a backup, one
+    /// after the other behind its superblock if it has one.
+    pub(crate) fn descriptors_in(&self, group: u32) -> Range<u32> {
         let per_block = self.block_size / self.desc_size;
-        let has_super = self.has_super(u64::from(group));
-        let descriptors = match self.first_meta_bg {
-            // The first two groups and the last of those that a block describes.
-            Some(first) if group / per_block >= first => {
+        let index = group / per_block;
+        match self.first_meta_bg {
+            Some(first) if index >= first => {
+                // The first two groups and the last of those that a block
+                // describes.
                 let within = group % per_block;
-                u32::from(within < 2 || within == per_block - 1)
+                let has_one = within < 2 || within == per_block - 1;
+                index..index + u32::from(has_one)
             }
-            first if has_super => first.unwrap_or(self.groups.div_ceil(per_block)),
-            _ => 0,
+            first if self.has_super(u64::from(group)) => {
+                0..first.unwrap_or(self.groups.div_ceil(per_block))
+            }
+            _ => 0..0,
+        }
+    }
+
+    /// The blocks that `group` begins with: its superblock, its descriptors and
+    /// what is kept for them to grow.
+    pub(crate) fn head_blocks(&self, group: u32) -> u64 {
+        let has_super = self.has_super(u64::from(group));
+        let reserved = match has_super {
+            true => self.reserved_gdt_blocks,
+            false => 0,
         };
-        let reserved = if has_super {
-            self.reserved_gdt_blocks
-        } else {
-            0
-        };
-        u64::from(u32::from(has_super) + descriptors + reserved + 2) + self.inode_table_blocks()
+        let descriptors = self.descriptors_in(group).len() as u64;
+        u64::from(has_super) + descriptors + u64::from(reserved)
+    }
+
+    /// The blocks of `group` that hold no data in any file: those it begins
+    /// with, its bitmaps and its inode table.
+    pub(crate) fn own_blocks(&self, group: u32) -> u64 {
+        self.head_blocks(group) + 2 + self.inode_table_blocks()
     }
 
     /// Blocks of one group's inode table.
