@@ -163,3 +163,15 @@ fn noise_reads_the_same_in_any_pieces() {
     // Enough of it made sense.
     assert!(texts > 5_000 && lists > 1_000, "{texts} {lists}");
 }
+
+#[test]
+fn what_was_written_can_be_taken_back() {
+    let mut writer = Writer::new();
+    writer.u32(1);
+    let len = writer.len();
+    writer.opaque(b"john");
+    writer.truncate(len);
+    writer.u32(2);
+    assert_eq!(writer.written(), hex("00000001 00000002"));
+    assert_eq!(writer.finish().unwrap().bytes, hex("00000001 00000002"));
+}

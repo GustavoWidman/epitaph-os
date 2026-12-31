@@ -3,7 +3,7 @@ mod common;
 use buffer::Bytes;
 use common::hex;
 use nfs::{
-    attr::{Attribute, Attributes, Bitmap, Filesystem, Fsid, Kind, Owner, Time},
+    attr::{self, Attribute, Attributes, Bitmap, Filesystem, Fsid, Kind, Owner, Time},
     handle::{Handle, StateId},
     xdr::{Reader, Writer},
     Error, Result,
@@ -97,6 +97,68 @@ fn a_filesystem() {
     assert_eq!((filesystem.space_free, filesystem.space_total), (2, 3));
     assert_eq!(filesystem.clone_block, 4096);
     assert_eq!(filesystem.most_name, 0);
+}
+
+/// What a server writes is what a client reads, and nothing that the server
+/// does not have or was not asked for.
+#[test]
+fn a_list_is_written_as_it_is_read() {
+    let time = |seconds, nanoseconds| Time {
+        seconds,
+        nanoseconds,
+    };
+    let all = Attributes::ALL
+        .with(Attribute::RDATTR_ERROR)
+        .with(Attribute::FILEHANDLE);
+    let file = Attributes {
+        has: all,
+        kind: Kind::BlockDevice,
+        change: 1,
+        size: 2,
+        fsid: Fsid { major: 3, minor: 4 },
+        error: 5,
+        handle: Handle::new(&[6; 9]).unwrap(),
+        fileid: 7,
+        mode: 0o755,
+        links: 8,
+        owner: Owner::Number(9),
+        group: Owner::Named,
+        device: (10, 11),
+        space_used: 12,
+        accessed: time(-1, 13),
+        created: time(14, 15),
+        changed: time(16, 17),
+        modified: time(18, 19),
+        mounted_on: 20,
+    };
+    let filesystem = Filesystem {
+        has: Filesystem::LIMITS,
+        supported: Attributes::ALL,
+        exclusive: Bitmap::of(&[Attribute::MODE]),
+        has_links: true,
+        lease: 90,
+        most_file_size: 1 << 40,
+        most_name: 255,
+        most_read: 1 << 20,
+        time_step: time(0, 1),
+        ..Filesystem::default()
+    };
+    let written = |wanted: Bitmap| {
+        let mut writer = Writer::new();
+        attr::write_list(&mut writer, wanted, &file, &filesystem);
+        [Bytes::from_vec(writer.finish().unwrap().bytes)]
+    };
+    let pieces = written(all);
+    let read = Attributes::read(&mut Reader::new(&pieces)).unwrap();
+    assert_eq!(read, file);
+    let pieces = written(Filesystem::LIMITS);
+    let read = Filesystem::read(&mut Reader::new(&pieces)).unwrap();
+    assert_eq!(read, filesystem);
+    let wanted = Bitmap::of(&[Attribute::SIZE, Attribute::SPACE_FREE, Attribute(80)]);
+    assert_eq!(
+        &written(wanted)[0][..],
+        hex("00000001 00000010 00000008 00000000 00000002")
+    );
 }
 
 #[test]
