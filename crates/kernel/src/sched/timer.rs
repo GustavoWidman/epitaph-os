@@ -142,7 +142,7 @@ pub fn arm_everywhere(deadline: Instant, expiry: impl Fn() -> Arc<dyn Expiry>) {
 }
 
 impl CpuSched {
-    pub(super) fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+    fn insert_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = TimerKey {
             deadline,
@@ -162,15 +162,26 @@ pub fn cancel(key: TimerKey) -> bool {
     removed.is_some()
 }
 
-/// Runs this CPU's timers that are due at `now`.
+/// Sees to the groups that this CPU was told of, and runs its timers that are
+/// due at `now`.
 pub(super) fn run_due(now: Instant) {
     let cpu = percpu::this();
     loop {
-        let due = cpu.sched.lock().timers.pop_due(now);
-        let Some((key, expiry)) = due else {
-            return irq::time::resume();
+        let (group, due) = {
+            let mut sched = cpu.sched.lock();
+            match sched.starving.take() {
+                Some(group) => (Some(group), None),
+                None => (None, sched.timers.pop_due(now)),
+            }
         };
-        irq::time::defer();
-        expiry.expire(key);
+        if let Some(group) = group {
+            irq::time::defer();
+            group.release_all();
+        } else if let Some((key, expiry)) = due {
+            irq::time::defer();
+            expiry.expire(key);
+        } else {
+            return irq::time::resume();
+        }
     }
 }
