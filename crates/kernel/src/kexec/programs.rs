@@ -260,6 +260,7 @@ const COSTS: Costs = Costs {
     // What a list that begins has of it, and lists that may be twice as long.
     memory_frames: 4096 + 512,
     memory_frame: 16 + 8,
+    other_algorithms: ZSTD,
     // Its thread, and the opening of its file.
     loop_file: THREAD + 1024,
     target: 512,
@@ -273,6 +274,9 @@ const THREAD: u64 = (TASK_STACK_PAGES as u64 + 3) * PAGE;
 /// What each CPU has to make pages smaller: a table, and a page before and
 /// after.
 const STREAM: u64 = 24 << 10;
+/// What each has for zstd besides: tables of 40 KB, most of them in blocks that
+/// are longer.
+const ZSTD: u64 = 56 << 10;
 
 /// What each CPU has of a control group: the time that it used, its pressure
 /// and what it counts of its memory.
@@ -294,6 +298,7 @@ fn costs() -> Costs {
         ciphers: COSTS.ciphers + others * THREAD,
         // All disks in memory share them.
         memory_store: COSTS.memory_store + others * STREAM,
+        other_algorithms: COSTS.other_algorithms + others * ZSTD,
         ..COSTS
     }
 }

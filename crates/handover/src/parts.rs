@@ -102,7 +102,7 @@ pub use tmpfs::*;
 macro_rules! sections {
     ($(
         $kind:literal $section:ident $name:literal version $version:literal
-            $(with the bytes of $oldest:literal)?,
+            $(with the bytes of $oldest:literal $(and often written as $written:literal)?)?,
     )*) => {
         $(impl Section for $section {
             const KIND: u32 = $kind;
@@ -110,6 +110,13 @@ macro_rules! sections {
             const VERSION: u16 = $version;
             $(
                 const OLDEST: u16 = $oldest;
+                $(
+                    const WRITTEN: u16 = $written;
+
+                    fn version(&self) -> u16 {
+                        self.needs_version()
+                    }
+                )?
 
                 fn older(_version: u16, input: &mut Input<'_>) -> Result<Self, Why> {
                     Self::get(input)
@@ -217,7 +224,7 @@ sections! {
     82 TrackedConnections "tracked connections" version 2,
     7 File "file" version 25 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,
-    168 MemoryDisk "disk in memory" version 1,
+    168 MemoryDisk "disk in memory" version 2 with the bytes of 1 and often written as 1,
     171 MemoryFrames "frames of a disk in memory" version 1,
     157 TreeHolder "holder of a tree of mounts" version 1,
     13 Handlers "signal handlers" version 1,

@@ -1,6 +1,6 @@
 use crate::{
-    note::{check, has_setting, takes_watchdog, Accepts, Unfit, VDSO_DATA},
-    parts::{Aarch64Registers, Clock, TrackedConnections, X86Registers, READS},
+    note::{check, has_setting, reads, takes_watchdog, Accepts, Unfit, VDSO_DATA},
+    parts::{Aarch64Registers, Clock, MemoryDisk, TrackedConnections, X86Registers, READS},
     section::{Reads, Section},
 };
 
@@ -66,8 +66,9 @@ fn a_kernel_may_know_no_hardware_watchdog() {
 
 #[test]
 fn a_later_kernel_takes_them_too() {
-    // It reads this version and later ones, notes less, and knows more.
-    let mut later = note(|kind| present(kind).map(|(_, newest)| (newest, newest + 2)));
+    // It reads what is written and later versions, notes less, and knows more.
+    let written = |kind| entries().find(|section| section.kind == kind);
+    let mut later = note(|kind| written(kind).map(|own| (own.written, own.newest + 2)));
     later[4] = 12;
     later.extend([99, 0, 0, 0, 1, 0, 1, 0]);
     assert_eq!(on_both(&later), [Ok(()); 2]);
@@ -107,6 +108,20 @@ fn what_does_not_fit_has_a_name() {
     assert_eq!(first, second);
     let reads = format!("it reads clock {} to {}", writes + 1, writes + 3);
     assert_eq!(first, format!("{reads}, and this kernel writes {writes}"));
+}
+
+/// It gets programs as long as no disk has what only version 2 says.
+#[test]
+fn a_kernel_may_know_the_first_disks_in_memory_alone() {
+    let kind = MemoryDisk::KIND;
+    let first = note(|own| match own == kind {
+        true => Some((1, 1)),
+        false => present(own),
+    });
+    assert_eq!(on_both(&first), [Ok(()); 2]);
+    assert!(reads(&first, kind, 1) && !reads(&first, kind, 2));
+    assert!(reads(&note(present), kind, 2));
+    assert!(!reads(&[], kind, 1));
 }
 
 /// Rules may translate addresses before there is a connection, and a kernel that
