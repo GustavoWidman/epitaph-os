@@ -15,7 +15,7 @@ use handover::{
 };
 use net::Payload;
 
-use super::{protocol_name, Inbox, Message, State, UdpSocket, OVERHEAD};
+use super::{protocol_name, Inbox, Message, State, UdpSocket};
 use crate::{
     cgroup::PacketFilters,
     inet::{
@@ -101,6 +101,8 @@ impl UdpSocket {
             inode,
             // Nothing is on its way out.
             buffer: _,
+            // The queue says so again.
+            is_served: _,
         } = self;
         let holder = parts::Holder::udp(number);
         let waiting = inbox.record(&holder, record)?;
@@ -322,13 +324,13 @@ impl Inbox {
     /// Adds the datagrams to `record` as those of `holder`, and returns how many
     /// bytes they have.
     pub fn record(&self, holder: &parts::Holder, record: &mut Record) -> Result<u64, Errno> {
+        // The next kernel has all of them in one row.
         let Self {
-            messages,
-            // It follows from them.
-            bytes: _,
+            first: _,
+            others: _,
         } = self;
         let mut writer = Writer::new(&mut record.waiting, holder.clone());
-        for (at, message) in messages.iter().enumerate() {
+        for (at, message) in self.messages().enumerate() {
             let Message {
                 from,
                 arrival,
@@ -361,12 +363,11 @@ impl Inbox {
         let mut inbox = Self::default();
         let mut bytes = record.waiting_in(holder);
         for some in record.datagrams_in(holder) {
-            let room = inbox.messages.try_reserve(some.datagrams.len());
+            let room = inbox.others.messages.try_reserve(some.datagrams.len());
             room.map_err(|_| Why::NoMemory)?;
             for left in &some.datagrams {
                 let message = Message::arrived(left, &mut bytes)?;
-                inbox.bytes += message.data.len() + OVERHEAD;
-                inbox.messages.push_back(message);
+                inbox.others.push(message);
                 reschedule_if_needed();
             }
         }

@@ -677,7 +677,7 @@ impl RawSocket {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(match queue {
-            super::Held::Received => self.state.lock().inbox.next_len() as i32,
+            super::Held::Received => self.state.lock().inbox.next_len(true) as i32,
             super::Held::Sent => self.buffer.taken() as i32,
         })
     }
@@ -1191,7 +1191,7 @@ impl RawSocket {
             if let Some(error) = state.errors.pending.take() {
                 return Some(Err(error));
             }
-            let message = state.inbox.take(flags.peek, 0)?;
+            let message = state.inbox.take(flags.peek, 0, true)?;
             let state = &mut *state;
             state
                 .options
@@ -1411,7 +1411,7 @@ impl FileOps for RawSocket {
                 Ok(0)
             }
             Ioctl::FIONREAD => {
-                let next = self.state.lock().inbox.next_len();
+                let next = self.state.lock().inbox.next_len(true);
                 uaccess::write(arg, &(next as i32))?;
                 Ok(0)
             }

@@ -13,6 +13,7 @@
 
 pub mod record;
 pub mod tunnel;
+pub mod turns;
 
 use alloc::{
     collections::VecDeque,
@@ -24,6 +25,7 @@ use core::{
     ffi::CStr,
     mem,
     net::{IpAddr, SocketAddr},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -32,6 +34,7 @@ use buffer::Buffer;
 use net::{
     charge, gso,
     ip::{self, Datagram, Route},
+    run::Run,
     wire::{ethernet::ethertype, udp, Malformed},
     Bytes, Payload,
 };
@@ -81,63 +84,125 @@ pub struct Message {
     pub data: Payload,
 }
 
+impl Message {
+    /// The datagrams that it is.
+    fn run(&self) -> Run {
+        let segment = self.arrival.segment.map(usize::from);
+        Run::of(self.data.len(), segment)
+    }
+}
+
+/// Datagrams in the order in which they came.
+#[derive(Default)]
+struct Row {
+    messages: VecDeque<Message>,
+    /// What they hold against the limit of who receives them.
+    bytes: usize,
+}
+
+impl Row {
+    fn push(&mut self, message: Message) {
+        self.bytes += message.data.len() + OVERHEAD;
+        self.messages.push_back(message);
+    }
+
+    fn pop(&mut self) -> Option<Message> {
+        let message = self.messages.pop_front()?;
+        self.bytes -= message.data.len() + OVERHEAD;
+        Some(message)
+    }
+
+    /// Takes the first `len` bytes of the message at the front, which has more.
+    fn split(&mut self, len: usize) -> Option<Message> {
+        let front = self.messages.front_mut()?;
+        let data = front.data.part(0..len);
+        front.data.advance(len);
+        self.bytes -= len;
+        Some(Message { data, ..*front })
+    }
+}
+
 /// Datagrams waiting to be read, within a byte limit.
 #[derive(Default)]
 pub struct Inbox {
-    messages: VecDeque<Message>,
-    bytes: usize,
+    /// Those that a queue of a native program took and had no room for. They
+    /// are before all others.
+    first: Row,
+    others: Row,
 }
 
 impl Inbox {
     /// Queues `message` unless that passes `limit`; false when dropped.
     pub fn push(&mut self, message: Message, limit: usize) -> bool {
         let cost = message.data.len() + OVERHEAD;
-        if self.bytes + cost > limit && !self.messages.is_empty() {
+        if self.held() + cost > limit && !self.is_empty() {
             return false;
         }
-        self.bytes += cost;
-        self.messages.push_back(message);
+        self.others.push(message);
         true
     }
 
+    fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.first.messages.iter().chain(&self.others.messages)
+    }
+
     /// The next datagram, or with `peek` a look at the one that the byte
-    /// `offset` of the queue is in, from that byte on.
-    pub fn take(&mut self, peek: bool, mut offset: usize) -> Option<Message> {
-        if peek {
-            for message in &self.messages {
-                if offset == 0 || offset < message.data.len() {
-                    let mut data = message.data.clone();
-                    data.advance(offset);
-                    return Some(Message { data, ..*message });
-                }
-                offset -= message.data.len();
+    /// `offset` of the queue is in, from that byte on. Several that came as one
+    /// are one here too if they are to stay `together`.
+    pub fn take(&mut self, peek: bool, mut offset: usize, together: bool) -> Option<Message> {
+        let mut message = if peek {
+            let message = self.messages().find(|message| {
+                let len = message.data.len();
+                let is_in = offset == 0 || offset < len;
+                offset -= if is_in { 0 } else { len };
+                is_in
+            })?;
+            let mut data = message.data.clone();
+            data.advance(offset);
+            if !together {
+                let each = message.run().each.max(1);
+                data.truncate(each - offset % each);
             }
-            return None;
+            Message { data, ..*message }
+        } else {
+            let row = match self.first.messages.is_empty() {
+                true => &mut self.others,
+                false => &mut self.first,
+            };
+            let run = row.messages.front()?.run();
+            match run.count > 1 && !together {
+                true => row.split(run.each)?,
+                false => row.pop()?,
+            }
+        };
+        if !together {
+            message.arrival.segment = None;
         }
-        let message = self.messages.pop_front()?;
-        self.bytes -= message.data.len() + OVERHEAD;
         Some(message)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+        self.first.messages.is_empty() && self.others.messages.is_empty()
     }
 
-    /// The length of the next datagram, for `FIONREAD`.
-    pub fn next_len(&self) -> usize {
-        self.messages
-            .front()
-            .map_or(0, |message| message.data.len())
+    /// The length of the next datagram, for `FIONREAD`, or of all that came as
+    /// one with it if they stay `together`.
+    pub fn next_len(&self, together: bool) -> usize {
+        let next = self.messages().next();
+        next.map_or(0, |message| match together {
+            true => message.data.len(),
+            false => message.run().each,
+        })
     }
 
     /// What the queue holds against its limit.
     pub fn held(&self) -> usize {
-        self.bytes
+        self.first.bytes + self.others.bytes
     }
 
     /// The bytes queued, as `/proc/net/udp` counts them.
     pub fn queued(&self) -> usize {
-        self.messages.iter().map(|message| message.data.len()).sum()
+        self.messages().map(|message| message.data.len()).sum()
     }
 }
 
@@ -302,6 +367,8 @@ pub struct UdpSocket {
     head: Arc<Head>,
     inode: OwnedInode,
     buffer: SendBuffer,
+    /// A queue of a native program has it.
+    is_served: AtomicBool,
 }
 
 fn protocol_name(family: Family) -> &'static CStr {
@@ -339,7 +406,7 @@ impl UdpSocket {
     pub fn queued(&self, queue: super::Held) -> i32 {
         let state = self.state.lock();
         let bytes = match queue {
-            super::Held::Received => state.inbox.next_len(),
+            super::Held::Received => state.inbox.next_len(state.batches),
             super::Held::Sent => {
                 let pending = state.pending.as_ref().map_or(0, |packet| packet.data.len());
                 pending + self.buffer.taken()
@@ -418,6 +485,7 @@ impl UdpSocket {
             inode,
             buffer: SendBuffer::new(&head),
             head,
+            is_served: AtomicBool::new(false),
         }
     }
 
@@ -1034,7 +1102,8 @@ impl UdpSocket {
                 return Some(Err(error));
             }
             let offset = state.options.peek_start(flags.peek);
-            if let Some(message) = state.inbox.take(flags.peek, offset) {
+            let together = state.batches;
+            if let Some(message) = state.inbox.take(flags.peek, offset, together) {
                 let state = &mut *state;
                 let length = message.data.len();
                 let read = if flags.peek { length.min(max) } else { length };
@@ -1100,10 +1169,11 @@ impl UdpSocket {
             message.data.truncate(keep.saturating_sub(udp::HEADER));
             message.arrival.at = state.options.stamps.now();
             message.arrival.drops = state.drops as u32;
+            let count = message.run().count;
             let wanted = keep != 0 && !state.read_shut;
             let queued = wanted && state.inbox.push(message, limit);
             if !queued {
-                state.drops += 1;
+                state.drops += count as u64;
                 let stats = &self.net.inet.stats;
                 let v6 = datagram.dst.is_ipv6();
                 stats.count(v6, Stat::UdpInErrors);
@@ -1365,7 +1435,7 @@ pub fn input(
             return tunnel.receive(message);
         }
         match segment {
-            Some(size) if !socket.takes_batches() => {
+            Some(size) if !socket.is_served() && !socket.takes_batches() => {
                 let segments = gso::segment(&datagram.packet, size.into());
                 for packet in segments.unwrap_or_default() {
                     let Ok(one) = ip::parse(packet) else { return };
