@@ -8,10 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use epitaph::{Event, Names, Op, Queue};
+use epitaph::{Event, Label, Names, Op, Queue};
 
 use crate::{
-    identity::must,
+    identity::{expect, must},
     net::{get_opt, set_opt, TcpInfo, IPPROTO_TCP, SOL_SOCKET, SO_LINGER, TCP_CLOSE, TCP_INFO},
     networks::eventually,
     pty::{self, FIONREAD},
@@ -24,6 +24,8 @@ pub const NO_CALL: i32 = 38;
 pub struct Turns {
     pub queue: Queue,
     pub ops: Vec<Op>,
+    /// What the ops send that is made for them.
+    made: Vec<Vec<u8>>,
     events: VecDeque<Event>,
 }
 
@@ -34,6 +36,7 @@ impl Turns {
             Ok(queue) => Turns {
                 queue,
                 ops: Vec::new(),
+                made: Vec::new(),
                 events: VecDeque::new(),
             },
             Err(epitaph::Error(NO_CALL)) if !is_epitaph() => crate::skip("only Epitaph has queues"),
@@ -51,6 +54,7 @@ impl Turns {
             // SAFETY: what the ops name is the caller's until they are done.
             let count = unsafe { self.queue.turn(&self.ops, &mut events, Some(left)) };
             self.ops.clear();
+            self.made.clear();
             self.events.extend(&events[..must(count, "a turn")]);
             // The start of another kernel ends a turn before its time.
             left = until.saturating_duration_since(Instant::now());
@@ -92,11 +96,56 @@ impl Turns {
                 .turn(&self.ops, &mut events, Some(Duration::ZERO))
         };
         self.ops.clear();
+        self.made.clear();
         self.events.extend(&events[..must(count, "a turn")]);
     }
 
     pub fn attach(&self, socket: &impl AsRawFd) -> u32 {
         must(self.queue.attach(socket.as_raw_fd()), "attach")
+    }
+
+    pub fn attach_datagrams(&self, socket: &impl AsRawFd) -> u32 {
+        let handle = self.queue.attach_datagrams(socket.as_raw_fd());
+        must(handle, "attach a socket of datagrams")
+    }
+
+    /// The label of the run that `event` tells of.
+    pub fn label(&self, event: &Event) -> Label {
+        expect(event.kind, epitaph::RUN, "a run");
+        // SAFETY: as for `lent`.
+        *unsafe { self.queue.label(event) }
+    }
+
+    /// Sends `data`, which is one run with this `label`.
+    pub fn send_run(&mut self, handle: u32, label: &Label, data: &[u8]) {
+        self.send_labeled(handle, label, data, Op::default());
+    }
+
+    /// Sends what `event` lent on to `handle`, as a run with this `label`.
+    pub fn give_run(&mut self, handle: u32, label: &Label, event: &Event) {
+        let lent = Op {
+            code: epitaph::GIVES,
+            lent: self.queue.address(event) + size_of::<Label>() as u64,
+            lent_len: event.len,
+            from: event.handle,
+            credit: event.credit(),
+            ..Op::default()
+        };
+        self.send_labeled(handle, label, &[], lent);
+    }
+
+    fn send_labeled(&mut self, handle: u32, label: &Label, data: &[u8], lent: Op) {
+        // SAFETY: a label is integers without padding.
+        let label: [u8; size_of::<Label>()] = unsafe { std::mem::transmute(*label) };
+        let made = [&label, data].concat();
+        self.ops.push(Op {
+            code: epitaph::SEND | epitaph::LABELED | lent.code,
+            handle,
+            data: made.as_ptr() as u64,
+            data_len: made.len() as u32,
+            ..lent
+        });
+        self.made.push(made);
     }
 
     /// What `event` lends.
@@ -140,7 +189,7 @@ impl Turns {
             code: epitaph::RELEASE,
             lent: self.queue.address(event),
             from: event.handle,
-            credit: event.len,
+            credit: event.credit(),
             ..Op::default()
         });
     }
