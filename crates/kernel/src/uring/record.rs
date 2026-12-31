@@ -15,14 +15,12 @@ use handover::{
 use uring::setup::Layout;
 use vfs::{FileOps, OpenFile};
 
-use super::{
-    completion::Completions, memory::Area, submit::Submissions, Ring, RingFile, Room, User,
-};
+use super::{completion::Completions, submit::Submissions, Ring, RingFile, Room, User};
 use crate::{
     exec::HOST_PERSONALITY,
     kexec::{memory::push, programs::refused},
     mm::{
-        user::{KernelPages, MemoryObject},
+        user::{Area, KernelPages, MemoryObject},
         PAGE_SIZE,
     },
     process::{leave::shared::Shared, signal::Timeouts, work, Thread},

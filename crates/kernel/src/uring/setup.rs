@@ -13,14 +13,13 @@ use vfs::OpenFile;
 
 use super::{
     completion::Completions,
-    memory::Area,
     poller::{self, Poller},
     register::register_ring,
     resources::Table,
     Left, Result, Ring, RingFile, Room, Stock, User,
 };
 use crate::{
-    mm::user::KernelPages,
+    mm::user::{Area, KernelPages},
     percpu::{self, CpuSet, MAX_CPUS},
     poll::Head,
     process::{self, capable, cred, current},

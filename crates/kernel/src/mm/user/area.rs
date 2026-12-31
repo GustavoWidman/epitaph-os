@@ -1,5 +1,5 @@
-//! Memory that a program and the kernel share: the rings, their entries and
-//! the rings of provided buffers.
+//! Memory that a program and the kernel share: the rings of an `io_uring`,
+//! their entries and the rings of provided buffers.
 //!
 //! The kernel reaches it through its own mapping, so it neither faults nor
 //! sleeps there, and may touch it under a lock and from an interrupt handler.
@@ -11,13 +11,14 @@ use core::sync::atomic::{AtomicU16, AtomicU32};
 
 use abi::{Errno, Pod};
 
+use super::KernelPages;
 use crate::{
-    mm::{user::KernelPages, VirtAddr, PAGE_SIZE},
+    mm::{VirtAddr, PAGE_SIZE},
     process::current,
     uaccess,
 };
 
-pub(super) struct Area(Arc<KernelPages>);
+pub struct Area(Arc<KernelPages>);
 
 impl Area {
     /// `pages` zeroed pages.

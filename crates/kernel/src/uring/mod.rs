@@ -26,7 +26,6 @@
 mod buffers;
 mod cancel;
 mod completion;
-mod memory;
 mod ops;
 mod poller;
 pub mod record;
@@ -61,7 +60,6 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 use self::{
     buffers::Group,
     completion::Completions,
-    memory::Area,
     poller::Poller,
     register::Announcer,
     request::Pending,
@@ -76,7 +74,7 @@ pub use self::{
     submit::io_uring_enter,
 };
 use crate::{
-    mm,
+    mm::{self, user::Area},
     poll::Head,
     process::{
         capable, current, with_cred,

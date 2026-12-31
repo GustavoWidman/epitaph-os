@@ -6,8 +6,8 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use abi::{uring::*, Errno, Iovec};
 use uring::buffers::{completion_flags, Queue, TAIL};
 
-use super::{memory::Area, Result, Ring, Room, User};
-use crate::{sync::IrqSpinLock, uaccess};
+use super::{Result, Ring, Room, User};
+use crate::{mm::user::Area, sync::IrqSpinLock, uaccess};
 
 /// The most buffers in a group without a ring of its own.
 const MOST: usize = 1 << 16;
