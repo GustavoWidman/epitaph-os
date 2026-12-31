@@ -79,7 +79,7 @@ impl Limit {
 }
 
 /// The decimal number that `text` begins with.
-fn leading(text: &str) -> Result<u64> {
+pub(crate) fn leading(text: &str) -> Result<u64> {
     let end = text.find(|c: char| !c.is_ascii_digit());
     let digits = &text[..end.unwrap_or(text.len())];
     digits.parse().map_err(|_| Errno::EINVAL)

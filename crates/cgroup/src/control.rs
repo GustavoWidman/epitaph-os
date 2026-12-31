@@ -9,6 +9,7 @@ use super::{
     cpu::Settings,
     cpuset::Cpuset,
     file::File,
+    io,
     memory::{self, Memory},
     Group, Id, Pids, Result, Tree, ROOT,
 };
@@ -23,12 +24,14 @@ impl Controllers {
     pub const MEMORY: Controllers = Controllers(2);
     pub const PIDS: Controllers = Controllers(4);
     pub const CPUSET: Controllers = Controllers(8);
+    pub const IO: Controllers = Controllers(16);
     /// How many there are.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
     /// Each with its name, in the order Linux lists them.
     const NAMED: [(Controllers, &'static str); Controllers::COUNT] = [
         (Controllers::CPUSET, "cpuset"),
         (Controllers::CPU, "cpu"),
+        (Controllers::IO, "io"),
         (Controllers::MEMORY, "memory"),
         (Controllers::PIDS, "pids"),
     ];
@@ -123,6 +126,19 @@ impl<T: Clone> Tree<T> {
     /// What group `id` may use of memory.
     pub fn memory(&self, id: Id) -> memory::Settings {
         self.group(id).memory.settings
+    }
+
+    /// The weights that `io.weight` of group `id` gives disks.
+    pub fn io_weights(&self, id: Id) -> &io::Weights {
+        &self.group(id).io
+    }
+
+    /// Drops the weights for `disk`, which is gone: another one may get its
+    /// number.
+    pub fn forget_disk(&mut self, disk: io::Disk) {
+        for group in self.groups.values_mut() {
+            group.io.forget(disk);
+        }
     }
 
     /// The root has no memory.events file, but its totals include every
@@ -277,6 +293,9 @@ impl<T: Clone> Tree<T> {
             }
             if changed.contains(Controllers::MEMORY) {
                 group.memory = Memory::new();
+            }
+            if changed.contains(Controllers::IO) {
+                group.io = io::Weights::NEW;
             }
             if changed.contains(Controllers::CPUSET) {
                 group.cpuset = Cpuset::with(group.cpuset.effective());

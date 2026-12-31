@@ -4,6 +4,7 @@ use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     fmt::Write,
     iter::successors,
+    mem,
     ops::Deref,
     sync::atomic::{
         AtomicBool, AtomicU64,
@@ -11,8 +12,13 @@ use core::{
     },
 };
 
-use super::{BlockDevice, Completion, Op, PAGE_SECTORS};
-use crate::{percpu, sync::IrqSpinLock, time};
+use ::cgroup::{
+    io::{Counts, Full, Room, Table},
+    Id,
+};
+
+use super::{BlockDevice, Completion, Op, PAGE_SECTORS, SECTOR_SIZE};
+use crate::{cgroup::ROOT, mm, percpu, sync::IrqSpinLock, time};
 
 /// The sectors that one CPU sent for reads and for writes, including those of
 /// a loop device after detach. Discards, cache flushes and write-zeroes carry
@@ -50,6 +56,9 @@ struct Part {
     writes: Operations,
     discards: Operations,
     flushes: Operations,
+    /// What each control group sent from this CPU to the whole disk. No other
+    /// CPU takes the lock but to read, and when a group goes.
+    groups: IrqSpinLock<Table>,
 }
 
 impl Part {
@@ -152,6 +161,8 @@ impl IoStats {
             for count in [&part.sent[0], &part.sent[1], &part.busy] {
                 count.store(0, Relaxed);
             }
+            let table = mem::take(&mut *part.groups.lock());
+            drop(table);
         }
         for count in [&self.stamp, &self.starts, &self.starting] {
             count.store(0, Relaxed);
@@ -165,6 +176,74 @@ impl IoStats {
 
     fn sum(&self, count: impl Fn(&Part) -> u64) -> u64 {
         self.parts.iter().map(count).fold(0, u64::wrapping_add)
+    }
+
+    /// Counts what `group` `sent` to the disk. The first request of a group from
+    /// a CPU needs memory for its line, and goes uncounted if there is none to
+    /// spare. Where interrupts are off, nobody reclaims any for it.
+    pub(super) fn count(&self, group: Id, sent: Counts) {
+        let groups = &self.part().groups;
+        let Err(Full(places)) = groups.lock().add(group, sent) else {
+            return;
+        };
+        let Some(memory) = mm::room_if_spare(places) else {
+            return;
+        };
+        let room = Room::of(memory);
+        let mut table = groups.lock();
+        let left = table.grow(room);
+        // If others took all of it meanwhile, this one is not counted either.
+        let _ = table.add(group, sent);
+        drop(table);
+        drop(left);
+    }
+
+    /// What `groups`, which are in order, sent to the disk.
+    pub fn sent_by(&self, groups: &[Id]) -> Counts {
+        let mut sum = Counts::default();
+        for part in &self.parts {
+            sum.add(part.groups.lock().sum(groups));
+        }
+        sum
+    }
+
+    /// Gives what `group` sent to `above`, unless that is the root, whose sums
+    /// are those of the disk.
+    pub fn fold(&self, group: Id, above: Id) {
+        for part in &self.parts {
+            let mut table = part.groups.lock();
+            match above {
+                ROOT => drop(table.take(group)),
+                above => table.fold(group, above),
+            }
+        }
+    }
+
+    /// For how many groups the CPU that has the most of them has a line.
+    pub fn most_groups(&self) -> usize {
+        let lines = self.parts.iter().map(|part| part.groups.lock().len());
+        lines.max().unwrap_or(0)
+    }
+
+    /// Drops the lines of all groups but those that `are_there`, in their order.
+    /// A request may still make one for a group that goes at that moment.
+    pub fn keep_groups(&self, are_there: &[Id]) {
+        for part in &self.parts {
+            let mut table = part.groups.lock();
+            table.forget(|group| are_there.binary_search(&group).is_err());
+        }
+    }
+
+    /// What the disk completed for all that sent to it.
+    pub fn done(&self) -> Counts {
+        let kinds = [Op::Read, Op::Write, Op::Discard];
+        let total = |count: fn(&Operations) -> &AtomicU64| {
+            kinds.map(|op| self.sum(|part| count(part.operations(op)).load(Relaxed)))
+        };
+        Counts {
+            bytes: total(|of| &of.sectors).map(|sectors| sectors * SECTOR_SIZE),
+            requests: total(|of| &of.completed),
+        }
     }
 
     /// How many requests the disk is done with, whatever came of them.

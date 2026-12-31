@@ -6,7 +6,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::Errno;
 
 use super::{Mm, Process, Thread};
-use crate::sched::{self, Split, Switches, Task};
+use crate::{
+    cgroup::Id,
+    sched::{self, Split, Switches, Task},
+};
 
 /// What a process, or several, used.
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,6 +136,14 @@ pub fn count_disk_read(bytes: u64) {
             thread.io.disk_read.fetch_add(bytes, Ordering::Relaxed);
         }
     });
+}
+
+/// The control group that a request of the calling thread counts for, or 0.
+pub fn io_group() -> Id {
+    sched::with_current(|task| {
+        let thread = task.user();
+        thread.map_or(0, |thread| thread.process.membership().io_group())
+    })
 }
 
 /// Charge the writer when it creates the work, before a flusher takes it.

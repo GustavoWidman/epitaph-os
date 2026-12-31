@@ -8,7 +8,7 @@ use abi::Errno;
 
 use super::{
     control::Controllers,
-    memory,
+    io, memory,
     number::{int, integer, trimmed},
     Id, Result, Tree, PIDS_MAX, ROOT,
 };
@@ -63,12 +63,15 @@ pub enum File {
     PidsEventsLocal,
     PidsMax,
     PidsPeak,
+    IoStat,
+    IoWeight,
 }
 
 impl File {
-    /// Each with its name, by which they are in order, and its permission
-    /// bits.
-    const NAMED: [(File, &'static str, u32); 46] = [
+    /// Each with its name and its permission bits. Programs know a file by a
+    /// number that follows from its place here, also under the next kernel, so
+    /// a new one comes last.
+    const NAMED: [(File, &'static str, u32); 48] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -119,6 +122,8 @@ impl File {
         (File::PidsEventsLocal, "pids.events.local", 0o444),
         (File::PidsMax, "pids.max", 0o644),
         (File::PidsPeak, "pids.peak", 0o444),
+        (File::IoStat, "io.stat", 0o444),
+        (File::IoWeight, "io.weight", 0o644),
     ];
 
     pub fn all() -> impl Iterator<Item = File> {
@@ -171,6 +176,7 @@ impl File {
             | File::PidsEventsLocal
             | File::PidsMax
             | File::PidsPeak => Controllers::PIDS,
+            File::IoStat | File::IoWeight => Controllers::IO,
             _ => Controllers::NONE,
         }
     }
@@ -193,7 +199,7 @@ impl File {
     fn in_root(self) -> bool {
         match self {
             File::Events | File::Freeze | File::Kill | File::Type => false,
-            File::CpusetCpusEffective | File::CpusetMemsEffective => true,
+            File::CpusetCpusEffective | File::CpusetMemsEffective | File::IoStat => true,
             _ => self.controller().is_empty(),
         }
     }
@@ -259,6 +265,7 @@ impl<T: Clone> Tree<T> {
             | File::Procs
             | File::Threads
             | File::CpuStat
+            | File::IoStat
             | File::MemoryCurrent
             | File::MemoryPeak
             | File::MemoryStat
@@ -286,6 +293,7 @@ impl<T: Clone> Tree<T> {
             File::MemoryMax => memory::line(group.memory.settings.max),
             File::MemorySwapMax => memory::line(group.memory.settings.swap_max),
             File::MemoryOomGroup => format!("{}\n", u8::from(group.memory.settings.whole)),
+            File::IoWeight => group.io.text(),
             File::PidsCurrent => format!("{}\n", group.pids.current),
             File::PidsEvents => format!("max {}\n", group.pids.events),
             File::PidsEventsLocal => format!("max {}\n", group.pids.local_events),
@@ -394,6 +402,8 @@ impl<T: Clone> Tree<T> {
                     _ => return Err(Errno::EINVAL),
                 };
             }
+            // Whether there is such a disk is for the caller to say.
+            File::IoWeight => self.group_mut(id).io.set(io::setting(text)?),
             // What it says changes for who writes to it alone.
             File::MemoryPeak | File::MemorySwapPeak => {}
             File::MemoryReclaim => return Ok(Effect::Reclaim(memory::amount(text)?)),

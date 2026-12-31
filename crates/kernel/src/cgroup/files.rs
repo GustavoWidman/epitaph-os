@@ -30,6 +30,7 @@ use vfs::{
 };
 
 use super::{
+    io,
     memory::{self, Account},
     with_tree, Doer, MOVE,
 };
@@ -614,8 +615,12 @@ impl Inode for Dir {
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
+        let still = io::hold_still();
+        let mut counted = None;
         let removed = with_tree(|tree| {
             let child = tree.child(self.id, name);
+            let has_io = |child: &Id| tree.controllers(*child).contains(Controllers::IO);
+            counted = child.as_ref().map(|child| child.id).filter(has_io);
             tree.remove(self.id, name)?;
             if let Some(child) = &child {
                 child.cpu.retire();
@@ -626,6 +631,8 @@ impl Inode for Dir {
             self.children.fetch_sub(1, Ordering::Relaxed);
             Ok::<_, Errno>(child)
         })?;
+        io::fold(counted.as_slice(), self.id);
+        drop(still);
         if let Some(child) = removed {
             if let Some(pressure) = &child.pressure {
                 pressure.remove(child.id);

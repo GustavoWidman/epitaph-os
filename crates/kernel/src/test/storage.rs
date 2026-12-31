@@ -575,7 +575,8 @@ impl Spare {
         Ok(Self { ram, entry })
     }
 
-    fn disk(name: &str, minor: u32, image: Vec<u8>) -> Result<Disks, &'static str> {
+    /// The disk `name` in memory, with 259 as the major number and this `minor`.
+    pub fn disk(name: &str, minor: u32, image: Vec<u8>) -> Result<Disks, &'static str> {
         let (mut device, ram) = ram_device(image, 8);
         let own = Arc::get_mut(&mut device).ok_or("somebody else has the device")?;
         (own.name, own.dev) = (name.into(), Dev::new(259, minor));
@@ -613,7 +614,7 @@ impl Drop for Spare {
     }
 }
 
-type Disks = (Arc<BlockDevice>, Arc<RamDisk>);
+pub(super) type Disks = (Arc<BlockDevice>, Arc<RamDisk>);
 
 /// An area that is on is in nobody's way while its disk has the header that
 /// `swapon` found there, and no other disk has the same.

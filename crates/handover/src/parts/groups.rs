@@ -225,6 +225,7 @@ bits! {
         MEMORY = 1 << 1,
         PIDS = 1 << 2,
         CPUSET = 1 << 3,
+        IO = 1 << 4,
     }
 }
 
