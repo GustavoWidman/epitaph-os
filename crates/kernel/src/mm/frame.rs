@@ -799,10 +799,10 @@ fn may_wait() -> bool {
 /// How many reclaims that do not help an allocation waits for before it fails.
 pub(super) const RECLAIM_TRIES: usize = 4;
 
-/// Like [`alloc_frames`] without reclaiming, for the heap, which holds its
-/// lock while it asks for a frame. `None` if only those are left that are not
-/// for `purpose`.
-pub(super) fn alloc_block_once(order: usize, purpose: Purpose) -> Option<PhysAddr> {
+/// Like [`alloc_frames`] without reclaiming, for what can be done without, and
+/// for the heap, which holds its lock while it asks for a frame. `None` if only
+/// those are left that are not for `purpose`.
+pub(crate) fn alloc_block_once(order: usize, purpose: Purpose) -> Option<PhysAddr> {
     match order {
         0 => alloc_frame_once(purpose),
         _ => allocate(order, purpose, FreeLists::allocate),
