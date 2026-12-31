@@ -73,6 +73,8 @@ const NEW: u64 = 0x9e3_f4a3e;
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
     ("control_registers", control_registers),
+    #[cfg(target_arch = "x86_64")]
+    ("refused_microcode", refused_microcode),
     ("value_made_twice", value_made_twice),
     #[cfg(target_arch = "x86_64")]
     ("guarded_branches", guarded_branches),
@@ -300,6 +302,16 @@ fn control_registers() -> TestResult {
         })?;
     }
     join.wait(online.len())
+}
+
+/// A CPU that refuses an update of its microcode goes on without, and so does
+/// one that does not say what it runs.
+#[cfg(target_arch = "x86_64")]
+fn refused_microcode() -> TestResult {
+    check(
+        crate::arch::x86_64::microcode::outlives_refusal(),
+        "the CPU has a register that no CPU has",
+    )
 }
 
 /// A CPU that can forget the targets of branches does so between two address

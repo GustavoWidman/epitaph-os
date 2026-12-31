@@ -1,7 +1,9 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
-use super::{apic, clock, cpu, exception, kvm, machine_check, paging, random, serial, smp, X86_64};
+use super::{
+    apic, clock, cpu, exception, kvm, machine_check, microcode, paging, random, serial, smp, X86_64,
+};
 use crate::{
     acpi::{ByteRegister, Fadt, Madt},
     arch::contract::platform::{CpuStart, Platform},
@@ -37,6 +39,7 @@ impl Platform for X86_64 {
         kvm::count_stolen_time();
         machine_check::init_cpu();
         cpu::name_cpu(percpu::this().id);
+        microcode::note(percpu::this().id);
         serial::serial().enable_receive_interrupt();
         crate::syscall::vsyscall::init();
     }
@@ -49,6 +52,7 @@ impl Platform for X86_64 {
         kvm::count_stolen_time();
         machine_check::init_cpu();
         cpu::name_cpu(percpu::this().id);
+        microcode::note(percpu::this().id);
     }
 
     /// The x2APIC ID from CPUID leaf 0xb when the CPU has the leaf, else

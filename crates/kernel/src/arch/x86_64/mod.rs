@@ -23,6 +23,7 @@ pub mod kexec;
 mod kvm;
 pub(crate) mod leaks;
 mod machine_check;
+pub(crate) mod microcode;
 pub(crate) mod nmi;
 mod paging;
 mod platform;

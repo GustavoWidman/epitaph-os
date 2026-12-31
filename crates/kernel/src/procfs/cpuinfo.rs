@@ -8,7 +8,10 @@ use crate::percpu;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn show(out: &mut Lines) {
+    use alloc::format;
     use core::arch::x86_64::__cpuid;
+
+    use crate::arch::microcode;
 
     let leaf0 = __cpuid(0);
     let mut vendor = [0u8; 12];
@@ -46,6 +49,10 @@ pub(super) fn show(out: &mut Lines) {
     let count = cpus.len();
     for cpu in cpus.iter().filter_map(percpu::get) {
         let id = cpu.id;
+        let microcode = match microcode::revision_of(id) {
+            0 => String::new(),
+            revision => format!("microcode\t: {revision:#x}\n"),
+        };
         let _ = write!(
             out,
             "processor\t: {id}\n\
@@ -54,6 +61,7 @@ pub(super) fn show(out: &mut Lines) {
              model\t\t: {model}\n\
              model name\t: {brand}\n\
              stepping\t: {stepping}\n\
+             {microcode}\
              physical id\t: 0\n\
              siblings\t: {count}\n\
              core id\t\t: {id}\n\

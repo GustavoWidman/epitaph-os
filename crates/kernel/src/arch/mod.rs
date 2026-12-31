@@ -41,7 +41,7 @@ pub type Breakpoints = <CurrentArch as Debug>::Breakpoints;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use aarch64::firmware;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x86_64::firmware;
+pub(crate) use x86_64::{firmware, microcode};
 
 /// Whether every CPU that is up has instructions for CRC-32C: the CRC32
 /// extension on AArch64, SSE 4.2 on x86-64.

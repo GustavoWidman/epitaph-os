@@ -21,6 +21,7 @@ use spin::Once;
 use super::{
     control::IA32_EFER,
     cpu::{identity, read_msr, write_msr},
+    microcode,
 };
 use crate::{arch::BranchGuesses, cmdline, syscall};
 
@@ -29,8 +30,6 @@ pub(super) const IA32_PRED_CMD: u32 = 0x49;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 const IA32_MCU_OPT_CTRL: u32 = 0x123;
 const DE_CFG: u32 = 0xc001_1029;
-/// AMD's, which has the revision of the microcode in the lower half.
-const PATCH_LEVEL: u32 = 0x8b;
 
 /// What the first CPU is, and what was set on it.
 static FIRST: Once<(Facts, Registers)> = Once::new();
@@ -73,7 +72,7 @@ fn facts() -> Facts {
         // The threads of a core, and those of an AMD core by its own leaf.
         has_threads: leaf(0xb, 0).ebx & 0xffff > 1 || leaf(0x8000_001e, 0).ebx >> 8 & 0xff != 0,
         microcode: match cpu.is_zen2() {
-            true => read_msr(PATCH_LEVEL) as u32,
+            true => microcode::revision(),
             false => 0,
         },
         capabilities,
