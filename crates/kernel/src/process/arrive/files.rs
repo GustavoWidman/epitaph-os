@@ -867,10 +867,14 @@ impl Behind {
             icmp::record::enter(record, &made.0)?;
             Ok(made)
         });
+        let pages_of = |memory: &_| {
+            let pages = objects.pages_of(memory);
+            pages.map_err(|_| wrong("one without its memory"))
+        };
         let packet_sockets = Numbered::of(
             &record.packet_sockets,
             |left| left.number,
-            |left| PacketSocket::arrived(left, views.net(left.net)?, record),
+            |left| PacketSocket::arrived(left, views.net(left.net)?, record, pages_of),
         );
         let packet_sockets = packet_sockets.and_then(|made| {
             packet::record::enter(record, &made.0)?;
@@ -910,10 +914,6 @@ impl Behind {
             &record.io_rings,
             |left| left.number,
             |left| {
-                let pages_of = |memory| {
-                    let pages = objects.pages_of(memory);
-                    pages.map_err(|_| wrong("one without its memory"))
-                };
                 let (memory, entries) = (pages_of(&left.shared)?, pages_of(&left.requests)?);
                 Ring::arrived(left, memory, entries)
             },

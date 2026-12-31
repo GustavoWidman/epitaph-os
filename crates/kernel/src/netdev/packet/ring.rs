@@ -14,13 +14,17 @@
 use core::{ops::Range, sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
+use handover::{
+    parts::{FrameRing, OpenBlock, RingMemory},
+    Why,
+};
 use net::{wire::ethernet::Tag, View};
 
 use super::{SOCKADDR_LL, STATUS_USER, STATUS_VLAN_VALID};
 use crate::{
     mm::{user::Area, PAGE_SIZE},
     sched::timer::{self, TimerKey},
-    time,
+    time::{self, nanos},
 };
 
 /// `TP_STATUS_LOSING`: frames were dropped since `PACKET_STATISTICS` was read.
@@ -173,6 +177,14 @@ impl Layout {
         self.block_size / self.frame_size
     }
 
+    /// How many slots or blocks there are.
+    fn places(&self) -> u32 {
+        match self.version {
+            Version::Three => self.blocks,
+            _ => self.frames,
+        }
+    }
+
     /// Where the first frame of a block of version 3 starts.
     fn first_frame(&self) -> usize {
         BLOCK_HEADER + (self.private as usize).next_multiple_of(BLOCK_ALIGNMENT)
@@ -180,7 +192,7 @@ impl Layout {
 
     /// Where the frame and the packet in it lie from the start of a slot, if
     /// that is `link` bytes of a link header before the packet.
-    fn places(&self, link: usize) -> (usize, usize) {
+    fn offsets(&self, link: usize) -> (usize, usize) {
         let header = self.version.header_len() + SOCKADDR_LL;
         let packet = (header + link.max(LINK_ROOM)).next_multiple_of(ALIGNMENT);
         let packet = packet + self.reserve as usize;
@@ -264,8 +276,9 @@ struct Open {
     last: usize,
     /// When the first and the last came.
     times: Range<Duration>,
-    /// What ends it if it does not get full.
-    timer: TimerKey,
+    /// What ends it if it does not get full. It has none until
+    /// [`Ring::go_on`].
+    timer: Option<TimerKey>,
 }
 
 pub struct Ring {
@@ -308,14 +321,6 @@ impl Ring {
         &self.layout
     }
 
-    /// How many slots or blocks there are.
-    fn places(&self) -> u32 {
-        match self.layout.version {
-            Version::Three => self.layout.blocks,
-            _ => self.layout.frames,
-        }
-    }
-
     /// Where slot or block `index` starts.
     fn start_of(&self, index: u32) -> u64 {
         let layout = &self.layout;
@@ -343,12 +348,12 @@ impl Ring {
     /// Whether the program has something to read. It does so in order, so
     /// what it got last tells.
     pub fn is_ready(&self) -> bool {
-        let last = self.next.checked_sub(1).unwrap_or(self.places() - 1);
+        let last = self.next.checked_sub(1).unwrap_or(self.layout.places() - 1);
         self.is_programs(self.start_of(last))
     }
 
     fn step(&mut self) {
-        self.next = (self.next + 1) % self.places();
+        self.next = (self.next + 1) % self.layout.places();
     }
 
     /// Puts in a frame that came at `at`. `status` has further `TP_STATUS_*`
@@ -363,7 +368,7 @@ impl Ring {
     ) -> Outcome {
         let losing = if is_losing { STATUS_LOSING } else { 0 };
         let status = STATUS_USER | frame.checksum | status;
-        let (link, packet) = self.layout.places(frame.link);
+        let (link, packet) = self.layout.offsets(frame.link);
         // The headers have 16 bits for these.
         if packet > usize::from(u16::MAX) {
             return Outcome::default();
@@ -463,7 +468,7 @@ impl Ring {
             frames: 0,
             last: first,
             times: at..at,
-            timer: arm(time::now() + timeout),
+            timer: Some(arm(time::now() + timeout)),
         });
         open.last = open.used;
         open.used += len;
@@ -491,12 +496,12 @@ impl Ring {
         let Some(open) = self.open.take() else {
             return;
         };
-        timer::cancel(open.timer);
+        open.timer.map(timer::cancel);
         let start = self.start_of(self.next);
         let first = self.layout.first_frame() as u32;
         // The last frame has none after it.
         self.area.copy_in(start + open.last as u64, &[0; 4]);
-        self.sequence += 1;
+        self.sequence = self.sequence.wrapping_add(1);
         let mut header = Header::new();
         header.word(self.layout.version.number() as u32);
         header.word(BLOCK_HEADER as u32);
@@ -515,10 +520,132 @@ impl Ring {
         self.step();
     }
 
+    /// What the next kernel goes on with, whose number for the memory is
+    /// `object`.
+    pub fn recorded(&self, object: u32) -> FrameRing {
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Ring {
+            area,
+            layout,
+            next,
+            open,
+            sequence,
+            is_frozen,
+        } = self;
+        let [block_size, blocks, frame_size, frames, timeout, private, features] = layout.words();
+        FrameRing {
+            memory: RingMemory {
+                object,
+                first_page: 0,
+                pages: area.pages().len() as u32,
+            },
+            block_size,
+            blocks,
+            frame_size,
+            frames,
+            timeout,
+            private,
+            features,
+            next: *next,
+            sequence: *sequence,
+            is_frozen: *is_frozen,
+            open: open.as_ref().map(|open| OpenBlock {
+                used: open.used as u32,
+                frames: open.frames,
+                last: open.last as u32,
+                times: [open.times.start, open.times.end].map(nanos),
+            }),
+        }
+    }
+
+    /// Whether this kernel can go on with the ring `left` of a socket with this
+    /// `version` and `reserve`: all that says where a frame goes has to lie in
+    /// its memory.
+    pub fn check(left: &FrameRing, version: u32, reserve: u32) -> Result<Layout, Why> {
+        let version = i32::try_from(version).ok().and_then(Version::of);
+        let layout = Layout {
+            version: version.ok_or(Why::Value("no such layout"))?,
+            reserve,
+            block_size: left.block_size,
+            blocks: left.blocks,
+            frame_size: left.frame_size,
+            frames: left.frames,
+            timeout: left.timeout,
+            private: left.private,
+            features: left.features,
+        };
+        if left.blocks == 0 || !layout.is_sound() {
+            return Err(Why::Value("no such layout"));
+        }
+        if layout.size() != u64::from(left.memory.pages) * PAGE_SIZE as u64 {
+            return Err(Why::Value("memory of another size"));
+        }
+        if left.next >= layout.places() {
+            return Err(Why::Value("a place that is not there"));
+        }
+        let Some(open) = &left.open else {
+            return Ok(layout);
+        };
+        let [last, used] = [open.last, open.used].map(|at| at as usize);
+        // Each frame has a header at least.
+        let most = open.used / layout.version.header_len() as u32;
+        let is_there = layout.version == Version::Three
+            && (1..=most).contains(&open.frames)
+            && last >= layout.first_frame()
+            && used <= layout.block_size as usize
+            && used.checked_sub(last) >= Some(layout.version.header_len())
+            && [last, used]
+                .iter()
+                .all(|at| at.is_multiple_of(BLOCK_ALIGNMENT));
+        match is_there {
+            true => Ok(layout),
+            false => Err(Why::Value("a block with frames that are not there")),
+        }
+    }
+
+    /// The ring `left` by the last kernel, in the memory `area`.
+    pub fn arrived(left: &FrameRing, version: u32, reserve: u32, area: Area) -> Result<Ring, Why> {
+        let layout = Ring::check(left, version, reserve)?;
+        let open = left.open.as_ref().map(|open| Open {
+            used: open.used as usize,
+            frames: open.frames,
+            last: open.last as usize,
+            times: Duration::from_nanos(open.times[0])..Duration::from_nanos(open.times[1]),
+            timer: None,
+        });
+        let mut ring = Ring {
+            area,
+            layout,
+            next: left.next,
+            open,
+            sequence: left.sequence,
+            is_frozen: left.is_frozen,
+        };
+        // Its time was up between the record and the end of the last kernel.
+        if ring.open.is_some() && ring.is_programs(ring.start_of(ring.next)) {
+            ring.open = None;
+            ring.sequence = ring.sequence.wrapping_add(1);
+            ring.step();
+        }
+        Ok(ring)
+    }
+
+    /// Has the time of a block with frames run, from its start.
+    pub fn go_on(&mut self, arm: impl Fn(time::Instant) -> TimerKey) {
+        let timeout = self.layout.timeout();
+        if let Some(open) = &mut self.open {
+            open.timer.get_or_insert_with(|| arm(time::now() + timeout));
+        }
+    }
+
     /// The timer `key` ran out. True if the program got a block for it.
     pub fn expire(&mut self, key: TimerKey, is_losing: bool) -> bool {
         // It may have been on its way when its block was full.
-        if self.open.as_ref().is_none_or(|open| open.timer != key) {
+        if self
+            .open
+            .as_ref()
+            .is_none_or(|open| open.timer != Some(key))
+        {
             return false;
         }
         let losing = if is_losing { STATUS_LOSING } else { 0 };
@@ -529,8 +656,8 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        if let Some(open) = &self.open {
-            timer::cancel(open.timer);
+        if let Some(timer) = self.open.as_ref().and_then(|open| open.timer) {
+            timer::cancel(timer);
         }
     }
 }

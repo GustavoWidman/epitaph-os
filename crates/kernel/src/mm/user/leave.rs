@@ -38,6 +38,7 @@ use crate::{
         pool::{self, Pool},
         queue::Queue,
     },
+    netdev::packet,
     process::{leave::shared::Shared, Mm},
     sched::reschedule_if_needed,
     uring, vdso,
@@ -100,8 +101,8 @@ impl<'a> Objects<'a> {
         }
     }
 
-    /// The number of a ring of `io_setup`, or of what an `io_uring` has its
-    /// memory in.
+    /// The number of a ring of `io_setup`, or of what an `io_uring` or a
+    /// packet socket has its memory in.
     pub fn ring(&self, object: &dyn MemoryObject) -> Option<u32> {
         self.number_of(object, Sharing::Shared)
     }
@@ -295,9 +296,9 @@ fn keep_lent(pool: &Pool, lent: &[LentBlock], owner: &Owner, kept: &mut Kept) ->
 type Seen = (Arc<dyn MemoryObject>, Sharing);
 
 /// What the mappings show, the rings of `io_setup`, the memory of the
-/// `io_uring`s among `files` and the `pools`, whose programs may have unmapped
-/// them, and the vDSO that a copy for time namespaces is of. By
-/// [`MemoryObject::serial`], and many of them more than once.
+/// `io_uring`s and packet sockets among `files` and the `pools`, whose programs
+/// may have unmapped them, and the vDSO that a copy for time namespaces is of.
+/// By [`MemoryObject::serial`], and many of them more than once.
 fn mapped(
     spaces: &[Arc<Mm>],
     files: &Shared<OpenFile>,
@@ -309,7 +310,7 @@ fn mapped(
     }
     for memory in files
         .all()
-        .flat_map(|(_, file)| uring::record::memory_of(file))
+        .flat_map(|(_, file)| uring::record::memory_of(file).chain(packet::record::memory_of(file)))
     {
         push(&mut all, (memory, Sharing::Shared))?;
     }

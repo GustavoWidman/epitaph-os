@@ -5,12 +5,12 @@ use alloc::vec;
 use handover::{
     parts::{
         Attribute, BridgePort, CallFilter, CallsOf, Credentials, Descriptors, File,
-        FilterInstruction, FurtherOptions, Gone, Group, GroupFile, GroupInode, Holder, Interests,
-        Interface, KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes,
-        MemoryFilesystem, MemoryInodes, MemoryNode, Namespace, NetlinkSocket, PacketSocket, Pipe,
-        Process, RawSocket, SecretKey, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter,
-        Space, TcpSocket, Thread, TimerFd, To, TunDevice, UdpSocket, UnixSocket, WaitNow, Was,
-        WireguardDevice, INITIAL,
+        FilterInstruction, FrameRing, FurtherOptions, Gone, Group, GroupFile, GroupInode, Holder,
+        Interests, Interface, KernelFilesystem, Kind, Machine, MemoryAttribute, MemoryAttributes,
+        MemoryFilesystem, MemoryInodes, MemoryNode, Namespace, NetlinkSocket, OpenBlock,
+        PacketRing, PacketSocket, Pipe, Process, RawSocket, SecretKey, SemaphoreWait, SentDatagram,
+        SocketAttributes, SocketFilter, Space, TcpSocket, Thread, TimerFd, To, TunDevice,
+        UdpSocket, UnixSocket, WaitNow, Was, WireguardDevice, INITIAL,
     },
     section::Section,
     Bytes, Record,
@@ -188,6 +188,23 @@ const VALUES: &[Value] = &[
     (FurtherOptions::NAME, |record| {
         record.further_options[0].polling = 1 << 31
     }),
+    (PacketRing::NAME, |record| ring(record).blocks = 0),
+    (PacketRing::NAME, |record| ring(record).frames = 5),
+    (PacketRing::NAME, |record| {
+        // Fewer blocks than the memory has.
+        (ring(record).blocks, ring(record).frames) = (1, 2)
+    }),
+    (PacketRing::NAME, |record| ring(record).next = 2),
+    (PacketRing::NAME, |record| {
+        record.packet_rings[0].reserve = 1 << 16
+    }),
+    // Before the first frame, without room for a header, past the block, at no
+    // place for a frame, and with more frames than fit.
+    (PacketRing::NAME, |record| open(record, 200, 1, 48)),
+    (PacketRing::NAME, |record| open(record, 64, 1, 56)),
+    (PacketRing::NAME, |record| open(record, 4104, 1, 56)),
+    (PacketRing::NAME, |record| open(record, 200, 1, 60)),
+    (PacketRing::NAME, |record| open(record, 200, 5, 56)),
     (Interface::NAME, |record| {
         record.interfaces[0].name = text("a/b")
     }),
@@ -254,6 +271,23 @@ fn nameless() -> Attribute {
 fn named<'a>(record: &'a mut Record, name: &str) -> &'a mut Interface {
     let mut all = record.interfaces.iter_mut();
     all.find(|own| own.name == text(name)).expect("it is there")
+}
+
+/// The ring of a packet socket, whose blocks have their first frame at byte 56.
+fn ring(record: &mut Record) -> &mut FrameRing {
+    let own = record.packet_rings[0].ring.as_mut();
+    own.expect("one with a ring")
+}
+
+/// Says of its next block that `frames` use it up to `used`, the last from
+/// `last` on.
+fn open(record: &mut Record, used: u32, frames: u32, last: u32) {
+    ring(record).open = Some(OpenBlock {
+        used,
+        frames,
+        last,
+        times: [0; 2],
+    });
 }
 
 fn set_options(record: &mut Record, kind: &str, options: &str) {

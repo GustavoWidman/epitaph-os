@@ -569,6 +569,10 @@ fn by_use(mut record: Box<Record>) -> Box<Record> {
             memory.object = place_of(memory.object);
         }
     }
+    let rings = record.packet_rings.iter_mut();
+    for ring in rings.filter_map(|own| own.ring.as_mut()) {
+        ring.memory.object = place_of(ring.memory.object);
+    }
     for object in &mut record.objects {
         object.number = place_of(object.number);
         if let Contents::VdsoInTime(vdso) = &mut object.contents {
