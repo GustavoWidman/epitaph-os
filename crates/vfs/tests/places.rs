@@ -4,8 +4,11 @@
 mod common;
 mod record;
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use abi::{OpenFlags, Seals};
 use common::*;
@@ -20,7 +23,7 @@ use record::empty_record;
 use vfs::notify::Identity;
 use vfs::places::{
     self, rule_in_the_way, Arrived, Files, Gone, Known, Leaving, LookAhead, Mounts, Trees,
-    NO_FILESYSTEM,
+    WithTree, NO_FILESYSTEM,
 };
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
@@ -820,7 +823,11 @@ struct Machine {
     is_silent: AtomicBool,
     has_removed: AtomicBool,
     looked: Mutex<Vec<Vec<u8>>>,
+    /// Runs during the next look at a name.
+    during: Mutex<Option<During>>,
 }
+
+type During = Box<dyn FnOnce() + Send>;
 
 /// The directory 1 has the directory 2, and that the files 3 and 4.
 struct Remote {
@@ -871,6 +878,10 @@ impl Inode for Remote {
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         assert!(!self.at.is_silent.load(Relaxed), "nobody answers");
         self.at.looked.lock().unwrap().push(name.to_vec());
+        let during = self.at.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         match (self.number, name) {
             (1, b"d") => Ok(self.file(2)),
             (2, b"kept") => Ok(self.file(3)),
@@ -1141,31 +1152,94 @@ fn names_are_looked_up_once_ahead_of_a_record() {
     mounts.mount(&kernel.at("/b"), above, flags).unwrap();
     let on_it = kernel.world.tmpfs(7);
     mounts.mount(&kernel.at("/a/d"), on_it, flags).unwrap();
-    let kept = kernel.at("/b/d/kept");
+    let (kept, other) = (kernel.at("/b/d/kept"), kernel.at("/a/d"));
     let looked = || std::mem::take(&mut *machine.looked.lock().unwrap());
     looked();
 
     let is_on_disk = |filesystem: &Arc<dyn FileSystem>| filesystem.name() == "remote";
     let mut ahead = LookAhead::new(&is_on_disk);
-    ahead.path(&kept).unwrap();
+    assert!(ahead.note(&kept));
+    ahead.look().unwrap();
     // What its layer shows, and not the file itself.
     assert_eq!(looked(), [b"d"]);
     assert_eq!(ahead.names(), 1);
-    ahead.tree(mounts).unwrap();
+    let tree: &WithTree<'_> = &|look| look(mounts);
+    ahead.tree(tree).unwrap();
     assert_eq!(looked(), [b""; 0]);
 
     let mut ahead = LookAhead::new(&is_on_disk);
-    ahead.tree(mounts).unwrap();
+    ahead.tree(tree).unwrap();
     // The place of the third mount, which the layer shows as well.
     assert_eq!(looked(), [b"d"]);
 
     let all = |_: &Arc<dyn FileSystem>| true;
     let mut ahead = LookAhead::new(&all);
-    assert!(!ahead.has(&kept));
-    ahead.path(&kept).unwrap();
-    assert!(ahead.has(&kept));
-    ahead.path(&kept).unwrap();
+    assert!(ahead.note(&kept));
+    assert!(!ahead.note(&other), "one is noted already");
+    ahead.look().unwrap();
     assert_eq!(looked(), [&b"kept"[..], b"d", b"d"]);
+    assert!(!ahead.note(&kept), "it had its turn");
+    assert!(!ahead.note(&kernel.internal), "its mount is in no tree");
+    ahead.look().unwrap();
+    assert_eq!(looked(), [b""; 0]);
+}
+
+/// Programs run while names are looked up. A file that nobody has any more is
+/// gone at once, and the mount that it was on can be unmounted, which waits for
+/// the look.
+#[test]
+fn a_look_ahead_of_a_record_holds_nothing_of_a_program() {
+    let kernel = Kernel::new();
+    kernel.directories(&["/a"]);
+    let machine = Arc::new(Machine::default());
+    let at = machine.clone();
+    let mounts = kernel.world.mounts.clone();
+    let remote = Arc::new(Remote { at, number: 1 });
+    mounts
+        .mount(&kernel.at("/a"), remote, MountFlags::default())
+        .unwrap();
+    let (top, kept) = (kernel.at("/a"), kernel.at("/a/d/kept"));
+
+    let all = |_: &Arc<dyn FileSystem>| true;
+    let mut ahead = LookAhead::new(&all);
+    assert!(ahead.note(&kept));
+    let (send, unmounted) = channel();
+    *machine.during.lock().unwrap() = Some(Box::new(move || {
+        let file = Arc::downgrade(kept.inode());
+        drop(kept);
+        assert!(file.upgrade().is_none(), "the look has the file");
+        let unmount = thread::spawn(move || mounts.unmount(top, false));
+        send.send(unmount).unwrap();
+    }));
+    ahead.look().unwrap();
+    let unmount = unmounted.recv().unwrap();
+    assert_eq!(unmount.join().unwrap(), Ok(()));
+    let looked = machine.looked.lock().unwrap();
+    assert_eq!(looked[looked.len() - 2..], [&b"kept"[..], b"d"]);
+}
+
+/// Each mount is looked at once, also if the program ends by which the look came
+/// to the namespace and another one leads there again.
+#[test]
+fn a_look_ahead_of_a_record_goes_on_in_a_namespace() {
+    let mut kernel = Kernel::new();
+    kernel.directories(&["/a", "/b"]);
+    kernel.mount("/a", 7, MountFlags::default());
+    kernel.mount("/b", 8, MountFlags::default());
+    let mounts = &kernel.world.mounts;
+    // For its number, the two mounts at the bottom and the one on `/a`.
+    let left = Cell::new(4);
+    let all = |_: &Arc<dyn FileSystem>| true;
+    let mut ahead = LookAhead::new(&all);
+    let of_one_that_ends: &WithTree<'_> = &|look| {
+        if left.replace(left.get() - 1) > 0 {
+            look(mounts);
+        }
+    };
+    ahead.tree(of_one_that_ends).unwrap();
+    assert_eq!((left.get(), ahead.names()), (-1, 1));
+    ahead.tree(&|look| look(mounts)).unwrap();
+    assert_eq!(ahead.names(), 2);
 }
 
 /// Those below come first, and what somebody has of the filesystem on them is

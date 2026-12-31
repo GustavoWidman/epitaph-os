@@ -1480,6 +1480,14 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// Reads what a [lookup](Inode::lookup) of `name` needs, so that the next
+    /// one waits for no disk if somebody uses the file by then. A filesystem
+    /// that can does so without a reference to the file: who removes and closes
+    /// it meanwhile has its blocks free at once.
+    fn read_name(&self, name: &[u8]) -> Result<()> {
+        self.lookup(name).map(drop)
+    }
+
     /// Somebody is about to make the entry `name` or to replace it, so the
     /// next [`Inode::lookup`] of it must not go by what is remembered of an
     /// entry that somebody else may have taken away.

@@ -13,7 +13,7 @@ use lock::Mutex;
 use spin::Once;
 
 use crate::dentry::Dentry;
-use crate::hold::{holders, is_free, Member};
+use crate::hold::{holders, is_free, Hold, Member};
 use crate::mount::{cover, tree, Closed, Mount, MountFlags, Mounted, NsRef};
 use crate::propagation::{self, Copied, Ids, Propagation, Stock, Tree, Unbindable};
 use crate::{
@@ -454,6 +454,14 @@ impl MountNs {
                 return;
             }
         }
+    }
+
+    /// The mount with the id `first` or the next greater one, held as one that
+    /// [`Self::visit_roots`] shows.
+    pub(crate) fn listed_from(&self, first: u64) -> Option<Hold> {
+        let mounts = self.mounts.lock();
+        let next = mounts.range(first..).next();
+        next.map(|(_, member)| member.listed())
     }
 
     /// The root of the mount `id` of the tree, as [`Self::visit_roots`]

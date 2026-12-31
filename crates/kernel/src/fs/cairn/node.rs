@@ -436,6 +436,24 @@ impl Node {
         }
     }
 
+    /// What `name` stands for in this directory, kept from then on.
+    fn find(&self, name: &[u8]) -> Result<Option<u64>, Errno> {
+        let cached = self.names.lock().get(name).copied();
+        if let Some(id) = cached {
+            return Ok(id);
+        }
+        self.shared.volume.look(|volume| {
+            let id = self.named(volume, name)?;
+            // One without a name is empty for good.
+            if !self.is_named() {
+                return Ok(None);
+            }
+            // What is cached changes only with the volume.
+            self.name(name, id);
+            Ok(id)
+        })
+    }
+
     fn dir(&self) -> Result<(), Errno> {
         match self.kind {
             Kind::Directory => Ok(()),
@@ -1278,23 +1296,15 @@ impl Inode for Node {
         }
     }
 
+    fn read_name(&self, name: &[u8]) -> vfs::Result<()> {
+        self.dir()?;
+        self.find(name).map(drop)
+    }
+
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         self.dir()?;
         loop {
-            let cached = self.names.lock().get(name).copied();
-            let id = match cached {
-                Some(id) => id,
-                None => self.shared.volume.look(|volume| {
-                    let id = self.named(volume, name)?;
-                    // One without a name is empty for good.
-                    if !self.is_named() {
-                        return Ok(None);
-                    }
-                    // What is cached changes only with the volume.
-                    self.name(name, id);
-                    Ok(id)
-                })?,
-            };
+            let id = self.find(name)?;
             let node = Node::get(&self.shared, id.ok_or(Errno::ENOENT)?);
             // Without the name the inode may be gone.
             if self.names.lock().get(name) == Some(&id) {
