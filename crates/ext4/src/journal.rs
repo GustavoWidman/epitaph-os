@@ -671,29 +671,27 @@ impl<S: BlockSource> Filesystem<S> {
 
 impl<S: BlockDevice> Filesystem<S> {
     /// Replays the committed transactions of `journal` to their places,
-    /// skipping revoked copies, flushes, and marks the log empty. Returns
-    /// the number of transactions replayed. Every checksum is verified
-    /// before the first write: a damaged log fails with `Checksum`, and it
-    /// and the filesystem stay as they are for e2fsck. What the superblock
-    /// tells of damage stays, see [`Filesystem::keep_told`].
+    /// skipping revoked copies, flushes, and marks the log empty. The
+    /// superblock goes last, once the others are durable: it may count groups
+    /// that only the log has. Returns the number of transactions replayed.
+    /// Every checksum is verified before the first write: a damaged log fails
+    /// with `Checksum`, and it and the filesystem stay as they are for e2fsck.
+    /// What the superblock tells of damage stays, see
+    /// [`Filesystem::keep_told`].
     pub(crate) fn replay(&self, journal: &mut Journal) -> Result<usize, Error> {
         let Replay {
             transactions,
             next,
-            copies,
+            mut copies,
         } = self.read_log(journal).map_err(Refusal::error)?;
+        let (home, _) = self.superblock_place();
+        let last = copies.remove(&home);
         let mut copies = copies.iter();
         loop {
             let blocks = copies
                 .by_ref()
                 .take(REPLAYED_AT_ONCE)
-                .map(|(&target, copy)| {
-                    let mut bytes = self.replayed(journal, copy)?;
-                    if target == self.superblock_place().0 {
-                        self.keep_told(&mut bytes)?;
-                    }
-                    Ok((target, bytes))
-                })
+                .map(|(&target, copy)| Ok((target, self.replayed(journal, copy)?)))
                 .collect::<Result<Vec<_>, Error>>()?;
             if blocks.is_empty() {
                 break;
@@ -705,6 +703,12 @@ impl<S: BlockDevice> Filesystem<S> {
             self.source.write(&list)?;
         }
         self.source.flush()?;
+        if let Some(copy) = last {
+            let mut bytes = self.replayed(journal, &copy)?;
+            self.keep_told(&mut bytes)?;
+            let at = home << self.sb.block_shift;
+            self.source.write_durable(&[(at, &bytes)])?;
+        }
         journal.sequence = next;
         self.write_journal_superblock(journal, 0)?;
         Ok(transactions)

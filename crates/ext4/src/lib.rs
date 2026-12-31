@@ -474,7 +474,11 @@ impl<S: BlockSource> Filesystem<S> {
                 used: group.inodes_used(&fs.sb),
             });
         }
-        if fs.free_blocks > fs.sb.blocks_count || fs.free_inodes > fs.sb.inodes_count {
+        // Before a replay the descriptors may be of a larger filesystem than
+        // the superblock, which comes to its place after them.
+        let is_replayed = !fs.sb.needs_recovery;
+        let has_more = fs.free_blocks > fs.sb.blocks_count || fs.free_inodes > fs.sb.inodes_count;
+        if is_replayed && has_more {
             return Err(Error::Corrupt("free counts"));
         }
         if fs.has_journal() {
