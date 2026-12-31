@@ -1814,8 +1814,9 @@ impl Shared {
         let mut dirty = self.dirty.lock();
         let ino = first_doomed(&orphans, &nodes, &dirty, from..)?;
         orphans.remove(&ino);
-        dirty.remove(&ino);
-        nodes.remove(&ino)
+        let node = nodes.remove(&ino)?;
+        node.leave(&mut dirty);
+        Some(node)
     }
 
     /// The inode `ino` lost its last link: frees it at once if nothing
@@ -1837,7 +1838,7 @@ impl Shared {
             return Ok(());
         }
         if let Some(node) = &unused {
-            self.dirty.lock().remove(&ino);
+            node.leave(&mut self.dirty.lock());
             node.forget_dirty(0..u64::MAX);
         }
         fs.release(ino, now())
@@ -3353,6 +3354,9 @@ struct Node {
     /// Those of [`vfs::flags::SYNCHRONOUS`] that `raw` has, for writes to ask
     /// without its lock.
     synchrony: AtomicU32,
+    /// The file is on the filesystem's list of files to write back. It may be
+    /// there without this. Changes while that list is locked.
+    is_listed: AtomicBool,
     pages: Pages,
     unsaved: SpinLock<Unsaved>,
     /// The writebacks that lost data, for each `fsync` that has not told.
@@ -3520,6 +3524,7 @@ impl Node {
             directory: raw.file_type() == ext4::FileType::Directory,
             size: AtomicU64::new(raw.size),
             synchrony: AtomicU32::new(raw.flags & vfs::flags::SYNCHRONOUS),
+            is_listed: AtomicBool::new(false),
             raw: SpinLock::new(raw),
             times: SpinLock::new(times),
             read_until: AtomicI64::new(0),
@@ -4014,14 +4019,27 @@ impl Node {
             added
         };
         crate::process::count_disk_write(added as u64 * PAGE, false);
-        self.listed();
+        // Every file of the filesystem shares the list and its lock, and most
+        // writes go to a file that is there. Looked at once the pages are dirty:
+        // see `unlisted`.
+        if !self.is_listed.load(Ordering::Relaxed) {
+            self.listed();
+        }
     }
 
     /// Puts the file on the filesystem's list of files to write back.
     fn listed(&self) {
         if let Some(me) = self.me.upgrade() {
-            self.shared.dirty.lock().entry(self.ino).or_insert(me);
+            let mut listed = self.shared.dirty.lock();
+            listed.entry(self.ino).or_insert(me);
+            self.is_listed.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Takes the file off `listed`, that list, whatever it has to write.
+    fn leave(&self, listed: &mut BTreeMap<u32, Arc<Node>>) {
+        self.is_listed.store(false, Ordering::Relaxed);
+        listed.remove(&self.ino);
     }
 
     /// Drops dirty blocks and reservations cut by a truncate or hole.
@@ -4287,8 +4305,14 @@ impl Node {
     /// changed meanwhile.
     fn unlisted(&self) {
         let mut listed = self.shared.dirty.lock();
+        // Before the look at what is dirty, whose lock a write takes too: one
+        // that comes too late for the look finds this, and puts the file on the
+        // list again once this lets go of it.
+        let was_listed = self.is_listed.swap(false, Ordering::Relaxed);
         if self.unsaved.lock().dirty.is_empty() && self.times.lock().written.is_none() {
             listed.remove(&self.ino);
+        } else {
+            self.is_listed.store(was_listed, Ordering::Relaxed);
         }
     }
 
