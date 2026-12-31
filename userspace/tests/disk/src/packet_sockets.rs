@@ -71,7 +71,7 @@ pub const CASES: [fn(&mut Rng) -> Look; 7] = [
 ];
 
 /// Sends a frame of `protocol` through `lo`.
-fn send_frame(protocol: u16, payload: &[u8]) {
+pub fn send_frame(protocol: u16, payload: &[u8]) {
     let sender = bound(SOCK_RAW, 0, if_index("lo"));
     must(send(&sender, &frame(protocol, payload), 0), "send");
 }
