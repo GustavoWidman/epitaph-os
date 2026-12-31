@@ -607,6 +607,13 @@ pub(super) fn pass_over() {
     LEFT_WRITTEN.fetch_add(1, Ordering::Release);
 }
 
+/// How many flushers have yet to do what [`write_back_of`] left to them.
+pub fn flushers_due() -> usize {
+    FLUSHERS_DUE.load(Ordering::Relaxed)
+}
+
+static FLUSHERS_DUE: AtomicUsize = AtomicUsize::new(0);
+
 /// What a reclaim leaves to the flusher of a filesystem.
 #[derive(Default)]
 pub(super) struct ForMemory(AtomicBool);
@@ -614,7 +621,9 @@ pub(super) struct ForMemory(AtomicBool);
 impl ForMemory {
     /// Leaves it to the flusher, which waits in `flusher`.
     pub(super) fn leave_to(&self, flusher: &WaitQueue) {
-        self.0.store(true, Ordering::Release);
+        if !self.0.swap(true, Ordering::Release) {
+            FLUSHERS_DUE.fetch_add(1, Ordering::Relaxed);
+        }
         flusher.wake_all();
     }
 
@@ -626,7 +635,20 @@ impl ForMemory {
     /// The flusher is through with it.
     pub(super) fn is_done(&self) {
         LEFT_WRITTEN.fetch_add(1, Ordering::Release);
-        self.0.store(false, Ordering::Release);
+        self.ends();
+    }
+
+    fn ends(&self) {
+        if self.0.swap(false, Ordering::Release) {
+            FLUSHERS_DUE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ForMemory {
+    /// The flusher of a filesystem that is unmounted leaves it.
+    fn drop(&mut self) {
+        self.ends();
     }
 }
 
