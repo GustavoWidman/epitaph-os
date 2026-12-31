@@ -238,14 +238,35 @@ let
       echo "epitaph: this generation has nothing to run on Epitaph" >&2
       exit 1
     fi
+    # epitaph-next-kernel holds the same lock while it changes the kernel. Only
+    # root can open it.
+    alone() {
+      ${pkgs.coreutils}/bin/mkdir -p /run/epitaph
+      mask=$(umask)
+      umask 077
+      exec 9>> /run/epitaph/switch.lock
+      umask "$mask"
+      if ! ${pkgs.util-linux}/bin/flock --nonblock 9; then
+        echo "epitaph: waiting for the end of another switch or of a change of the kernel" >&2
+        ${pkgs.util-linux}/bin/flock 9
+      fi
+    }
+    # Without the lock, which a daemon that an activation starts would keep.
+    run() { "$@" 9>&-; }
     case "''${1-}" in
       boot)
-        exec @out@/bin/switch-to-nixos boot
+        alone
+        run @out@/bin/switch-to-nixos boot
         ;;
       switch)
-        "$epitaph" check
-        @out@/bin/switch-to-nixos boot
-        exec "$epitaph" test
+        alone
+        run "$epitaph" check
+        run @out@/bin/switch-to-nixos boot
+        run "$epitaph" test
+        ;;
+      test)
+        alone
+        run "$epitaph" test
         ;;
       *)
         exec "$epitaph" "$@"
