@@ -173,8 +173,8 @@ enum Writer {
     Lines(fn(&mut Lines)),
 }
 
-/// What writes the piece of a table that is asked for.
-type WriteTable = fn(&mut Piece);
+/// What writes the piece of a table that is asked for, for whoever opened it.
+type WriteTable = fn(&Cred, &mut Piece);
 type NetControl = fn(&Net, &[u8]) -> Result<()>;
 type WhichName = fn(&UtsNs) -> &Name;
 
@@ -652,7 +652,7 @@ impl Node {
     /// Writes the piece of such a table that is asked for.
     fn write(self, opener: &Opener, piece: &mut Piece) -> Result<()> {
         match self {
-            Node::File(File::Table { write, .. }) => write(piece),
+            Node::File(File::Table { write, .. }) => write(&opener.cred, piece),
             Node::File(File::Pid(pid, file)) => pid::write_mounts(pid, file, piece)?,
             Node::File(File::PacketQueues(pid)) => netfilter::proc_queues(&*pid::net(pid)?, piece),
             Node::File(File::Net(pid, index)) => {
