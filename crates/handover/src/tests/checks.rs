@@ -211,7 +211,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 63] = [
+    let of_a_program: [fn(&mut Record); 64] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -226,6 +226,7 @@ fn files_go_on_without_a_program() {
         |record| record.handles = sample::x86().handles,
         |record| record.queue_events = sample::x86().queue_events,
         |record| record.io_rings = sample::x86().io_rings,
+        |record| record.packet_rings = sample::x86().packet_rings,
         |record| record.timers = sample::x86().timers,
         |record| record.gone = sample::x86().gone,
         |record| record.unix_sockets = sample::x86().unix_sockets,

@@ -10,8 +10,9 @@ use crate::{
     order::sort_by_key,
     parts::{
         Attribute, Datagrams, FrameMarks, Frames, FurtherOptions, Holder, MessageQueue,
-        NetlinkSocket, Notices, PacketSocket, Payload, Pipe, PosixQueue, RawSocket, SentDatagram,
-        SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket, Waiting,
+        NetlinkSocket, Notices, PacketRing, PacketSocket, Payload, Pipe, PosixQueue, RawSocket,
+        SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket,
+        Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -262,6 +263,11 @@ impl Record {
     /// The further options of the socket `holder`, if it has some.
     pub fn further_options_of(&self, holder: &Holder) -> Option<&FurtherOptions> {
         run_of(&self.further_options, |own| own.socket.key(), holder.key()).first()
+    }
+
+    /// What the packet socket with this number has for a ring, if it has some.
+    pub fn packet_ring_of(&self, socket: u32) -> Option<&PacketRing> {
+        run_of(&self.packet_rings, |own| own.socket, socket).first()
     }
 
     /// What else is told of the frames of the socket `holder`, in sections of

@@ -206,6 +206,7 @@ sections! {
     20 Epoll "epoll" version 1,
     152 NativeQueue "queue of connections" version 1,
     158 IoRing "ring of io_uring" version 1,
+    167 PacketRing "ring of a packet socket" version 1,
     121 Ruleset "Landlock ruleset" version 1,
     122 Rules "Landlock rules" version 1,
     123 Layer "Landlock layer" version 1,

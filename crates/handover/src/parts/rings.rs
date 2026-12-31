@@ -1,4 +1,5 @@
-//! `io_uring`: rings of requests and of their results.
+//! Rings that a program shares with the kernel: those of `io_uring`, of requests
+//! and of their results, and those of packet sockets.
 
 use alloc::vec::Vec;
 
@@ -52,6 +53,55 @@ fields! {
         pub user_data: u64,
         pub result: i32,
         pub flags: u32,
+    }
+
+    /// What a packet socket has for a ring. One that has nothing of it has no
+    /// such section.
+    pub struct PacketRing {
+        /// The number of the socket.
+        pub socket: u32,
+        /// `PACKET_RESERVE` and `PACKET_TIMESTAMP`.
+        pub reserve: u32,
+        pub times: u32,
+        /// How often its ring had no block for the kernel since a program asked
+        /// last.
+        pub freezes: u32,
+        pub ring: Option<FrameRing>,
+    }
+
+    /// A ring of `PACKET_RX_RING`, in the layout that is the socket's version.
+    /// What is in the memory is not here, and the program may write there.
+    pub struct FrameRing {
+        pub memory: RingMemory,
+        /// `struct tpacket_req3`, as it was asked for.
+        pub block_size: u32,
+        pub blocks: u32,
+        pub frame_size: u32,
+        pub frames: u32,
+        pub timeout: u32,
+        pub private: u32,
+        pub features: u32,
+        /// The slot, or the block of version 3, that takes the next frame.
+        pub next: u32,
+        /// How many blocks went to the program.
+        pub sequence: u64,
+        /// Whether the program has had every block since the last frame came.
+        pub is_frozen: bool,
+        /// The block that has frames already. Its time starts again with the
+        /// next kernel, and if that finds that the program has it, it went there
+        /// after this was written.
+        pub open: Option<OpenBlock>,
+    }
+
+    /// A block of version 3 that takes frames.
+    pub struct OpenBlock {
+        /// How many of its bytes are used, by how many frames, and where the last
+        /// of those starts.
+        pub used: u32,
+        pub frames: u32,
+        pub last: u32,
+        /// When the first and the last came, on the wall clock.
+        pub times: [u64; 2],
     }
 }
 

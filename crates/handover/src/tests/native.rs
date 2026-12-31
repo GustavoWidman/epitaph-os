@@ -213,7 +213,7 @@ fn a_pool_has_whole_blocks() {
             record.native_queues[0].pool = WITHOUT_PAGES;
             record.native_queues[0].lent.clear();
             record.queue_events.clear();
-            record.runs.pop();
+            record.runs.retain(|runs| runs.owner != Owner::Object(POOL));
         }),
         ("queue of connections: memory at no address", |record| {
             record.native_queues[0].base += 1
@@ -269,7 +269,7 @@ fn memory_may_outlive_its_queue() {
         ("object: lent pages of no queue", close),
         ("fits", |record| {
             close(record);
-            record.runs.pop();
+            record.runs.retain(|runs| runs.owner != Owner::Object(POOL));
         }),
     ]);
 }

@@ -1,4 +1,5 @@
-//! Rings of `io_uring` for the samples, and what the checks say of others.
+//! Rings of `io_uring` and of packet sockets for the samples, and what the
+//! checks say of others.
 
 use alloc::{string::ToString, vec, vec::Vec};
 
@@ -10,6 +11,8 @@ const SHARED: u32 = 19;
 const REQUESTS: u32 = 20;
 /// Shared memory of a program that has all its pages.
 const OF_PROGRAM: u32 = 4;
+/// The memory of the packet socket's, after those of the queues.
+const FRAMES: u32 = 23;
 
 /// Gives `record` a ring in pages of its own with results that found it full,
 /// and one in the memory of a program that nobody may submit to yet.
@@ -89,9 +92,58 @@ pub fn add(record: &mut Record) {
     record.files.extend([file(next, 2), file(next + 1, 1)]);
 }
 
+/// Gives the packet socket of `record`, which is of version 3, a ring that its
+/// program has mapped no more, with a block that has two frames.
+pub fn add_frames(record: &mut Record) {
+    record.objects.push(Object {
+        number: FRAMES,
+        contents: Contents::Ring,
+        len: 2 << 12,
+    });
+    record.runs.push(Runs {
+        owner: Owner::Object(FRAMES),
+        runs: vec![Run {
+            page: 0,
+            frame: 0x184,
+            count: 2,
+            marks: RunMarks::default(),
+        }],
+    });
+    record.packet_rings = vec![PacketRing {
+        socket: 1,
+        reserve: 32,
+        times: 16,
+        freezes: 3,
+        ring: Some(FrameRing {
+            memory: RingMemory {
+                object: FRAMES,
+                first_page: 0,
+                pages: 2,
+            },
+            block_size: 4096,
+            blocks: 2,
+            frame_size: 2048,
+            frames: 4,
+            timeout: 60,
+            private: 5,
+            features: 1,
+            next: 1,
+            sequence: 1 << 32,
+            is_frozen: false,
+            open: Some(OpenBlock {
+                used: 312,
+                frames: 2,
+                last: 184,
+                times: [1 << 60, (1 << 60) + 5],
+            }),
+        }),
+    }];
+}
+
 /// Takes them out again, but for their files.
 pub fn remove(record: &mut Record) {
     record.io_rings.clear();
+    record.packet_rings.clear();
 }
 
 type Change = fn(&mut Record);
@@ -208,6 +260,43 @@ fn a_ring_has_one_file() {
     ]);
 }
 
+#[test]
+fn a_ring_of_frames_has_its_socket_and_its_memory() {
+    fn own(record: &mut Record) -> &mut PacketRing {
+        &mut record.packet_rings[0]
+    }
+    fn memory(record: &mut Record) -> &mut RingMemory {
+        &mut own(record).ring.as_mut().unwrap().memory
+    }
+    let of = "ring of a packet socket";
+    let order = &format!("{of}: numbers out of order");
+    let there = &format!("{of}: a page that is not there");
+    look(&[
+        (&format!("{of}: no such socket"), |record| {
+            own(record).socket = 2
+        }),
+        (order, |record| own(record).socket = 0),
+        (order, |record| {
+            let twice = own(record).clone();
+            record.packet_rings.push(twice)
+        }),
+        (&format!("{of}: no such object"), |record| {
+            memory(record).object = 99
+        }),
+        (
+            &format!("{of}: memory that nobody may write to"),
+            |record| memory(record).object = 1,
+        ),
+        (there, |record| memory(record).pages = 0),
+        (there, |record| memory(record).pages = 3),
+        ("fits", |record| own(record).ring = None),
+        ("fits", |record| record.packet_rings.clear()),
+    ]);
+    let record = sample::x86();
+    assert_eq!(record.packet_ring_of(1), record.packet_rings.first());
+    assert_eq!(record.packet_ring_of(2), None);
+}
+
 /// The memory of a ring that is closed stays for as long as it is mapped.
 #[test]
 fn memory_may_outlive_its_ring() {
@@ -232,6 +321,6 @@ fn rings_cost_memory() {
     let record = sample::x86();
     let count = |change: fn(&mut Costs)| record.bytes_to_go_on(&Costs::of(change));
     assert_eq!(count(|costs| costs.io_ring = 1), 2);
-    assert_eq!(count(|costs| costs.ring_page = 1), 3 + 1 + 1 + 1);
+    assert_eq!(count(|costs| costs.ring_page = 1), 3 + 1 + 1 + 1 + 2);
     assert_eq!(count(|costs| costs.kept_result = 1), 3);
 }
