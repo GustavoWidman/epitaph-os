@@ -227,6 +227,11 @@ impl<K: Hash + Eq, V: Clone> Cache<K, V> {
         self.order
     }
 
+    /// Whether the program has yet to answer something.
+    pub fn is_asked(&self) -> bool {
+        self.questions > 0
+    }
+
     /// Whether the program has something to read.
     pub fn has_question(&self) -> bool {
         self.unread().next().is_some()

@@ -377,6 +377,11 @@ impl Connection {
         Ok(())
     }
 
+    /// Whether the socket has no room for all of the answers.
+    pub fn has_answers_left(&self) -> bool {
+        !self.outgoing.lock().left.is_empty()
+    }
+
     /// Counts what the client has yet to take.
     fn settle(&self, outgoing: &mut Outgoing, now: u64) {
         let left: usize = outgoing.left.iter().map(Bytes::len).sum();

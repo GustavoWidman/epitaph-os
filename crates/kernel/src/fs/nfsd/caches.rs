@@ -313,6 +313,16 @@ impl Caches {
         ]
     }
 
+    /// Has all look up who wait for an answer.
+    pub fn wake_waiting(&self) {
+        self.all().iter().for_each(|one| one.wake_waiting());
+    }
+
+    /// Whether the program has yet to answer something.
+    pub fn are_asked(&self) -> bool {
+        self.all().iter().any(|one| one.is_asked())
+    }
+
     /// Forgets what is exported. Nothing holds a filesystem any more then.
     pub fn forget_exports(&self) {
         self.exports.flush();
