@@ -16,7 +16,7 @@ mod mounts;
 pub mod nameless;
 pub mod nfs;
 pub mod nsfs;
-mod overlays;
+pub mod overlays;
 pub mod places;
 mod pseudo;
 pub mod rest;
