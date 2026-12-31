@@ -1272,6 +1272,13 @@ static SYS_VM: Table = Table {
             ),
         ),
         (
+            "oom_kill_allocating_task",
+            Entry::Control(
+                || limit(&cgroup::memory::END_CALLER),
+                |text| set_policy(&cgroup::memory::END_CALLER, 0..=i32::MAX as u32, text),
+            ),
+        ),
+        (
             "overcommit_memory",
             Entry::Control(
                 || line(promise::ALWAYS.load(Ordering::Relaxed).into()),
