@@ -14,7 +14,8 @@ use crate::{
 
 pub const PROGRAM: u32 = 100_003;
 pub const VERSION: u32 = 4;
-const COMPOUND: u32 = 1;
+/// Its only procedure besides 0, which does nothing.
+pub const COMPOUND: u32 = 1;
 
 /// Bytes of a verifier: a number that is another one when what it stands for
 /// is.
@@ -47,9 +48,11 @@ operations! {
     LOCKU = 14,
     LOOKUP = 15,
     LOOKUPP = 16,
+    NVERIFY = 17,
     OPEN = 18,
     OPEN_DOWNGRADE = 21,
     PUTFH = 22,
+    PUTPUBFH = 23,
     PUTROOTFH = 24,
     READ = 25,
     READDIR = 26,
@@ -58,14 +61,19 @@ operations! {
     RENAME = 29,
     RESTOREFH = 31,
     SAVEFH = 32,
+    SECINFO = 33,
     SETATTR = 34,
+    VERIFY = 37,
     WRITE = 38,
+    BACKCHANNEL_CTL = 40,
     BIND_CONN_TO_SESSION = 41,
     EXCHANGE_ID = 42,
     CREATE_SESSION = 43,
     DESTROY_SESSION = 44,
     FREE_STATEID = 45,
+    SECINFO_NO_NAME = 52,
     SEQUENCE = 53,
+    SET_SSV = 54,
     TEST_STATEID = 55,
     DESTROY_CLIENTID = 57,
     RECLAIM_COMPLETE = 58,
@@ -153,6 +161,10 @@ pub mod share {
 pub mod exchange {
     pub const SUPPORTS_REFERRALS: u32 = 0x0000_0001;
     pub const NO_PNFS: u32 = 0x0001_0000;
+    /// It is about a client that has a session, not a new one.
+    pub const UPDATES: u32 = 0x4000_0000;
+    /// All that a client may say.
+    pub const ASKED: u32 = 0x4007_0103;
     /// The server knows this client from before.
     pub const CONFIRMED: u32 = 0x8000_0000;
 }
@@ -782,7 +794,7 @@ impl Range {
 }
 
 impl Channel {
-    fn write(&self, writer: &mut Writer) {
+    pub fn write(&self, writer: &mut Writer) {
         // No padding in front of data, which is for RDMA as is the last one.
         writer.u32(0);
         writer.u32(self.most_request);

@@ -596,7 +596,7 @@ pub struct Session {
 }
 
 impl Channel {
-    fn read(reader: &mut Reader<'_>) -> Result<Channel> {
+    pub fn read(reader: &mut Reader<'_>) -> Result<Channel> {
         reader.u32()?;
         let channel = Channel {
             most_request: reader.u32()?,

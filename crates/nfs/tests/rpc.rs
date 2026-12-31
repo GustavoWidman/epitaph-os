@@ -3,7 +3,7 @@ mod common;
 use buffer::Bytes;
 use common::{hex, pieces, Noise};
 use nfs::{
-    rpc::{self, Credential, Identity, Message, Refusal, Target, AUTH_SYS},
+    rpc::{self, denied, Caller, Credential, Heard, Identity, Message, Refusal, Target, AUTH_SYS},
     xdr::{Reader, Writer},
 };
 
@@ -177,4 +177,64 @@ fn noise_is_a_message_or_refused() {
     }
     let least = calls.min(replies).min(refused);
     assert!(least > 2_000, "{calls} {replies} {refused}");
+}
+
+/// The number of a call and who makes it, or how it is refused if it is
+/// answered at all.
+type Understood = Result<(u32, Option<Caller>), Option<(u32, Refusal)>>;
+
+/// What a server makes of the words of a call.
+fn heard(words: &str) -> Understood {
+    let pieces = [Bytes::from_vec(hex(words))];
+    match Heard::read(Reader::new(&pieces)) {
+        Ok(Heard::Call(call)) => match call.credential.caller() {
+            Ok(caller) => Ok((call.xid, caller)),
+            Err(_) => Err(None),
+        },
+        Ok(Heard::Refused(xid, why)) => Err(Some((xid, why))),
+        Ok(Heard::Reply(_)) | Err(_) => Err(None),
+    }
+}
+
+#[test]
+fn a_server_hears_who_calls() {
+    let caller = Caller::new(1000, 100, &[10, 100]).unwrap();
+    assert_eq!(caller.groups(), [10, 100]);
+    assert_eq!(heard(CALL), Ok((7, Some(caller))));
+    assert_eq!(Caller::new(0, 0, &[0; 17]), None);
+    let nobody = "00000007 00000000 00000002 000186a3 00000004 00000001
+        00000000 00000000 00000000 00000000";
+    assert_eq!(heard(nobody), Ok((7, None)));
+}
+
+/// What cannot be a call of this version is still answered if it has a number.
+#[test]
+fn a_server_says_what_is_wrong_with_a_call() {
+    let mismatch = Refusal::RpcMismatch { low: 2, high: 2 };
+    let refused = |why| Err(Some((7, why)));
+    let auth = |why| refused(Refusal::Auth(why));
+    let head = "00000007 00000000 00000002 000186a3 00000004 00000001";
+    assert_eq!(heard("00000007 00000000 00000003"), refused(mismatch));
+    let too_long = format!("{head} 00000001 00000194 {}", "00000000".repeat(120));
+    assert_eq!(heard(&too_long), auth(denied::BAD_CREDENTIAL));
+    let with_verifier = format!("{head} 00000000 00000000 00000001 00000004 00000000");
+    assert_eq!(heard(&with_verifier), auth(denied::BAD_VERIFIER));
+    // Kerberos, and one with more groups than there may be.
+    let kerberos = format!("{head} 00000006 00000000 00000000 00000000");
+    assert_eq!(heard(&kerberos), Err(None));
+    let groups = format!(
+        "{head} 00000001 00000058 00000000 00000000 00000000 00000000 00000011 {}
+        00000000 00000000",
+        "00000000".repeat(17)
+    );
+    assert_eq!(heard(&groups), Err(None));
+    for unanswered in ["", "00000007", "00000007 00000002", "00000007 00000000"] {
+        assert_eq!(heard(unanswered), Err(None));
+    }
+    let whole = hex(CALL);
+    for end in 0..whole.len() {
+        let pieces = [Bytes::copy_from(&whole[..end])];
+        let call = Heard::read(Reader::new(&pieces));
+        assert!(!matches!(call, Ok(Heard::Call(_))), "cut at {end}");
+    }
 }
