@@ -135,6 +135,7 @@ fn mount_empty(flags: u64) {
         ("/sys/kernel/config", "configfs", ""),
         ("/sys/fs/fuse/connections", "fusectl", ""),
         ("/sys/firmware/efi/efivars", "efivarfs", "gid=5"),
+        ("/sys/fs/pstore", "pstore", ""),
         ("/dev/mqueue", "mqueue", ""),
         (HUGE, "hugetlbfs", "size=64M,mode=1770,nr_inodes=9"),
         (PIPES, "rpc_pipefs", ""),

@@ -43,6 +43,7 @@ use super::{
     nfs::{self, NfsFs},
     nsfs, overlays,
     pseudo::{self, Huge},
+    pstore,
     resume::OnDisks,
     vfat, vfs, DEVFS, MEMFD, NEXT_MINOR,
 };
@@ -157,6 +158,7 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             "configfs" | "debugfs" | "rpc_pipefs" | "tracefs" => {
                 pseudo::why_not_left(&**filesystem)
             }
+            pstore::NAME => pstore::why_not_left(&**filesystem),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };
@@ -989,6 +991,7 @@ pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
         | "debugfs"
         | "tracefs"
         | "efivarfs"
+        | pstore::NAME
         | "nfs"
         | "nfs4"
         | "rpc_pipefs") => super::check_option(kind.as_bytes(), options, &Cred::root()),
@@ -1048,6 +1051,7 @@ fn make(
             let changed = files.filter(|file| file.filesystem == *number);
             efivars::arrived(options, dev, changed)
         }
+        pstore::NAME => Ok(pstore::arrived(dev)),
         "nfs" | "nfs4" => {
             let mut all = record.nfs_mounts.iter();
             let left = all.find(|own| own.filesystem == *number);

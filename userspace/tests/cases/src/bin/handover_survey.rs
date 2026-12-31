@@ -352,6 +352,14 @@ fn look_at_mounts() {
         in_first(|| mode(place, 0o755));
     });
 
+    with_mount("pstore", 0, |place| {
+        sees(place, "pstore", None);
+        in_first(|| mode(place, 0o700));
+        let why = "a pstore with other owners or permissions";
+        sees(place, "pstore", Some(why));
+        in_first(|| mode(place, 0o750));
+    });
+
     with_mount("cgroup2", 0, |place| {
         assert_eq!(place, CGROUPS);
         sees(place, "cgroup2", None);
@@ -811,7 +819,7 @@ fn compare() -> Result<(), String> {
         let goes_on = match kind {
             _ if place == "/" => true,
             "ext4" | "cairn" | "tmpfs" | "devtmpfs" | "ramfs" | "hugetlbfs" => true,
-            "proc" | "sysfs" | "debugfs" | "tracefs" | "fusectl" => true,
+            "proc" | "sysfs" | "debugfs" | "tracefs" | "fusectl" | "pstore" => true,
             // Of these it depends on what is in them.
             "cgroup2" | "devpts" | "mqueue" | "configfs" | "efivarfs" => continue,
             _ if place.contains('\\') => continue,
