@@ -417,9 +417,11 @@ x86_64 = [
     "nixos-installed-onward",
 ]
 
-# How the service manager starts another kernel under its services.
+# How the service manager starts another kernel under its services, and what
+# holds that up.
 [area.onward]
 paths = [
+    "crates/kernel/src/process/survey.rs",
     "userspace/init/src/pid1/perform.rs",
     "userspace/init/src/tools/kexec.rs",
     "userspace/init/src/tools/next_kernel.rs",
