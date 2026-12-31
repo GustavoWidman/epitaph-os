@@ -196,3 +196,39 @@ fn bad_archives_and_names_fail() {
         })
     ));
 }
+
+/// As NixOS has it, with the microcode in front and no directories for it.
+#[test]
+fn archives_behind_one_another_unpack() {
+    let world = World::new();
+    let hard = |name, data| Entry {
+        ino: 7,
+        nlink: 2,
+        ..entry(name, CpioType::Regular, 0o644, data)
+    };
+    let microcode = "kernel/x86/microcode/AuthenticAMD.bin";
+    let mut bytes = archive(&[
+        entry(microcode, CpioType::Regular, 0o644, b"updates"),
+        hard("first", b"first"),
+    ]);
+    bytes.resize(bytes.len().next_multiple_of(512), 0);
+    bytes.extend(archive(&[hard("second", b"second")]));
+    unpack(&world, &bytes).unwrap();
+    assert_eq!(world.read_file("/first").unwrap(), b"first");
+    assert_eq!(world.read_file("/second").unwrap(), b"second");
+    assert!(!world.list("/").contains(&"kernel".to_string()));
+}
+
+#[test]
+fn rubbish_between_archives_fails() {
+    let world = World::new();
+    let one = |name| archive(&[entry(name, CpioType::Regular, 0o644, b"data")]);
+    let first = one("first");
+    let bytes = [&first[..], &[0; 8], b"rubbish!", &one("second")].concat();
+    let Err(UnpackError::Archive(err)) = unpack(&world, &bytes) else {
+        panic!("rubbish was unpacked");
+    };
+    assert_eq!(err.offset, first.len() + 8);
+    assert_eq!(world.read_file("/first").unwrap(), b"data");
+    assert!(world.lookup("/second").is_err());
+}
