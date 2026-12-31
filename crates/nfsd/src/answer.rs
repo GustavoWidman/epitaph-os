@@ -16,13 +16,14 @@ use nfs::{
 
 use crate::{
     serve::Written,
-    state::{NewClient, OpenedSession},
+    state::{Holder, NewClient, OpenedSession},
     Outcome, Status,
 };
 
-/// What an operation that failed takes: its number, its status, and for one
-/// kind an empty bitmap.
-const FAILED: usize = 3 * UNIT;
+/// What an operation that failed takes: its number, its status, and for some
+/// kinds an empty bitmap, or whose lock is in the way without the name of its
+/// owner.
+const FAILED: usize = 10 * UNIT;
 
 /// The most that is said of a change that went well.
 const CHANGED: usize = 80;
@@ -52,6 +53,8 @@ pub struct Answer {
     /// What the client hears if it would be longer.
     too_long: Status,
     has_failed: bool,
+    /// Whose lock is in the way of the one that this operation is about.
+    holder: Option<Holder>,
 }
 
 /// Where an operation begins.
@@ -107,6 +110,7 @@ impl Answer {
             most: most.saturating_add(UNIT),
             too_long: Status::REP_TOO_BIG,
             has_failed: false,
+            holder: None,
         }
     }
 
@@ -184,9 +188,33 @@ impl Answer {
                 // Nothing was set.
                 Bitmap::default().write(&mut self.writer);
             }
+            if let Some(holder) = self.holder.take().filter(|_| status == Status::DENIED) {
+                self.write_holder(&holder);
+            }
         }
         self.last = status;
         status
+    }
+
+    /// Has the operation fail for a lock that is in the way.
+    pub fn deny(&mut self, holder: Holder) -> Status {
+        self.holder = Some(holder);
+        Status::DENIED
+    }
+
+    fn write_holder(&mut self, holder: &Holder) {
+        let range = holder.span.range;
+        self.writer.u64(range.start);
+        self.writer.u64(range.len);
+        self.writer.u32(if holder.span.is_write { 2 } else { 1 });
+        self.writer.u64(holder.client);
+        let len = holder.owner.len().saturating_add(UNIT);
+        let len = len.saturating_add(padding(holder.owner.len()));
+        // The name is only for those who look at it.
+        match self.len().saturating_add(len) > self.most {
+            true => self.writer.length(0),
+            false => self.writer.opaque(&holder.owner),
+        }
     }
 
     fn take_back(&mut self, mark: Mark) {
@@ -250,9 +278,12 @@ impl Answer {
     pub fn opened(&mut self, state: StateId, change: [u64; 2], set: Bitmap) {
         state.write(&mut self.writer);
         self.changed(change);
-        // No locks, and no delegation.
-        self.writer.u32(0);
+        // Locks are as those of POSIX: an owner may lock again what it has, and
+        // let go of a part of it.
+        const POSIX: u32 = 4;
+        self.writer.u32(POSIX);
         self.set(set);
+        // No delegation.
         self.writer.u32(0);
     }
 

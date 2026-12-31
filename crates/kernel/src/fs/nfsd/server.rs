@@ -206,8 +206,8 @@ impl Server {
 
     /// Closes the files of those who went, when nobody waits for the state.
     pub fn close_gone(&self) {
-        while let Some(file) = self.with_state(State::take_gone) {
-            drop(file);
+        while let Some(gone) = self.with_state(State::take_gone) {
+            drop(gone);
         }
     }
 

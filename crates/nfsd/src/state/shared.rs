@@ -15,13 +15,15 @@ pub(super) struct Shared {
     handle: Handle,
     /// The first open of each kind.
     first: [Option<u32>; KINDS],
+    /// Owners of locks on it.
+    pub(super) lockers: u32,
 }
 
 /// Where an open is among those of its file that are of the same kind.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Link {
     /// The place of the file.
-    file: u32,
+    pub(super) file: u32,
     before: Option<u32>,
     next: Option<u32>,
 }
@@ -79,6 +81,7 @@ impl<F: Clone> State<F> {
         let place = self.shared.insert(Shared {
             handle: *handle,
             first: [None; KINDS],
+            lockers: 0,
         })?;
         self.handles.insert(self.secret.hash(handle), place)?;
         Ok(place)

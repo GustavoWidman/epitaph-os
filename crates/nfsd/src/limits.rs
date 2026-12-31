@@ -25,6 +25,11 @@ pub const UNCONFIRMED: usize = 1024;
 pub const UNCONFIRMED_BESIDE: usize = 16;
 /// Files that one client has open.
 pub const OPENS: u32 = 1 << 16;
+/// Owners of locks that one client has, and runs of bytes that they have locked.
+pub const LOCKS: u32 = 1 << 16;
+/// Owners of locks on one file, of all clients. Whoever wants another lock on it
+/// is held against each of them.
+pub const LOCKERS: u32 = 1 << 12;
 /// Bytes that a connection may have sent and nobody has taken yet.
 pub const WINDOW: u32 = 16 << 10;
 /// The minor versions of NFS 4 that the server speaks.

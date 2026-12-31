@@ -24,6 +24,10 @@ const FILE: usize = 2048;
 /// have. If there are more, it has to ask again.
 const DROPPED: usize = 8;
 
+/// Tells the places of owners of locks from those of opens, in the names of
+/// states.
+pub(super) const LOCKER: u32 = 1 << 31;
+
 /// After a CLOSE there is no state, and nothing may use this one.
 pub const CLOSED: StateId = StateId {
     sequence: u32::MAX,
@@ -42,7 +46,7 @@ pub(super) struct Open<F> {
     /// `None` after it is gone.
     client: Option<ClientKey>,
     owner: Vec<u8>,
-    handle: Handle,
+    pub(super) handle: Handle,
     /// The file as it was opened to read, and to write. They may be the same.
     /// Each stays as long as the open allows this.
     pub(super) files: [Option<F>; 2],
@@ -54,6 +58,8 @@ pub(super) struct Open<F> {
     /// `access` and `deny`.
     kinds: u32,
     pub(super) link: Link,
+    /// The first of the owners of locks that came by it.
+    pub(super) lockers: Option<u32>,
     sequence: u32,
     pub(super) next_gone: Option<u32>,
 }
@@ -109,6 +115,11 @@ impl<F: Clone> Open<F> {
     }
 }
 
+/// The number of a state after this one.
+pub(super) fn next_of(sequence: u32) -> u32 {
+    sequence.wrapping_add(1).max(1)
+}
+
 /// Whether a state stands for none.
 pub fn is_special(state: &StateId) -> bool {
     matches!(*state, StateId::ANONYMOUS | BYPASS)
@@ -121,7 +132,7 @@ fn is_uniform(other: &[u8; 12]) -> bool {
 }
 
 impl<F: Clone> State<F> {
-    fn state_id(&self, place: u32, serial: u32, sequence: u32) -> StateId {
+    pub(super) fn state_id(&self, place: u32, serial: u32, sequence: u32) -> StateId {
         let mut other = [0; 12];
         let parts = [self.instance, place, serial].map(u32::to_be_bytes);
         let bytes = parts.into_iter().flatten();
@@ -132,8 +143,9 @@ impl<F: Clone> State<F> {
         StateId { sequence, other }
     }
 
-    /// Finds an open of a client by what it calls it.
-    fn find_open(&self, client: ClientKey, state: &StateId) -> Outcome<u32> {
+    /// Finds the place of an open, or with [`LOCKER`] that of an owner of locks,
+    /// by what the client calls it.
+    pub(super) fn find_state(&self, client: ClientKey, state: &StateId) -> Outcome<u32> {
         let (words, _) = state.other.as_chunks::<4>();
         let &[instance, place, serial] = words else {
             return Err(Status::BAD_STATEID);
@@ -145,11 +157,16 @@ impl<F: Clone> State<F> {
             });
         }
         let place = u32::from_be_bytes(place);
-        let open = self.opens.get(place).ok_or(Status::BAD_STATEID)?;
-        if open.serial != u32::from_be_bytes(serial) || open.client != Some(client) {
+        let known = match place & LOCKER {
+            0 => (self.opens.get(place)).map(|one| (one.client, one.serial, one.sequence)),
+            _ => (self.lockers.get(place & !LOCKER))
+                .map(|one| (one.client, one.serial, one.sequence)),
+        };
+        let (holder, own, sequence) = known.ok_or(Status::BAD_STATEID)?;
+        if own != u32::from_be_bytes(serial) || holder != Some(client) {
             return Err(Status::BAD_STATEID);
         }
-        let known = self.state_id(place, open.serial, open.sequence);
+        let known = self.state_id(place, own, sequence);
         match state.sequence {
             // The latest, whatever it is.
             0 => Ok(place),
@@ -159,7 +176,21 @@ impl<F: Clone> State<F> {
         }
     }
 
-    fn owner_hash(&self, client: ClientKey, owner: &[u8], handle: &Handle) -> u64 {
+    /// Finds an open that is one of the file with `handle`.
+    pub(super) fn find_open_of(
+        &self,
+        client: ClientKey,
+        state: &StateId,
+        handle: &Handle,
+    ) -> Outcome<u32> {
+        let place = self.find_state(client, state)?;
+        match self.opens.get(place) {
+            Some(open) if open.handle == *handle => Ok(place),
+            _ => Err(Status::BAD_STATEID),
+        }
+    }
+
+    pub(super) fn owner_hash(&self, client: ClientKey, owner: &[u8], handle: &Handle) -> u64 {
         self.secret.hash(&(client, owner, handle))
     }
 
@@ -275,6 +306,7 @@ impl<F: Clone> State<F> {
             deny: 0,
             kinds: 0,
             link: Link::default(),
+            lockers: None,
             sequence: 1,
             next_gone: None,
         };
@@ -292,7 +324,7 @@ impl<F: Clone> State<F> {
     /// The state of an open that has changed.
     fn next_state(&mut self, place: u32) -> Outcome<StateId> {
         let open = self.opens.get_mut(place).ok_or(Status::SERVERFAULT)?;
-        open.sequence = open.sequence.wrapping_add(1).max(1);
+        open.sequence = next_of(open.sequence);
         let (serial, sequence) = (open.serial, open.sequence);
         Ok(self.state_id(place, serial, sequence))
     }
@@ -307,11 +339,7 @@ impl<F: Clone> State<F> {
         access: u32,
         deny: u32,
     ) -> Outcome<(StateId, [Option<F>; 2])> {
-        let place = self.find_open(client, state)?;
-        let open = self.opens.get(place).ok_or(Status::BAD_STATEID)?;
-        if open.handle != *handle {
-            return Err(Status::BAD_STATEID);
-        }
+        let place = self.find_open_of(client, state, handle)?;
         let shared = self.unlink(place);
         let open = self.opens.get_mut(place).ok_or(Status::BAD_STATEID)?;
         let reduced = open.reduce(access, deny);
@@ -320,7 +348,8 @@ impl<F: Clone> State<F> {
         Ok((self.next_state(place)?, unused))
     }
 
-    /// The file of an open, for a client that does this to it.
+    /// The file of an open, for a client that does this to it. The state may be
+    /// that of an owner of locks that came by it.
     pub fn file(
         &self,
         client: ClientKey,
@@ -328,7 +357,14 @@ impl<F: Clone> State<F> {
         handle: &Handle,
         access: u32,
     ) -> Outcome<F> {
-        let place = self.find_open(client, state)?;
+        let place = self.find_state(client, state)?;
+        let place = match place & LOCKER {
+            0 => place,
+            _ => {
+                let locker = self.lockers.get(place & !LOCKER);
+                locker.ok_or(Status::BAD_STATEID)?.open
+            }
+        };
         let open = self.opens.get(place).ok_or(Status::BAD_STATEID)?;
         if open.handle != *handle {
             return Err(Status::BAD_STATEID);
@@ -353,19 +389,20 @@ impl<F: Clone> State<F> {
         })
     }
 
-    /// Ends an open (CLOSE).
+    /// Ends an open (CLOSE), and with it the locks of those that came by it.
     pub fn close(&mut self, client: ClientKey, state: &StateId, handle: &Handle) -> Outcome<()> {
-        let place = self.find_open(client, state)?;
-        let open = self.opens.get(place).ok_or(Status::BAD_STATEID)?;
-        if open.handle != *handle {
-            return Err(Status::BAD_STATEID);
-        }
+        let place = self.find_open_of(client, state, handle)?;
         self.drop_open(place);
         Ok(())
     }
 
-    /// Ends an open. Its place stays taken until the caller has the file.
+    /// Ends an open. Its place stays taken until the caller has the file and has
+    /// let go of the locks.
     fn drop_open(&mut self, place: u32) {
+        let mut lockers = self.opens.get(place).and_then(|open| open.lockers);
+        while let Some(locker) = lockers {
+            lockers = self.forget_locker(locker);
+        }
         let gone = self.gone;
         let Some(open) = self.opens.get_mut(place) else {
             return;
@@ -403,14 +440,17 @@ impl<F: Clone> State<F> {
 
     /// Whether a client has this state (TEST_STATEID).
     pub fn test(&self, client: ClientKey, state: &StateId) -> Status {
-        self.find_open(client, state).err().unwrap_or(Status::OK)
+        self.find_state(client, state).err().unwrap_or(Status::OK)
     }
 
     /// A client knows that a state is gone (FREE_STATEID). One of an open goes
     /// with a CLOSE.
-    pub fn free(&self, client: ClientKey, state: &StateId) -> Outcome<()> {
-        self.find_open(client, state)?;
-        Err(Status::LOCKS_HELD)
+    pub fn free(&mut self, client: ClientKey, state: &StateId) -> Outcome<()> {
+        let place = self.find_state(client, state)?;
+        match place & LOCKER {
+            0 => Err(Status::LOCKS_HELD),
+            _ => self.leave_locker(place & !LOCKER),
+        }
     }
 
     /// The opens of a client.

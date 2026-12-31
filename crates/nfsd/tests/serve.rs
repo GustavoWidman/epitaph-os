@@ -11,7 +11,11 @@ use nfs::{
     answer::{Answers, Opened, Stored},
     attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Kind, NewTime, Owner},
     handle::{Handle, StateId},
-    ops::{Channel, Claim, Compound, Listing, Making, New, Open, Operation, Request, Stable},
+    locks::{Span, WHOLE},
+    ops::{
+        Channel, Claim, Compound, Listing, Locker, Making, New, Open, Operation, Request, Stable,
+        Taking,
+    },
     rpc::{self, Credential, Message, Refusal, Target},
     status::{Failure, Status},
     xdr::{Reader, Writer},
@@ -54,7 +58,7 @@ fn open(client: &mut Client, owner: &[u8]) -> (StateId, Handle) {
             answers.done(Operation::PUTROOTFH).unwrap();
             answers.done(Operation::LOOKUP).unwrap();
             let opened = answers.open().unwrap();
-            assert_eq!((opened.flags, opened.delegation), (0, None));
+            assert_eq!((opened.flags, opened.delegation), (4, None));
             (opened.state, answers.handle().unwrap())
         },
     )
@@ -1350,6 +1354,27 @@ fn operations_need_all_of_their_arguments() {
         ),
         (Operation::COMMIT, &[Words(&[0, 0, 1])]),
         (
+            Operation::LOCK,
+            &[
+                Words(&[2, 0, 0, 0, 0, 1, 1, 0]),
+                STATE,
+                Words(&[0, 0, 0]),
+                Opaque(b"owner"),
+            ],
+        ),
+        (
+            Operation::LOCK,
+            &[Words(&[1, 0, 0, 0, 0, 1, 0]), STATE, Words(&[0])],
+        ),
+        (
+            Operation::LOCKT,
+            &[Words(&[1, 0, 0, 0, 1, 0, 0]), Opaque(b"owner")],
+        ),
+        (
+            Operation::LOCKU,
+            &[Words(&[1, 0]), STATE, Words(&[0, 0, 0, 1])],
+        ),
+        (
             Operation::WRITE,
             &[STATE, Words(&[0, 0, 2]), Opaque(b"some bytes")],
         ),
@@ -1504,10 +1529,14 @@ fn requests_may_be_anything() {
         ..mode(0o600)
     };
     let private = mode(0o600);
+    let span = Span {
+        range: WHOLE,
+        is_write: false,
+    };
     for round in 0..30_000 {
         let request = client.request(0, |compound| {
             compound.put(&handle);
-            match round % 11 {
+            match round % 13 {
                 9 => {
                     compound.put_root();
                     compound.open(&making(b"other", b"new", Making::IfMissing(&changes)));
@@ -1519,6 +1548,13 @@ fn requests_may_be_anything() {
                     compound.open(&making(b"other", b"made", how));
                     compound.commit(0, 9);
                 }
+                11 => {
+                    compound.open(&opening(b"other", Claim::Current));
+                    let (open, owner) = (StateId::CURRENT, &b"it"[..]);
+                    compound.lock(span, Taking::Now, Locker::New { open, owner });
+                    compound.unlock(WHOLE, StateId::CURRENT);
+                }
+                12 => compound.test_lock(WHOLE, true, b"it"),
                 0 => compound.read(state, 0, 100),
                 5 => compound.set_attributes(StateId::ANONYMOUS, &changes),
                 6 => {
