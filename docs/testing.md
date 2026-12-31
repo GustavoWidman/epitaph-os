@@ -1199,6 +1199,21 @@ machine is the aarch64 Linux guest. `EPITAPH_LTP` takes space-separated
 names from the first column of the lists, including exceptions, so a case
 can be checked on its own. Unknown names fail the run.
 
+`EPITAPH_LTP_LISTS` names other lists of the release to run instead: `cve`,
+which looks for old vulnerabilities, `fs`, `dio` and `sched`. No nightly run
+has them.
+
+```sh
+EPITAPH_LTP_LISTS="cve fs dio sched" nix develop -c cargo xtask test apps::ltp --arch x86_64 --kernel both
+```
+
+Their cases have 45 seconds each and their files on the root disk. Those that
+wait for a race of two threads try for minutes otherwise, so
+`LTP_RUNTIME_MUL` gives them a tenth of that: such a case shows that the calls
+work, but may miss the race. These lists have exceptions of their own, by the
+names in their first column and as the x86_64 guests have them, and
+`EPITAPH_LTP` picks cases from them too.
+
 ### xfstests
 
 `xfstests::odd` and `xfstests::even` run [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git),

@@ -33,13 +33,16 @@ let
       make -j$NIX_BUILD_CORES libs-all
       # The directories share the libraries but no object files.
       for file in testcases/kernel/{syscalls/*,ipc,pty,watchqueue,security/prot_hsymlinks}/Makefile \
-          testcases/network/nfsv4/locks/Makefile tools/apicmds/Makefile; do
+          testcases/network/nfsv4/locks/Makefile tools/apicmds/Makefile \
+          testcases/{cve,lib,commands/keyctl}/Makefile testcases/network/{can/cve,iptables,packet,sctp,sockets}/Makefile \
+          testcases/kernel/{containers/userns,controllers/cgroup,crypto,io/direct_io,io/writetest,sound}/Makefile \
+          testcases/kernel/{fs/*,mem/ksm,mem/thp,mem/vma,sched/*,security/dirty*}/Makefile; do
         dirname "$file"
       done | xargs -P "$NIX_BUILD_CORES" -n 1 make -o "$PWD/lib/libltp.a" all install -C
     '';
     installPhase = ''
       mkdir -p $out/runtest
-      cp runtest/{syscalls,pty,watchqueue,fcntl-locktests} $out/runtest/
+      cp runtest/{syscalls,pty,watchqueue,fcntl-locktests,cve,fs,dio,sched} $out/runtest/
     '';
     dontFixup = true;
   };
