@@ -3,6 +3,10 @@
 //!
 //! A [`Stream`] makes a page shorter and long again. A [`Shard`] keeps the pages
 //! of a part of a disk, each at the length it came to, in frames of a page each.
+//!
+//! Another kernel may go on with the frames, from the [`List`]s of a shard. **What
+//! is in them has the same form for all kernels that do**: a change to that needs
+//! a new version of the record's section for such disks.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,6 +14,7 @@
 extern crate alloc;
 
 mod entry;
+mod left;
 mod objects;
 mod row;
 mod shard;
@@ -17,7 +22,8 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub use objects::LONGEST;
+pub use left::{Left, List, Misplaced, ENTRIES};
+pub use objects::{LONGEST, SIZES};
 pub use shard::{Got, Shard, Short, Spare, Stored, What};
 pub use stream::{Packed, Stream, NAME};
 

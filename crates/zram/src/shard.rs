@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// How many entries are in a frame of the table.
-const ENTRIES: usize = PAGE / Entry::SIZE;
+pub const ENTRIES: usize = PAGE / Entry::SIZE;
 
 /// Some pages of a disk. A page is in the table with its [`Entry`], and what
 /// that names is in lists of frames. It names a place in a list and never the
@@ -21,13 +21,13 @@ const ENTRIES: usize = PAGE / Entry::SIZE;
 /// that a lock around it is held for a copy or two of less than a page.
 pub struct Shard<F> {
     /// The frames that have the entries, once one of them says something.
-    table: Vec<Option<F>>,
+    pub(crate) table: Vec<Option<F>>,
     pages: u32,
     /// Of each size, in order.
-    objects: Vec<Objects<F>>,
+    pub(crate) objects: Vec<Objects<F>>,
     /// The pages that are kept as they are, with their numbers.
-    whole: Row<(u32, F)>,
-    stored: Stored,
+    pub(crate) whole: Row<(u32, F)>,
+    pub(crate) stored: Stored,
 }
 
 /// How much is in a store.

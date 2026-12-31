@@ -380,3 +380,164 @@ fn packed_bytes_of_anybody() {
     assert!(good < 200_000);
     assert_eq!(stream.open(Got::Packed(PAGE * 3)), Err(Broken));
 }
+
+/// Another shard with the frames of `store`, which has none afterwards.
+fn moved(mut store: Store, pages: u32) -> Store {
+    let left = store.shard.leave();
+    let mut frames = Vec::new();
+    for list in List::all() {
+        let places = store.shard.places(list);
+        // In pieces, as a record has them.
+        for from in (0..places).step_by(5) {
+            let until = places.min(from + 5);
+            store.shard.frames_at(list, from..until, |what, frame| {
+                frames.push((list, what, Counted(frame.0.clone(), frame.1.clone())));
+            });
+        }
+    }
+    let count = store.count.clone();
+    count.set(count.get() + frames.len());
+    let stored = store.shard.stored();
+    let mut new = Store::new(pages);
+    for (list, what, frame) in frames {
+        new.shard.take_again(list, what, frame).unwrap();
+    }
+    new.shard.go_on(&left).unwrap();
+    assert_eq!(new.shard.stored(), stored);
+    new.count = count;
+    while store.shard.take_frame().is_some() {}
+    new
+}
+
+#[test]
+fn goes_on_with_its_frames() {
+    const PAGES: u32 = 2000;
+    let mut store = Store::new(PAGES);
+    let mut numbers = Random(23);
+    let mut model = BTreeMap::new();
+    for _ in 0..4 {
+        for _ in 0..2500 {
+            // Some of the table stays empty.
+            let at = numbers.below(PAGES as usize * 2 / 3) as u32;
+            if numbers.below(3) == 0 {
+                assert_eq!(store.forget(at), model.remove(&at).is_some());
+                continue;
+            }
+            let random = numbers.below(PAGE + 1);
+            let data = page(&mut numbers, random);
+            store.write(at, &data, usize::MAX).unwrap();
+            model.insert(at, data);
+        }
+        store = moved(store, PAGES);
+        for at in 0..PAGES {
+            let wanted = model.get(&at).copied().unwrap_or([0; PAGE]);
+            assert!(store.read(at) == Ok(wanted), "{at}");
+        }
+    }
+    let frames = store.frames();
+    let taken = core::iter::from_fn(|| store.shard.take_frame()).count();
+    assert_eq!((taken, store.count.get()), (frames, 0));
+}
+
+#[test]
+fn a_frame_has_its_place() {
+    let count = Rc::default();
+    let frame = || Counted::new(&count);
+    let mut store = Store::new(ENTRIES as u32 * 2);
+    let mut take = |list, what| store.shard.take_again(list, what, frame());
+    assert_eq!(take(List::Table, 1), Ok(()));
+    for (list, what) in [
+        (List::Table, 1),
+        (List::Table, 2),
+        (List::Objects(SIZES), 0),
+    ] {
+        assert_eq!(take(list, what), Err(Misplaced::Broken));
+    }
+    // More pages than the shard has.
+    let whole = (0..200_000).find_map(|page| take(List::Whole, page).err());
+    assert_eq!(whole, Some(Misplaced::Broken));
+
+    // 65 objects of 64 bytes are in two frames.
+    let left = |count| Left {
+        stored: Stored::default(),
+        objects: core::array::from_fn(|size| if size == 0 { count } else { 0 }),
+    };
+    let mut store = Store::new(100);
+    for _ in 0..2 {
+        store
+            .shard
+            .take_again(List::Objects(0), 0, frame())
+            .unwrap();
+    }
+    assert_eq!(store.shard.go_on(&left(64)), Err(Broken));
+    assert_eq!(store.shard.go_on(&left(129)), Err(Broken));
+    assert_eq!(store.shard.go_on(&left(65)), Ok(()));
+}
+
+/// The bytes in the frames, with those of one more kernel in mind.
+#[test]
+fn the_form_of_all_kernels() {
+    let mut store = Store::new(100);
+    let write = |store: &mut Store, at, what: What<'_, Counted>| {
+        while store.spare.lacks() {
+            store.spare.give(Counted::new(&store.count));
+        }
+        store.spare.lengthen().unwrap();
+        store.shard.put(at, what, 9, &mut store.spare).unwrap();
+    };
+    write(&mut store, 3, What::Filled(0x0102_0304));
+    write(&mut store, 4, What::Packed(&[7; 70]));
+    write(&mut store, 6, What::Packed(&[8; 100]));
+    let mut whole = Some(Counted::new(&store.count));
+    write(&mut store, 5, What::Whole(&mut whole));
+    let bytes = |list, at: usize| {
+        let mut bytes = Vec::new();
+        store.shard.frames_at(list, 0..1, |_, frame| {
+            bytes.extend_from_slice(&frame.0[at..at + 8]);
+        });
+        bytes
+    };
+    let table = [3, 4, 5, 6].map(|page| bytes(List::Table, page * 8));
+    assert_eq!(table[0], [4, 3, 2, 1, 0, 0, 0, 0x40]);
+    assert_eq!(table[1], [0, 0, 0, 0, 70, 0, 0, 0x80]);
+    assert_eq!(table[2], [0, 0, 0, 0, 0, 0, 0, 0xc0]);
+    assert_eq!(table[3], [1, 0, 0, 0, 100, 0, 0, 0x80]);
+    // Both are of the second size, 128 bytes.
+    assert_eq!(bytes(List::Objects(1), 0), [4, 0, 0, 0, 7, 7, 7, 7]);
+    assert_eq!(bytes(List::Objects(1), 128), [6, 0, 0, 0, 8, 8, 8, 8]);
+}
+
+/// A page whose bytes are broken takes no other one with it.
+#[test]
+fn a_broken_page_is_alone() {
+    const PAGES: u32 = 64;
+    let mut numbers = Random(29);
+    let pages: Vec<_> = (0..PAGES).map(|_| page(&mut numbers, 1000)).collect();
+    let mut store = Store::new(PAGES);
+    for (at, data) in (0..).zip(&pages) {
+        store.write(at, data, usize::MAX).unwrap();
+    }
+    store.shard.damage(|table| {
+        // The entry of page 9 has no such kind and length, that of page 11 is
+        // of an object that is another page's, and that of page 13 of one that
+        // is not there.
+        table.write(9 * 8, &[0xff; 8]);
+        let mut other = [0; 8];
+        table.read(12 * 8, &mut other);
+        table.write(11 * 8, &other);
+        table.write(13 * 8, &[0xff; 4]);
+        false
+    });
+    for (at, data) in (0..).zip(&pages) {
+        let wanted = match at {
+            9 | 11 | 13 => Err(Broken),
+            _ => Ok(*data),
+        };
+        assert!(store.read(at) == wanted, "{at}");
+    }
+    // They can be written again.
+    for at in [9, 11, 13] {
+        store.write(at, &pages[0], usize::MAX).unwrap();
+        assert!(store.read(at) == Ok(pages[0]), "{at}");
+    }
+}
