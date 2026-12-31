@@ -417,17 +417,26 @@ impl<T: Clone> Queue<T> {
         if self.is_dead() {
             return None;
         }
-        let answer = self.entries.values().next().map(|entry| Owed {
-            opcode: entry.opcode,
-            since: Some(entry.sent_at),
-        });
-        answer.or_else(|| {
+        let answer = self.entries.values().next();
+        answer.map(Entry::owed).or_else(|| {
             let is_left = !self.forgets.is_empty();
             is_left.then_some(Owed {
                 opcode: Opcode::Forget,
                 since: None,
             })
         })
+    }
+
+    /// The answer that the server owes for longest, but for locks that it has
+    /// somebody wait for. Those may take any time until it is asked to give
+    /// them up.
+    pub fn owes_soon(&self) -> Option<Owed> {
+        if self.is_dead() {
+            return None;
+        }
+        let is_wait = |entry: &Entry<T>| entry.opcode == Opcode::Setlkw && !entry.interrupted;
+        let answer = self.entries.values().find(|entry| !is_wait(entry));
+        answer.map(Entry::owed)
     }
 
     /// Two counts, of what the server was given and of what it did. While they
@@ -742,6 +751,21 @@ impl<T: Clone> Queue<T> {
         }
     }
 
+    /// [`Queue::interrupt`] for every request like `opcode` that the server was
+    /// not asked to give up yet.
+    pub fn interrupt_all(&mut self, opcode: Opcode) {
+        let mut last = 0;
+        loop {
+            let mut later = self.entries.range(last + 1..);
+            let next = later.find(|(_, own)| own.opcode == opcode && !own.interrupted);
+            let Some((&key, _)) = next else {
+                return;
+            };
+            self.interrupt(key);
+            last = key;
+        }
+    }
+
     fn ask_to_stop(&mut self, key: u64) {
         if self.interrupting {
             self.interrupts.insert(key);
@@ -914,6 +938,13 @@ impl<T: Clone> Queue<T> {
 }
 
 impl<T> Entry<T> {
+    fn owed(&self) -> Owed {
+        Owed {
+            opcode: self.opcode,
+            since: Some(self.sent_at),
+        }
+    }
+
     fn is_orphan(&self) -> bool {
         self.how.orphan || self.abandoned
     }
@@ -946,7 +977,10 @@ mod tests {
     use core::iter;
 
     use super::*;
-    use crate::{noise::Noise, proto::MINOR};
+    use crate::{
+        noise::Noise,
+        proto::{LkIn, MINOR},
+    };
 
     const ROOM: usize = 1 << 16;
     const CALL: How = How {
@@ -1332,6 +1366,38 @@ mod tests {
         // One that does not know interrupts hears of none again.
         assert!(queue.reply(device, first | 1, -38, 0).is_ok());
         queue.interrupt(late);
+        assert!(!queue.is_readable());
+    }
+
+    #[test]
+    fn requests_of_one_kind_are_interrupted_once() {
+        let (mut queue, device) = queue();
+        let lock = |queue: &mut Queue<u32>| {
+            let request = Request::set_lock(1, LkIn::default(), true);
+            let key = queue.send(&request, Ids::default(), CALL, 1, 0).unwrap();
+            (key, queue.read(device))
+        };
+        let (first, second) = (lock(&mut queue), lock(&mut queue));
+        queue.put(1, CALL);
+        let other = queue.read(device);
+        assert_eq!(queue.owes_soon().unwrap().opcode, Opcode::Statfs);
+        assert!(queue.reply(device, other, -5, 0).is_ok());
+        queue.interrupt_all(Opcode::Setlkw);
+        assert_eq!(queue.interrupted(), Some(first.1));
+        assert_eq!(queue.interrupted(), Some(second.1));
+        queue.interrupt_all(Opcode::Setlkw);
+        assert!(!queue.is_readable());
+        // It owes them from then on, and any other request from the start.
+        for unique in [first.1, second.1] {
+            assert_eq!(queue.owes_soon().unwrap().opcode, Opcode::Setlkw);
+            assert!(queue.reply(device, unique, -4, 0).is_ok());
+        }
+        assert_eq!(queue.owes_soon(), None);
+        // One that comes later is asked for, and the others are not again.
+        let third = lock(&mut queue);
+        assert!(queue.owes_soon().is_none() && queue.owes().is_some());
+        queue.interrupt_all(Opcode::Setlkw);
+        assert_eq!(queue.interrupted(), Some(third.1));
         assert!(!queue.is_readable());
     }
 

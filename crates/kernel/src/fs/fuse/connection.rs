@@ -754,6 +754,14 @@ impl Connection {
         Ok(())
     }
 
+    /// Has the server give up every lock that it keeps somebody waiting for.
+    /// Whoever wants one asks for it again.
+    pub fn put_locks_off(&self) {
+        if self.has(flags::POSIX_LOCKS | flags::FLOCK_LOCKS) {
+            self.change(|queue| queue.interrupt_all(Opcode::Setlkw));
+        }
+    }
+
     /// Hands the server everything again that it has read and not answered.
     pub fn resend(self: &Arc<Self>) {
         let ending = self.change(|queue| queue.resend());

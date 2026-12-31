@@ -85,6 +85,8 @@ impl Gate {
                 write_at = now + ROUND;
                 super::write_back();
             }
+            // Whoever has one may stand at the gate.
+            each_connection(|connection| connection.put_locks_off());
             let (moved, owed, is_done) = (moves(), oldest_owed(), are_done());
             if owed != oldest {
                 (oldest, passed_at) = (owed, None);
@@ -161,37 +163,29 @@ fn oldest_owed() -> Option<u64> {
 /// A line for each server that owes something, or one for all of them if that
 /// is over by now and there will be more.
 pub fn who_owes() -> String {
-    let lines = lines(Duration::ZERO);
+    let owed = |(_, connection): (u64, Arc<Connection>)| {
+        let owed = owes(&connection)?;
+        Some(format!("files: {}\n", line(&connection, owed.opcode)))
+    };
+    let lines: String = connections(0).filter_map(owed).collect();
     match lines.is_empty() {
         true => String::from("files: the servers of FUSE always get more to do\n"),
         false => lines,
     }
 }
 
-/// A line for each server that has owed something for `long`.
-fn lines(long: Duration) -> String {
-    let mut all = String::new();
-    for (_, connection) in connections(0) {
-        let Some(owed) = owes(&connection) else {
-            continue;
-        };
-        let since = owed.since.map(Instant::from_nanos);
-        let lasts = since.map_or(Duration::ZERO, |it| {
-            time::now().saturating_duration_since(it)
-        });
-        if lasts >= long {
-            all += &format!("files: {}\n", line(&connection, owed.opcode));
-        }
-    }
-    all
-}
-
 /// What keeps programs from resting while they run, a line for each server that
-/// has not answered for longer than it has once they are to rest.
+/// has not answered for longer than it has once they are to rest. A lock that
+/// somebody waits for is no such thing before the server is asked to give it up.
 pub fn in_the_way() -> Vec<String> {
-    let all = lines(SILENCE);
-    let without_part = all.lines().filter_map(|line| line.strip_prefix("files: "));
-    without_part.map(String::from).collect()
+    let now = time::now();
+    let late = |(_, connection): (u64, Arc<Connection>)| {
+        let owed = connection.with(|queue| queue.owes_soon())?;
+        let since = Instant::from_nanos(owed.since?);
+        let is_late = now.saturating_duration_since(since) >= SILENCE;
+        is_late.then(|| line(&connection, owed.opcode))
+    };
+    connections(0).filter_map(late).collect()
 }
 
 fn line(connection: &Arc<Connection>, opcode: Opcode) -> String {

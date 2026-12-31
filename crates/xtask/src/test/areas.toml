@@ -316,7 +316,7 @@ paths = [
 ]
 aarch64 = [
     "disk::nfs_silent", "services::nfs_down", "store::fuse", "user::fuse_deep",
-    "user::fuse_files", "user::fuse_held", "user::fuse_killed",
+    "user::fuse_files", "user::fuse_held", "user::fuse_killed", "user::fuse_locks",
     "user::fuse_memory", "user::fuse_model", "user::fuse_notices",
     "user::fuse_order", "user::fuse_owed", "user::fuse_pages",
     "user::fuse_requests", "user::fuse_rests", "user::fuse_rights",

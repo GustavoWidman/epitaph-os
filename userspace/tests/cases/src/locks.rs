@@ -12,6 +12,7 @@ pub const F_SETLK: u64 = 6;
 pub const F_SETLKW: u64 = 7;
 pub const F_OFD_GETLK: u64 = 36;
 pub const F_OFD_SETLK: u64 = 37;
+pub const F_OFD_SETLKW: u64 = 38;
 
 pub const F_RDLCK: i16 = 0;
 pub const F_WRLCK: i16 = 1;
