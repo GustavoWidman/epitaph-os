@@ -90,6 +90,15 @@ impl Queue {
         Ok(unsafe { call::call(ATTACH, args) }? as u32)
     }
 
+    /// Serves the datagrams of the UDP socket `fd`, and returns its handle. The
+    /// descriptor can be closed after that. A kernel that cannot do this fails
+    /// with `EINVAL`.
+    pub fn attach_datagrams(&self, fd: i32) -> Result<u32> {
+        let args = [self.fd as u64, fd as u64, DATAGRAMS.into(), 0, 0, 0];
+        // SAFETY: the call takes no memory.
+        Ok(unsafe { call::call(ATTACH, args) }? as u32)
+    }
+
     /// A new Linux descriptor of what `handle` names.
     pub fn descriptor(&self, handle: u32) -> Result<i32> {
         let args = [self.fd as u64, handle.into(), 0, 0, 0, 0];
@@ -124,19 +133,34 @@ impl Queue {
         Ok(unsafe { call::call(TURN, args) }? as usize)
     }
 
-    /// Where the bytes that `event` lends are.
+    /// Where what `event` lends starts. For a [`RUN`] that is the [`Label`],
+    /// and the bytes are right behind it.
     pub fn address(&self, event: &Event) -> u64 {
         self.place.base + event.at
     }
 
-    /// The bytes that `event` lends.
+    /// The label of the [`RUN`] that `event` tells of.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Queue::lent`], and `event` is a [`RUN`].
+    pub unsafe fn label<'a>(&self, event: &Event) -> &'a Label {
+        // SAFETY: the kernel wrote it there, at a multiple of 64.
+        unsafe { &*(self.address(event) as *const Label) }
+    }
+
+    /// The bytes that `event` lends, without the label of a [`RUN`].
     ///
     /// # Safety
     ///
     /// They were lent by this queue and not released or given away, and are
     /// not for as long as this is used.
     pub unsafe fn lent<'a>(&self, event: &Event) -> &'a [u8] {
-        let data = self.address(event) as *const u8;
+        let label = match event.kind {
+            RUN => size_of::<Label>() as u64,
+            _ => 0,
+        };
+        let data = (self.address(event) + label) as *const u8;
         // SAFETY: the kernel writes nothing to what it lends.
         unsafe { core::slice::from_raw_parts(data, event.len as usize) }
     }
