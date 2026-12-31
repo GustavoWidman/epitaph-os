@@ -85,6 +85,10 @@ x86_64_nmi_entry:
     wrgsbase rbx
 4:
     pop_registers
+// As `clear_buffers` does, for the case that a program goes on.
+.global x86_64_clear_after_nmi
+x86_64_clear_after_nmi:
+    verw word ptr [rip + x86_64_any_segment]
     iretq
 
 .extern x86_64_machine_check

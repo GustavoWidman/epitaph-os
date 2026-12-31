@@ -2,24 +2,29 @@
 //! that keep some of it from that, and what is left.
 
 #[cfg(feature = "ktest")]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 use core::{
     arch::{
         asm,
         x86_64::{__cpuid, __cpuid_count, CpuidResult},
     },
     fmt::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use errata::{
     branches::Step,
     leaks::Leak,
-    x86_64::leaks::{Facts, Registers, Threads, STIBP},
+    x86_64::{
+        buffers::{Wish, Wishes},
+        leaks::{Facts, Registers, Threads, STIBP},
+        Vendor,
+    },
 };
 use spin::Once;
 
 use super::{
-    control::IA32_EFER,
+    control::{read_cr0, write_cr0, CR0_WP, IA32_EFER},
     cpu::{identity, read_msr, write_msr},
     microcode,
 };
@@ -71,9 +76,9 @@ fn facts() -> Facts {
         extended21_ecx: leaf(0x8000_0021, 0).ecx,
         // The threads of a core, and those of an AMD core by its own leaf.
         has_threads: leaf(0xb, 0).ebx & 0xffff > 1 || leaf(0x8000_001e, 0).ebx >> 8 & 0xff != 0,
-        microcode: match cpu.is_zen2() {
-            true => microcode::revision(),
-            false => 0,
+        microcode: match cpu.vendor {
+            Vendor::Amd => microcode::revision(),
+            _ => 0,
         },
         capabilities,
         options: match Facts::has_options(leaf7.edx, capabilities) {
@@ -91,7 +96,10 @@ pub(super) fn guards() -> bool {
 /// Runs on each CPU, the first one before the others.
 pub(super) fn init_cpu() {
     let facts = facts();
-    let registers = facts.registers(guards());
+    let registers = Registers {
+        buffers: facts.buffers(guards(), &wishes()),
+        ..facts.registers(guards())
+    };
     let set = |msr, bits| {
         if bits != 0 {
             write_msr(msr, read_msr(msr) | bits);
@@ -100,7 +108,101 @@ pub(super) fn init_cpu() {
     set(IA32_SPEC_CTRL, registers.speculation);
     set(IA32_EFER, registers.efer);
     set(DE_CFG, registers.decode);
-    FIRST.call_once(|| (facts, registers));
+    FIRST.call_once(|| {
+        if !registers.buffers.programs {
+            leave_buffers_to_programs();
+        }
+        CLEARS_BEFORE_HALT.store(registers.buffers.halts, Ordering::Relaxed);
+        (facts, registers)
+    });
+}
+
+/// What the command line says of the leaks that [`clear_buffers`] guards
+/// against.
+fn wishes() -> Wishes {
+    let wish = |option| cmdline::value(option).map_or(Wish::None, Wish::read);
+    Wishes {
+        mds: wish("mds"),
+        tsx_async_abort: wish("tsx_async_abort"),
+        mmio_stale_data: wish("mmio_stale_data"),
+        reg_file_data_sampling: wish("reg_file_data_sampling"),
+        tsa: wish("tsa"),
+    }
+}
+
+unsafe extern "C" {
+    static x86_64_any_segment: u16;
+    static x86_64_clear_before_iretq: u8;
+    static x86_64_clear_before_sysretq: u8;
+    static x86_64_clear_after_nmi: u8;
+}
+
+static CLEARS_BEFORE_HALT: AtomicBool = AtomicBool::new(false);
+
+/// Where the kernel clears the buffers on the way to a program.
+fn exits() -> [*const u8; 3] {
+    [
+        &raw const x86_64_clear_before_iretq,
+        &raw const x86_64_clear_before_sysretq,
+        &raw const x86_64_clear_after_nmi,
+    ]
+}
+
+/// The first 4 bytes of an instruction of 7, as long as the `verw`, that does
+/// nothing. The others are zeros.
+const NOTHING: u32 = 0x0080_1f0f;
+
+/// Puts [`NOTHING`] in place of each `verw` on the way to a program. The first
+/// CPU does so before there are programs or other CPUs.
+fn leave_buffers_to_programs() {
+    let control = read_cr0();
+    // SAFETY: the kernel's code cannot be written without. It is written at the
+    // addresses that it runs at. No other CPU runs, and this one gets to the
+    // code that changes after the `cpuid`, which has it forget what it fetched.
+    // An NMI may come earlier, and finds one of the two instructions whole.
+    unsafe {
+        write_cr0(control & !CR0_WP);
+        for exit in exits() {
+            asm!(
+                "mov dword ptr [{at}], {first:e}",
+                "mov dword ptr [{at} + 3], 0",
+                at = in(reg) exit,
+                first = in(reg) NOTHING,
+                options(nostack, preserves_flags)
+            );
+        }
+        write_cr0(control);
+    }
+    __cpuid(0);
+}
+
+/// Has this CPU clear what is left in the buffers of its core, if its microcode
+/// can.
+fn clear_buffers() {
+    // SAFETY: this reads a descriptor and changes ZF.
+    unsafe { asm!("verw word ptr [rip + {}]", sym x86_64_any_segment, options(nostack)) };
+}
+
+/// Clears them if the CPU is about to halt and others would see them then.
+pub(super) fn clear_before_halt() {
+    if CLEARS_BEFORE_HALT.load(Ordering::Relaxed) {
+        clear_buffers();
+    }
+}
+
+/// Whether to clear them, with a `verw` of a word in memory, just before a guest
+/// goes on.
+#[cfg(feature = "ktest")]
+pub(super) fn clears_for_guests() -> bool {
+    buffers().guests
+}
+
+#[cfg(feature = "ktest")]
+fn buffers() -> errata::x86_64::buffers::Buffers {
+    let first = FIRST.get();
+    first
+        .map(|(_, registers)| registers.buffers)
+        .unwrap_or_default()
 }
 
 /// Whether the first CPU has `leak`.
@@ -196,6 +298,17 @@ pub(crate) fn tell(leak: Leak, out: &mut dyn Write) -> fmt::Result {
 #[cfg(feature = "ktest")]
 pub(crate) fn unlike_written() -> Option<&'static str> {
     let registers = facts().registers(guards());
+    let clears = |exit: *const u8| {
+        // SAFETY: the code is there, and nobody changes it any more.
+        let first = unsafe { exit.cast::<u32>().read_unaligned() };
+        first != NOTHING
+    };
+    if exits()
+        .into_iter()
+        .any(|exit| clears(exit) != buffers().programs)
+    {
+        return Some("a way to programs");
+    }
     [
         ("IA32_SPEC_CTRL", IA32_SPEC_CTRL, registers.speculation),
         ("DE_CFG", DE_CFG, registers.decode),

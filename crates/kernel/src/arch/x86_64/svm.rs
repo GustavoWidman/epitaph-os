@@ -156,7 +156,7 @@ pub(crate) fn prepare() -> Result<(), Errno> {
     // Two that come at the same time both make it, and one is dropped.
     if !COMMON.is_completed() {
         let common = Common::new()?;
-        let clears_buffers = leaks::guards() && leaks::has(Leak::Tsa);
+        let clears_buffers = leaks::clears_for_guests();
         CLEARS_BUFFERS.store(clears_buffers, Ordering::Relaxed);
         COMMON.call_once(|| common);
     }

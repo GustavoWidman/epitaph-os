@@ -44,6 +44,7 @@ impl cpu::Cpu for Cpu {
     }
 
     fn wait_for_interrupt(self) {
+        super::leaks::clear_before_halt();
         // `sti` takes effect after the next instruction, so no interrupt
         // can land between it and `hlt`.
         unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
