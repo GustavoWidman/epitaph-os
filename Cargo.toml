@@ -73,6 +73,7 @@ members = [
   "crates/usb",
   "crates/vfs",
   "crates/virtio",
+  "crates/watchdog",
   "crates/wireguard",
   "crates/xtask",
   "crates/zram",
