@@ -27,6 +27,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── errata/        # which cpus leak or misbehave, by linux's lists
+│   ├── microcode/     # which update of its microcode a cpu takes, and whether it may
 │   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── sched/         # which thread runs next, and who may ask to be it
@@ -306,9 +307,19 @@ The guest of a virtual machine is one more program in this respect. With the lea
 
 Arm CPUs without `CSV2` need a call to the firmware against Spectre v2 (`ARCH_WORKAROUND_1`), which the kernel does not make.
 
-A hypervisor guards itself and its guests from each other, and not the programs of one guest. The kernel loads no microcode: the firmware or the hypervisor has to.
+A hypervisor guards itself and its guests from each other, and not the programs of one guest.
 
 `cargo test -p errata` checks the lists and the words, `ktest::smp::control_registers` reads the registers back on each CPU, and `user::cpu_leaks` reads the files on both kernels. `user::branch_guesses` asks for what the `prctl` has, and `ktest::smp::guarded_branches` counts how often a CPU forgets.
+
+### Microcode
+
+An update from the maker of the CPU may mend a leak, or give the CPU what a guard needs, such as `IBPB`. The kernel loads it from [the archive in front of the initramfs](boot.md#uefi-path), on the first CPU before it asks what the CPU has and leaks, and on each other CPU as it starts. A CPU keeps its update until the power goes off, so a kernel that another one starts loads only a newer one. Nothing loads an update later, and none is loaded in a virtual machine, whose hypervisor has to do it, or with `dis_ucode_ldr` on the command line.
+
+The `microcode` crate reads the files and chooses. A broken file means that there is no update, and a line in the log says so. An Intel CPU checks the signature of its update itself. So does an AMD one, but Zen CPUs up to a certain revision can be made to take an update that AMD did not sign. As on Linux, such a CPU gets only an update whose SHA-256 digest the kernel has in its list, `crates/microcode/src/digests.txt`, and one for fixed firmware goes only to a CPU that has it. There is no option to turn that off.
+
+The log has the revision under `microcode:`, and so do `/proc/cpuinfo` and, outside a virtual machine, `/sys/devices/system/cpu/cpu*/microcode`.
+
+`cargo test -p microcode` checks the choice and what a broken file does. `ktest::smp::refused_microcode` checks that the kernel goes on when a CPU refuses a write, or a read as some hypervisors refuse that of the revision. No test loads an update, for which it takes a real CPU with an old one.
 
 ## What an AArch64 program can use
 
