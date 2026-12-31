@@ -2068,7 +2068,7 @@ pub(crate) fn boots<'a>(
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .filter(|script| script.arch.is_none_or(|only| only == target))
-                    .filter(|script| script.board.is_none() || target == Target::Aarch64)
+                    .filter(|script| script.board.is_none_or(|board| board.target() == target))
                     .partition(|script| script.is_alone());
                 // No script runs after the one that resets the machine.
                 scripts.sort_by_key(|script| script.resets());
