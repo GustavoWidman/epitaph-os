@@ -151,7 +151,7 @@ struct At {
 }
 
 /// The things of all sections, each with the number of its filesystem.
-fn joined<'a, S: Section, T>(
+pub(super) fn joined<'a, S: Section, T>(
     sections: &'a [S],
     of: impl Fn(&'a S) -> (u32, &'a [T]),
 ) -> Result<Vec<(u32, &'a T)>, Error> {
@@ -163,7 +163,7 @@ fn joined<'a, S: Section, T>(
     Ok(all)
 }
 
-fn place_of<T, K: Ord>(
+pub(super) fn place_of<T, K: Ord>(
     all: &[(u32, &T)],
     key: impl Fn(&T) -> K,
     filesystem: u32,
@@ -175,13 +175,13 @@ fn place_of<T, K: Ord>(
 }
 
 /// Whether the things of each filesystem are in the order of `key`, each once.
-fn in_order<T, K: Ord>(all: &[(u32, &T)], key: impl Fn(&T) -> K) -> bool {
+pub(super) fn in_order<T, K: Ord>(all: &[(u32, &T)], key: impl Fn(&T) -> K) -> bool {
     let key = |(at, one): &(u32, &T)| (*at, key(one));
     all.is_sorted_by(|one, next| key(one) < key(next))
 }
 
 /// Whether no two of `keys` are the same, which has them sorted.
-fn is_once<K: Ord + Copy>(keys: &mut [K]) -> bool {
+pub(super) fn is_once<K: Ord + Copy>(keys: &mut [K]) -> bool {
     sort_by_key(keys, |key| *key);
     keys.is_sorted_by(|one, next| one < next)
 }

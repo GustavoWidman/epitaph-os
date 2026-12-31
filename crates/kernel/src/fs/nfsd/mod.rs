@@ -43,6 +43,7 @@ use ::nfsd::limits::{bit, Limits, MINORS};
 use abi::Errno;
 use vfs::Result;
 
+pub use self::server::PLACE_BYTES;
 use self::{
     caches::Caches,
     connection::prepare,

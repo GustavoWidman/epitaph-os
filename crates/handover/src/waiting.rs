@@ -10,9 +10,9 @@ use crate::{
     order::sort_by_key,
     parts::{
         Attribute, Datagrams, FrameMarks, Frames, FurtherOptions, Holder, MessageQueue,
-        NetlinkSocket, Notices, PacketRing, PacketSocket, Payload, Pipe, PosixQueue, RawSocket,
-        SentDatagram, SocketFilter, SocketProgram, TcpConnection, TcpSocket, TunQueue, UdpSocket,
-        UnixSocket, Waiting,
+        NetlinkSocket, NfsServerConnection, Notices, PacketRing, PacketSocket, Payload, Pipe,
+        PosixQueue, RawSocket, SentDatagram, SocketFilter, SocketProgram, TcpConnection, TcpSocket,
+        TunQueue, UdpSocket, UnixSocket, Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -131,6 +131,14 @@ impl Holder {
     pub fn connection(socket: u32) -> Self {
         Self {
             kind: TcpConnection::KIND,
+            number: socket,
+        }
+    }
+
+    /// The requests that a server of NFS took from the socket with this number.
+    pub fn nfs_requests(socket: u32) -> Self {
+        Self {
+            kind: NfsServerConnection::KIND,
             number: socket,
         }
     }
@@ -321,6 +329,9 @@ impl Record {
         let pipes = self.pipes.iter().map(of_pipe);
         let sockets = self.unix_sockets.iter().map(of_socket);
         let connections = self.tcp_connections.iter().map(of_connection);
+        let of_server =
+            |own: &NfsServerConnection| (Holder::nfs_requests(own.socket), own.waiting.into());
+        let servers = self.nfs_server_connections.iter().map(of_server);
         let of_queue = |queue: &MessageQueue| (Holder::messages(queue.number), queue.waiting());
         let queues = self.message_queues.iter().map(of_queue);
         let of_queue = |queue: &PosixQueue| {
@@ -331,6 +342,7 @@ impl Record {
         pipes
             .chain(sockets)
             .chain(connections)
+            .chain(servers)
             .chain(self.takers_of_datagrams())
             .chain(self.takers_of_frames())
             .chain(self.takers_of_notices())

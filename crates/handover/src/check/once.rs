@@ -4,9 +4,9 @@
 
 use alloc::vec::Vec;
 
-use super::{find, list_of, mounts::inode_at, sort_by_key};
+use super::{find, list_of, mounts::inode_at, nfsd, sort_by_key};
 use crate::{
-    parts::{Lock, Locks, Place, SocketKind, To, UnixAddress, UnixSocket, Watches},
+    parts::{Locks, Place, SocketKind, To, UnixAddress, UnixSocket, Watches},
     section::Section,
     Error, Record, Why,
 };
@@ -21,33 +21,49 @@ pub fn check(record: &Record) -> Result<(), Error> {
 /// The inode of a file, whether a lock is one of `flock`, and its first byte.
 type At = ((u32, u64), bool, u64);
 
-/// Whether no two locks on a file exclude each other. Those of one owner are on
-/// bytes of their own, too.
+/// Whether no two locks on a file exclude each other, those that clients of NFS
+/// have among them. Those of one owner are on bytes of their own, too.
 fn check_locks(record: &Record) -> Result<(), Why> {
-    let mut all: Vec<(At, &Lock)> = list_of(record.locks.iter().map(|own| own.locks.len()).sum())?;
+    let of_clients = nfsd::locks(record)?;
+    let count = record
+        .locks
+        .iter()
+        .map(|own| own.locks.len())
+        .sum::<usize>();
+    // Each with its last byte, and whether it is for its owner alone.
+    let mut all: Vec<(At, u64, bool)> = list_of(count + of_clients.len())?;
+    // Nobody else in the record names a file that the kernel makes itself by its
+    // inode.
+    let inode_of = |file: u32| {
+        let file = find(&record.files, |at| at.number, file)?;
+        inode_at(record, place_of(&file.to)?).ok()
+    };
     for own in &record.locks {
-        let file = find(&record.files, |file| file.number, own.file);
-        // Nobody else in the record names a file that the kernel makes itself by
-        // its inode.
-        let inode = file.and_then(|file| inode_at(record, place_of(&file.to)?).ok());
-        if let Some(inode) = inode {
+        if let Some(inode) = inode_of(own.file) {
             let locks = own.locks.iter();
-            all.extend(locks.map(|lock| ((inode, own.is_whole, lock.first), lock)));
+            all.extend(locks.map(|lock| {
+                let place = (inode, own.is_whole, lock.first);
+                (place, lock.last, lock.is_exclusive)
+            }));
         }
     }
-    sort_by_key(&mut all, |(place, _)| *place);
+    all.extend(of_clients.iter().filter_map(|(file, lock)| {
+        let place = (inode_of(*file)?, false, lock.first);
+        Some((place, lock.last, lock.is_exclusive))
+    }));
+    sort_by_key(&mut all, |(place, ..)| *place);
     let of_file = |(inode, is_whole, _): At| (inode, is_whole);
-    for of_file in all.chunk_by(|(one, _), (next, _)| of_file(*one) == of_file(*next)) {
+    for of_file in all.chunk_by(|one, next| of_file(one.0) == of_file(next.0)) {
         // The last byte that somebody has, and the last one that somebody has
         // alone, of all that begin before.
         let (mut shared, mut alone) = (None, None);
-        for (_, lock) in of_file {
-            let first = Some(lock.first);
-            if alone >= first || lock.is_exclusive && shared >= first {
+        for &((_, _, first), last, is_exclusive) in of_file {
+            let first = Some(first);
+            if alone >= first || is_exclusive && shared >= first {
                 return Err(Why::Value("two that exclude each other"));
             }
-            shared = shared.max(Some(lock.last));
-            if lock.is_exclusive {
+            shared = shared.max(Some(last));
+            if is_exclusive {
                 alone = shared;
             }
         }

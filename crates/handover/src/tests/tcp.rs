@@ -288,7 +288,7 @@ fn a_connection_is_that_of_a_socket() {
     let wanted = "tcp connection: not one for each socket that has one";
     let gone = after(|record| drop(record.tcp_connections.pop()));
     assert_eq!(gone, wanted);
-    let of_other = after(|record| record.tcp_connections[1].socket = 9);
+    let of_other = after(|record| record.tcp_connections.last_mut().unwrap().socket = 9);
     assert_eq!(of_other, wanted);
     let unsaid = after(|record| {
         let socket = &mut record.tcp_sockets[3];
@@ -402,6 +402,7 @@ fn a_connection_has_the_bytes_that_it_says() {
 #[test]
 fn what_connections_need_counts() {
     let mut record = sample::x86();
+    super::nfsd::take_away(&mut record);
     // Their names count by themselves.
     record.heard.clear();
     record.tcp_connections[0].sending.queued = (3 << 16) + 5000;

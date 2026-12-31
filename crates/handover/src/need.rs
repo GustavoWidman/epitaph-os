@@ -7,8 +7,9 @@ use core::ops::Range;
 use crate::{
     parts::{
         AutofsNode, BpfMapKind, BpfProgram, BpfPurpose, CallLimit, Contents, Keymap, Kind,
-        MadeInterface, MadeOf, MappedTarget, MemoryDisk, MemoryNode, NexthopWay, Object, Owner,
-        RouteWay, Run, RunMarks, TargetKind, Typed, VirtualConsole, WaitNow, INSTRUCTION_BYTES,
+        MadeInterface, MadeOf, MappedTarget, MemoryDisk, MemoryNode, NexthopWay, NfsServerClient,
+        Object, Owner, RouteWay, Run, RunMarks, TargetKind, Typed, VirtualConsole, WaitNow,
+        INSTRUCTION_BYTES,
     },
     waiting::PART,
     Bytes, Record, PAGE_SIZE,
@@ -171,6 +172,22 @@ pub struct Costs {
     pub nfs_file: u64,
     pub nfs_open: u64,
     pub nfs_owner: u64,
+    /// A server of NFS that runs, each of its threads, one of its clients or a
+    /// name of one that is gone, a session of a client, and a slot of that. They
+    /// are without the bytes of names, handles and answers.
+    pub nfs_server: u64,
+    pub nfs_server_worker: u64,
+    pub nfs_server_client: u64,
+    pub nfs_server_session: u64,
+    pub nfs_server_slot: u64,
+    /// What a client has open there, an owner of locks or a state that was taken
+    /// from it, and a connection.
+    pub nfs_server_open: u64,
+    pub nfs_server_owner: u64,
+    pub nfs_server_connection: u64,
+    /// A place for a client, a session, an open or an owner. There are as many as
+    /// the highest that is taken says.
+    pub nfs_server_place: u64,
     /// The connection to a server of FUSE with its filesystem, a file of one that
     /// the kernel knows, an open file or device, and who may have locks there.
     pub fuse_connection: u64,
@@ -293,6 +310,7 @@ impl Record {
             + of_autofs.sum::<u64>()
             + self.bytes_for_overlays(costs)
             + self.bytes_for_nfs(costs)
+            + self.bytes_for_nfs_servers(costs)
             + self.bytes_for_fuse(costs)
             + attributes.sum::<u64>()
             + self.pages_of_files() * costs.page_of_file
@@ -327,6 +345,65 @@ impl Record {
             + files.sum::<u64>()
             + opens.sum::<usize>() as u64 * costs.nfs_open
             + owners.sum::<usize>() as u64 * costs.nfs_owner
+    }
+
+    /// The bytes that a kernel takes to go on with its servers of NFS.
+    fn bytes_for_nfs_servers(&self, costs: &Costs) -> u64 {
+        let running = self
+            .nfs_servers
+            .iter()
+            .filter_map(|own| own.running.as_ref());
+        let servers = running.map(|own| {
+            let workers = u64::from(own.workers) * costs.nfs_server_worker;
+            costs.nfs_server + workers + own.name.0.len() as u64 * costs.byte
+        });
+        let of_clients = self.nfs_server_clients.iter().map(|all| {
+            let clients = all.clients.iter().map(|one| &one.name);
+            let before = all.before.iter().map(|one| &one.name);
+            let names = clients.chain(before).chain(&all.leaving);
+            let bytes: usize = names.clone().map(|name| name.0.len()).sum();
+            names.count() as u64 * costs.nfs_server_client + bytes as u64 * costs.byte
+        });
+        let sessions = self.nfs_server_sessions.iter().map(|own| {
+            let kept = own.slots.iter().filter_map(|slot| slot.kept.as_ref());
+            let bytes: usize = kept.map(|kept| kept.0.len()).sum();
+            costs.nfs_server_session
+                + own.slots.len() as u64 * costs.nfs_server_slot
+                + bytes as u64 * costs.byte
+        });
+        let of_opens = self.nfs_server_opens.iter().map(|all| {
+            let opens = all.opens.iter();
+            let opens = opens.map(|open| open.owner.0.len() + open.handle.0.len());
+            let owners = all.owners.iter().map(|owner| owner.owner.0.len());
+            let bytes: usize = opens.chain(owners).sum();
+            all.opens.len() as u64 * costs.nfs_server_open
+                + (all.owners.len() + all.revoked.len()) as u64 * costs.nfs_server_owner
+                + all.locks.len() as u64 * costs.lock
+                + bytes as u64 * costs.byte
+        });
+        let connections = self
+            .nfs_server_connections
+            .iter()
+            .map(|own| costs.nfs_server_connection + u64::from(own.waiting) * costs.buffer_byte);
+        servers.sum::<u64>()
+            + of_clients.sum::<u64>()
+            + sessions.sum::<u64>()
+            + of_opens.sum::<u64>()
+            + connections.sum::<u64>()
+            + self.places_of_nfs_servers() * costs.nfs_server_place
+    }
+
+    /// How many places the tables of servers have at least.
+    fn places_of_nfs_servers(&self) -> u64 {
+        let clients = self.nfs_server_clients.iter();
+        let clients = clients.map(|all| (all.net, all.clients.last().map(NfsServerClient::place)));
+        let sessions = self.nfs_server_sessions.iter();
+        let sessions = sessions.map(|own| (own.net, Some(own.place())));
+        let opens = self.nfs_server_opens.iter();
+        let opens = opens.map(|all| (all.net, all.opens.last().map(|open| open.place)));
+        let owners = self.nfs_server_opens.iter();
+        let owners = owners.map(|all| (all.net, all.owners.last().map(|owner| owner.place)));
+        places_to(clients) + places_to(sessions) + places_to(opens) + places_to(owners)
     }
 
     /// The bytes that a kernel takes to go on with its servers of FUSE.
@@ -813,6 +890,21 @@ impl Record {
     }
 }
 
+/// How many places there are in the tables of all servers, each up to its last.
+/// `last` has the highest place of each section, behind the number of the
+/// server, in order.
+fn places_to(last: impl Iterator<Item = (u32, Option<u32>)>) -> u64 {
+    let (mut all, mut of_one, mut server) = (0, 0, None);
+    for (net, place) in last {
+        if server != Some(net) {
+            all += of_one;
+            (server, of_one) = (Some(net), 0);
+        }
+        of_one = of_one.max(place.map_or(0, |place| u64::from(place) + 1));
+    }
+    all + of_one
+}
+
 /// The memory of `len` bytes in buffers of [`PART`], of which the last may have
 /// room for twice what is in it.
 fn in_buffers(len: u64) -> u64 {
@@ -930,6 +1022,15 @@ impl Costs {
             nfs_file: 0,
             nfs_open: 0,
             nfs_owner: 0,
+            nfs_server: 0,
+            nfs_server_worker: 0,
+            nfs_server_client: 0,
+            nfs_server_session: 0,
+            nfs_server_slot: 0,
+            nfs_server_open: 0,
+            nfs_server_owner: 0,
+            nfs_server_connection: 0,
+            nfs_server_place: 0,
             fuse_connection: 0,
             fuse_file: 0,
             fuse_open: 0,
@@ -1246,7 +1347,11 @@ mod tests {
         let bytes = 2 * bytes_of_names + of_attributes.sum::<usize>() + bytes_of_named;
         // The handles, and the name of the file that lost its own.
         let of_nfs = 3 * 28 + ".nfs0000000000000005".len();
-        let bytes = (bytes + of_inodes + sources + of_autofs + of_overlay + of_nfs) as u64;
+        // The names of the server and of clients, two answers, and three opens with
+        // their handles and three owners of locks.
+        let of_server = "host".len() + 31 + 2 * "an answer".len() + 3 * (1 + 6) + 3 * 5;
+        let bytes = bytes + of_inodes + sources + of_autofs + of_overlay + of_nfs + of_server;
+        let bytes = bytes as u64;
         assert_eq!(count(|costs| costs.byte = 1), bytes);
         let inodes = inodes.len() as u64 + 3;
         assert_eq!(count(|costs| costs.inode = 1), inodes);

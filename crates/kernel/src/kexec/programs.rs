@@ -36,6 +36,7 @@ use super::{
 use crate::cmdline;
 use crate::{
     cgroup,
+    fs::nfsd,
     inet::{multicast, netfilter},
     log,
     mm::{self, frame, left, stack::TASK_STACK_PAGES, user, PhysAddr, PAGE_SIZE, USER_END},
@@ -197,6 +198,20 @@ const COSTS: Costs = Costs {
     // The table of them is of a power of two. With who has it open.
     nfs_open: 1024,
     nfs_owner: 1024,
+    // Its keeper and its clerk, and the tables that they find things by.
+    nfs_server: 2 * THREAD + 16 * PAGE,
+    nfs_server_worker: THREAD,
+    // With its places by name, which may be twice as many.
+    nfs_server_client: 1024,
+    nfs_server_session: 1024,
+    nfs_server_slot: 128,
+    // With what is known of its file.
+    nfs_server_open: 1024,
+    nfs_server_owner: 512,
+    // With its place among those that something happens to.
+    nfs_server_connection: PAGE,
+    // While a table grows there are three for each.
+    nfs_server_place: 3 * nfsd::PLACE_BYTES as u64,
     // With its filesystem, and its places in lists and trees.
     fuse_connection: 4096,
     // With its attributes, its place in two trees, its pages' tree and the

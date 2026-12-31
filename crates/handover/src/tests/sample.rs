@@ -3254,6 +3254,11 @@ fn machine_and_program() -> Record {
         nfs_files: vec![],
         nfs_opens: vec![],
         nfs_locks: vec![],
+        nfs_servers: vec![],
+        nfs_server_clients: vec![],
+        nfs_server_sessions: vec![],
+        nfs_server_opens: vec![],
+        nfs_server_connections: vec![],
         fuse_connections: vec![],
         fuse_files: vec![],
         fuse_opens: vec![],
@@ -3332,6 +3337,7 @@ fn with_sockets() -> Record {
     super::native::add(&mut record);
     super::rings::add_frames(&mut record);
     super::fuse::add(&mut record);
+    super::nfsd::add(&mut record);
     record
 }
 

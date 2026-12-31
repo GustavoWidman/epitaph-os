@@ -15,6 +15,7 @@ mod native;
 mod netfilter;
 mod nets;
 mod nfs;
+mod nfsd;
 mod note;
 mod order;
 mod pages;
@@ -44,6 +45,7 @@ use crate::{
 fn without_served(record: &mut Record) {
     fuse::take_away(record);
     nfs::take_away(record);
+    nfsd::take_away(record);
 }
 
 /// Everything in one piece.

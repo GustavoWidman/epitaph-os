@@ -16,6 +16,7 @@ fn stream(len: usize) -> Vec<u8> {
 /// pieces of `piece` bytes. Nobody else has any.
 fn with_waiting(len: usize, piece: usize) -> Record {
     let mut record = sample::x86();
+    super::nfsd::take_away(&mut record);
     let mut parts = Vec::new();
     for (pipe, len) in record.pipes.iter_mut().zip([len, 3]) {
         let mut writer = Writer::new(&mut parts, Holder::pipe(pipe.number));
