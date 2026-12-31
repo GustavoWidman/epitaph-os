@@ -59,6 +59,27 @@ for volume in "luks1 512 512" "luks1 256 512" "luks2 512 512" "luks2 256 4096" "
     cryptsetup close vault
 done
 
+# A read of the volume counts for the group of who reads, there and at the disk
+# below.
+image=/tmp/luks2-512-4096.img
+groups=/sys/fs/cgroup
+[ -e $groups/cgroup.procs ] || /bin/mount -t cgroup2 none $groups
+echo +io > $groups/cgroup.subtree_control
+mkdir $groups/vault
+open
+(
+    echo 0 > $groups/vault/cgroup.procs
+    dd if=$disk of=/dev/null bs=64k count=16 iflag=direct 2> /dev/null
+)
+below=$(cryptsetup status vault | sed -n 's/^ *device: *//p')
+for device in $disk "$below"; do
+    number=$(cat "/sys/block/$(basename "$(readlink -f "$device")")/dev")
+    grep -q "^$number rbytes=1048576 " $groups/vault/io.stat ||
+        fail "$device, $number: $(cat $groups/vault/io.stat)"
+done
+cryptsetup close vault
+rmdir $groups/vault
+
 # What went in is nowhere to read in any of them.
 /nix/profile/bin/python3 - /tmp/luks[12]-*.img << 'PY'
 import sys
