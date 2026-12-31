@@ -23,6 +23,7 @@ pub mod ipc;
 pub mod kvm;
 pub mod loop_device;
 pub mod native;
+pub mod nvme;
 mod personality;
 mod pod;
 pub mod ptrace;
