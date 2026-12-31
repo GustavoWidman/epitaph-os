@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use crate::HostMemory;
+
 /// Bytes of an identify page.
 pub(crate) const LEN: usize = 4096;
 
@@ -31,6 +33,7 @@ pub struct Controller {
     pub write_cache: bool,
     /// The blocks a write covers whole or not at all after a power cut.
     pub atomic_blocks: u32,
+    pub host_memory: HostMemory,
 }
 
 pub fn controller(page: &[u8; LEN]) -> Controller {
@@ -48,6 +51,12 @@ pub fn controller(page: &[u8; LEN]) -> Controller {
         deallocate: u16_at(page, 520) & 1 << 2 != 0,
         write_cache: page[525] & 1 != 0,
         atomic_blocks: u32::from(u16_at(page, 528)) + 1,
+        host_memory: HostMemory {
+            preferred: u32_at(page, 272),
+            least: u32_at(page, 276),
+            least_block: u32_at(page, 332),
+            most_blocks: u16_at(page, 336),
+        },
     }
 }
 

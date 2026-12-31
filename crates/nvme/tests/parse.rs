@@ -2,8 +2,9 @@
 //! lists a driver hands it.
 
 use nvme::{
-    active_namespaces, controller, dataset_range, describe, granted_queues, namespace,
-    Capabilities, Command, Identify, Identity, Names, Namespace, PAGE,
+    active_namespaces, controller, dataset_range, describe, granted_queues,
+    host::{pages, Block},
+    namespace, Capabilities, Command, HostMemory, Identify, Identity, Names, Namespace, PAGE,
 };
 
 /// An identify namespace page of `blocks` blocks of `1 << shift` bytes.
@@ -213,4 +214,75 @@ fn hostile_lists_of_names_end() {
         names.add(&page);
         let _ = names.best(&Identity::read(&page), u32::MAX);
     }
+}
+
+/// An allocator that has so many blocks of each order.
+fn having(mut blocks: Vec<usize>) -> impl FnMut(usize) -> Option<u64> {
+    let mut next = 1 << 32;
+    move |order| {
+        let left = blocks.get_mut(order)?;
+        *left = left.checked_sub(1)?;
+        next += PAGE << 11;
+        Some(next)
+    }
+}
+
+#[test]
+fn host_memory_is_what_the_controller_asks_for_or_what_there_is() {
+    let mut page = [0u8; 4096];
+    assert_eq!(controller(&page).host_memory, HostMemory::default());
+    page[272..276].copy_from_slice(&16384u32.to_le_bytes());
+    page[276..280].copy_from_slice(&1000u32.to_le_bytes());
+    page[332..336].copy_from_slice(&3u32.to_le_bytes());
+    page[336..338].copy_from_slice(&20u16.to_le_bytes());
+    let wanted = controller(&page).host_memory;
+    let orders = |blocks: Vec<Block>| blocks.iter().map(|block| block.order).collect::<Vec<_>>();
+
+    // 64 MiB in blocks of 4 MiB, or no more than half of that.
+    let blocks = wanted.gather(1 << 20, 10, having(vec![100; 11]));
+    assert!(wanted.suffices(&blocks));
+    assert_eq!(orders(blocks), [10; 16]);
+    let blocks = wanted.gather(8192 + 3, 10, having(vec![100; 11]));
+    assert_eq!(orders(blocks), [10; 8]);
+
+    // The largest there are, none below 3 pages, and 20 at most.
+    let blocks = wanted.gather(1 << 20, 10, having(vec![9, 9, 9, 0, 0, 0, 0, 0, 0, 3, 1]));
+    assert_eq!(pages(&blocks), 1024 + 3 * 512 + 9 * 4);
+    assert_eq!(orders(blocks)[..5], [10, 9, 9, 9, 2]);
+    let blocks = wanted.gather(1 << 20, 10, having(vec![100, 100, 100]));
+    assert_eq!(blocks.len(), 20);
+    assert!(!wanted.suffices(&blocks));
+
+    // Too little is as good as none.
+    let mut asked = false;
+    let blocks = wanted.gather(999, 10, |_| {
+        asked = true;
+        None
+    });
+    assert!(blocks.is_empty() && !asked && !wanted.suffices(&blocks));
+    assert!(!HostMemory::default().suffices(&[]));
+
+    // A controller may say anything.
+    for value in [1, u32::MAX / 2 + 2, u32::MAX] {
+        let wild = HostMemory {
+            preferred: value,
+            least: 0,
+            least_block: value,
+            most_blocks: 0,
+        };
+        let blocks = wild.gather(u64::MAX, 10, having(vec![1; 11]));
+        assert!(blocks.len() <= 1);
+    }
+}
+
+#[test]
+fn memory_is_lent_and_taken_back_by_a_feature() {
+    let blocks =
+        [(0x1_0000_0000, 10), (0x40_0000, 2)].map(|(address, order)| Block { address, order });
+    assert_eq!(blocks[0].entry(), [0x1_0000_0000, 1024]);
+    let lend = Command::lend_memory(&blocks, 0x2_0000_3000, false);
+    assert_eq!(lend.0[0] & 0xff, 0x09);
+    assert_eq!(lend.0[10..], [0x0d, 1, 1028, 0x3000, 2, 2]);
+    assert_eq!(Command::lend_memory(&blocks, 0, true).0[11], 3);
+    assert_eq!(Command::take_memory_back().0[10..], [0x0d, 0, 0, 0, 0, 0]);
 }
