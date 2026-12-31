@@ -255,6 +255,8 @@ fn signals() {
     for _ in 0..3 {
         interrupt(child, sys::SIGUSR1);
     }
+    // It is behind whoever waits by the time that it is back.
+    until_asleep(child);
     let killed = waiter(word, || {});
     let last = waiter(word, || {
         expect(had.load(SeqCst), 1, "the first had it");
