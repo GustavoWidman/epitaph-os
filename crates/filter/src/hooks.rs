@@ -10,6 +10,7 @@ use crate::{
     context::{family, Context, Hook, Query, Reject},
     data::{Registers, Verdict},
     expr::{need, Kind, Op},
+    legacy::{self, Which},
     meter::Meter,
     ruleset::{Rule, Ruleset, Table},
     set::Set,
@@ -22,16 +23,43 @@ enum Step {
     Reassemble,
     /// Looks for the connection.
     Track,
-    Chain {
-        table: Arc<Table>,
-        chain: u32,
+    Rules {
+        rules: Rules,
         route: bool,
     },
-    /// Translates addresses, and asks these chains how for the first packet
-    /// of a connection.
-    Nat(Pieces<(Arc<Table>, u32)>),
+    /// Translates addresses, and asks these how for the first packet of a
+    /// connection.
+    Nat(Pieces<Rules>),
     /// Puts a new connection in the table.
     Confirm,
+}
+
+/// What decides about packets in a hook, at one priority.
+#[derive(Clone)]
+enum Rules {
+    /// A base chain of a table.
+    Chain(Arc<Table>, u32),
+    /// The chain that a table of `iptables-legacy` has for the hook.
+    Legacy(Arc<legacy::Table>),
+}
+
+impl Rules {
+    fn serial(&self) -> u64 {
+        match self {
+            Rules::Chain(table, chain) => {
+                let base = table.chain(*chain).and_then(|chain| chain.base.as_ref());
+                base.map_or(0, |base| base.serial)
+            }
+            Rules::Legacy(table) => table.serial,
+        }
+    }
+
+    fn run(&self, context: &mut Context) -> Verdict {
+        match self {
+            Rules::Chain(table, chain) => run_base(table, *chain, context),
+            Rules::Legacy(table) => table.run(context),
+        }
+    }
 }
 
 /// Which step of a hook a packet is at. It names the same one for as long as
@@ -40,7 +68,7 @@ enum Step {
 pub enum At {
     Reassemble,
     Track,
-    /// The chain with this serial.
+    /// The chain, or the table of `iptables-legacy`, with this serial.
     Chain(u64),
     Nat,
     Confirm,
@@ -51,10 +79,7 @@ impl Step {
         match self {
             Step::Reassemble => At::Reassemble,
             Step::Track => At::Track,
-            Step::Chain { table, chain, .. } => {
-                let base = table.chain(*chain).and_then(|chain| chain.base.as_ref());
-                At::Chain(base.map_or(0, |base| base.serial))
-            }
+            Step::Rules { rules, .. } => At::Chain(rules.serial()),
             Step::Nat(_) => At::Nat,
             Step::Confirm => At::Confirm,
         }
@@ -121,7 +146,11 @@ impl RequiredBits {
     fn of(steps: &Pieces<Step>) -> Option<Self> {
         let mut common: Option<Self> = None;
         for step in steps.iter() {
-            let Step::Chain { table, chain, .. } = step else {
+            let Step::Rules {
+                rules: Rules::Chain(table, chain),
+                ..
+            } = step
+            else {
                 return None;
             };
             let chain = table.chain(*chain)?;
@@ -178,14 +207,13 @@ impl RequiredBits {
 /// of a hook.
 const EACH: usize = 256;
 
-/// A chain that packets come to from outside, for one of [`FAMILIES`].
+/// Rules that packets come to from outside, for one of [`FAMILIES`].
 struct Based {
     of: usize,
     hook: Hook,
     priority: i32,
     kind: Kind,
-    table: Arc<Table>,
-    chain: u32,
+    rules: Rules,
 }
 
 /// What becomes of a packet.
@@ -313,11 +341,37 @@ impl Hooks {
                         hook: base.hook,
                         priority: base.priority,
                         kind: base.kind,
-                        table: table.clone(),
-                        chain: place,
+                        rules: Rules::Chain(table.clone(), place),
                     };
                     found.insert((order, found.len()), based);
                 }
+            }
+        }
+        for table in ruleset.legacy.iter() {
+            let of = if table.is_v6() { V6 } else { V4 };
+            needs[of] |= table.needs;
+            for hook in Hook::ALL {
+                if table.which.hooks() & hook.bit() == 0 {
+                    continue;
+                }
+                meter.take(EACH)?;
+                let priority = table.which.priority(hook);
+                let based = Based {
+                    of,
+                    hook,
+                    priority,
+                    kind: table.which.kind(hook),
+                    rules: Rules::Legacy(table.clone()),
+                };
+                found.insert(((priority, Reverse(table.serial)), found.len()), based);
+            }
+        }
+        for (v6, of) in [(false, V4), (true, V6)] {
+            // It asks nobody to look for connections, but sees the first packet
+            // of each if somebody else does.
+            let has_nat = ruleset.legacy.get(v6, Which::Nat).is_some();
+            if has_nat && needs[of] & need::TRACK != 0 {
+                needs[of] |= need::NAT;
             }
         }
         for (of, family) in hooks.steps.iter_mut().enumerate() {
@@ -334,7 +388,10 @@ impl Hooks {
                     };
                     hooks.bridge_split[hook as usize] = steps.partition_point(|step| match step {
                         Step::Reassemble | Step::Track => true,
-                        Step::Chain { table, chain, .. } => table
+                        Step::Rules {
+                            rules: Rules::Chain(table, chain),
+                            ..
+                        } => table
                             .chain(*chain)
                             .and_then(|chain| chain.base.as_ref())
                             .is_some_and(|base| base.priority <= priority),
@@ -502,23 +559,22 @@ impl Hooks {
                     }
                     Verdict::Accept
                 }
-                Step::Chain {
-                    table,
-                    chain,
+                Step::Rules {
+                    rules,
                     route: false,
-                } => run_base(table, *chain, context),
-                Step::Chain { table, chain, .. } => {
+                } => rules.run(context),
+                Step::Rules { rules, .. } => {
                     let before = Query::of(context);
-                    let verdict = run_base(table, *chain, context);
+                    let verdict = rules.run(context);
                     reroute |= !before.leads_like(&Query::of(context));
                     verdict
                 }
-                Step::Nat(chains) => {
+                Step::Nat(all) => {
                     let before = context.datagram.dst;
                     let space = context.space;
                     let verdict = space.nat(context, |context| {
-                        for (table, chain) in chains.iter() {
-                            match run_base(table, *chain, context) {
+                        for rules in all.iter() {
+                            match rules.run(context) {
                                 Verdict::Accept => {}
                                 verdict => return verdict,
                             }
@@ -594,18 +650,11 @@ fn steps<'a>(
     let mut nat = Pieces::new();
     for based in here {
         meter.take(EACH)?;
-        let (table, chain) = (based.table.clone(), based.chain);
+        let rules = based.rules.clone();
         let route = based.kind == Kind::Route;
         match based.kind {
-            Kind::Nat => nat.push((table, chain)),
-            _ => add(
-                based.priority,
-                Step::Chain {
-                    table,
-                    chain,
-                    route,
-                },
-            ),
+            Kind::Nat => nat.push(rules),
+            _ => add(based.priority, Step::Rules { rules, route }),
         }
     }
     if needs & need::NAT != 0 && hook != Hook::Forward {

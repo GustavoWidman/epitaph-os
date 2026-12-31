@@ -583,6 +583,7 @@ pub(super) fn read(
     let hooks = core::array::from_fn(|hook| {
         number(&places, starts[hook]).zip(number(&places, policies[hook]))
     });
+    let needs = entries.iter().fold(0, |all, entry| all | entry.needs());
     let depths = of_hooks().map(|(_, start)| links[start as usize].depth);
     let depth = depths.max().unwrap_or(0);
     Ok(Table {
@@ -595,6 +596,7 @@ pub(super) fn read(
         policies,
         hooks,
         depth,
+        needs,
         places,
         entries,
         cost: batch.cost() - cost_before,
@@ -669,6 +671,18 @@ fn make(
         counter: Counter::default(),
         action,
     })
+}
+
+impl Entry {
+    fn needs(&self) -> u32 {
+        let target = match &self.action {
+            Action::Target(target) => target.needs(),
+            _ => 0,
+        };
+        self.matches
+            .iter()
+            .fold(target, |all, one| all | one.needs())
+    }
 }
 
 impl Layout {
