@@ -17,9 +17,28 @@ pub const INHERIT: u64 = 1 << 1;
 pub const PINNED: u64 = 1 << 2;
 pub const EXCLUDE_USER: u64 = 1 << 4;
 pub const EXCLUDE_KERNEL: u64 = 1 << 5;
+pub const COMM: u64 = 1 << 9;
+pub const FREQ: u64 = 1 << 10;
 pub const ENABLE_ON_EXEC: u64 = 1 << 12;
+pub const TASK: u64 = 1 << 13;
+pub const SAMPLE_ID_ALL: u64 = 1 << 18;
+pub const MMAP: u64 = 1 << 8;
+pub const MMAP2: u64 = 1 << 23;
+pub const CONTEXT_SWITCH: u64 = 1 << 26;
 pub const INHERIT_THREAD: u64 = 1 << 35;
 pub const REMOVE_ON_EXEC: u64 = 1 << 36;
+
+/// The bits of `sample_type`.
+pub const IP: u64 = 1 << 0;
+pub const TID: u64 = 1 << 1;
+pub const TIME: u64 = 1 << 2;
+pub const ADDR: u64 = 1 << 3;
+pub const CALLCHAIN: u64 = 1 << 5;
+pub const OWN_ID: u64 = 1 << 6;
+pub const CPU: u64 = 1 << 7;
+pub const PERIOD: u64 = 1 << 8;
+pub const REGS_USER: u64 = 1 << 12;
+pub const STACK_USER: u64 = 1 << 13;
 
 /// The bits of `read_format`.
 pub const TIMES: u64 = 0b11;
@@ -28,7 +47,10 @@ pub const OF_GROUP: u64 = 1 << 3;
 
 pub const ENABLE: u64 = 0x2400;
 pub const DISABLE: u64 = 0x2401;
+pub const REFRESH: u64 = 0x2402;
 pub const RESET: u64 = 0x2403;
+pub const SET_PERIOD: u64 = 0x4008_2404;
+pub const SET_OUTPUT: u64 = 0x2405;
 pub const ID: u64 = 0x8008_2407;
 /// The argument of the first three for a whole group.
 pub const WHOLE_GROUP: u64 = 1;
@@ -70,6 +92,28 @@ impl Attr {
             read_format,
             ..self
         }
+    }
+
+    /// With a sample of these fields after each `period`.
+    pub fn samples(self, period: u64, sample_type: u64) -> Attr {
+        Attr {
+            period,
+            sample_type,
+            ..self
+        }
+    }
+
+    /// Whoever waits is told of every `samples` samples.
+    pub fn wakes_after(mut self, samples: u32) -> Attr {
+        self.rest[0] = samples.into();
+        self
+    }
+
+    /// Samples have these registers, a bit for each, and as many bytes of the
+    /// stack.
+    pub fn of_program(mut self, registers: u64, stack: u32) -> Attr {
+        (self.rest[4], self.rest[5]) = (registers, stack.into());
+        self
     }
 
     /// `perf_event_open`, which returns a descriptor.
@@ -164,10 +208,16 @@ impl Fresh {
 
     /// Writes to each page.
     pub fn touch(&self) {
-        for page in 0..self.1 {
+        self.pages().for_each(|page| {
             // SAFETY: the page is mapped, and nobody else has it.
-            unsafe { ((self.0 as usize + page * 4096) as *mut u8).write_volatile(1) };
-        }
+            unsafe { (page as *mut u8).write_volatile(1) };
+        });
+    }
+
+    /// The addresses of the pages.
+    pub fn pages(&self) -> impl Iterator<Item = u64> {
+        let first = self.0;
+        (0..self.1 as u64).map(move |page| first + page * 4096)
     }
 }
 
