@@ -12,7 +12,7 @@
 use alloc::{format, sync::Arc, vec::Vec};
 use core::fmt;
 
-use ::ipc::{Ids, Perm, IPC_PRIVATE, READ, WRITE};
+use ::ipc::{Ids, Perm, READ, WRITE};
 use abi::{Errno, OpenFlags};
 use cred::{Capability, Cred, UserNs};
 use vfs::{OpenFile, Path};
@@ -282,7 +282,7 @@ impl Segments {
             let mut table = self.table.lock();
             let (perm, _) = table.ids.own(id, &cred)?;
             perm.mode |= DOOMED;
-            perm.key = IPC_PRIVATE;
+            table.ids.forget_key(id)?;
         }
         self.sweep(id);
         Ok(())
