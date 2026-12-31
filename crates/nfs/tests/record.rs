@@ -92,6 +92,12 @@ fn a_part_of_a_record_is_none() {
         let part = vec![Bytes::copy_from(&stream[..len])];
         assert_eq!(read(&mut records, part, MOST), Ok(vec![]));
         assert!(records.is_amid());
+        let lacks = match len {
+            4..8 => 8 - len,
+            12.. => 16 - len,
+            _ => 1,
+        };
+        assert_eq!(records.lacks(), lacks);
     }
 }
 

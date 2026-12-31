@@ -45,6 +45,10 @@ const EVENTS: PollEvents =
 /// which they come.
 const TAKEN: usize = 64 << 10;
 const PIECES: usize = 32;
+/// As much of a long request comes before a worker looks at it. At the slowest
+/// that a request may come it is there long before the connection counts as
+/// silent.
+const WORTH_A_LOOK: usize = 128 << 10;
 
 /// Connections that something happened to, in that order. Each is there once
 /// at most.
@@ -110,6 +114,8 @@ struct Incoming {
     records: Records,
     pieces: VecDeque<Bytes>,
     load: Load,
+    /// With how many bytes the socket is to say so, once it was told.
+    awaited: Option<usize>,
 }
 
 /// Answers.
@@ -207,6 +213,7 @@ impl Connection {
                 records: Records::new(),
                 pieces: VecDeque::new(),
                 load: Load::new(traffic),
+                awaited: None,
             }),
             outgoing: Mutex::new(Outgoing {
                 left: VecDeque::new(),
@@ -336,9 +343,21 @@ impl Connection {
             match taken {
                 Ok(0) => return Err(Errno::ECONNRESET),
                 Ok(count) => incoming.load.set(incoming.load.bytes() + count),
-                Err(Errno::EAGAIN) => return Ok(None),
+                Err(Errno::EAGAIN) => {
+                    self.wait_for(incoming);
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    /// Has the socket say when enough of the request under way is there.
+    fn wait_for(&self, incoming: &mut Incoming) {
+        let least = incoming.records.lacks().min(WORTH_A_LOOK);
+        if incoming.awaited != Some(least) {
+            incoming.awaited = Some(least);
+            self.socket.set_low_water(least);
         }
     }
 
@@ -415,6 +434,7 @@ impl Connection {
             pieces,
             // Is made again.
             load: _,
+            awaited: _,
         } = &*self.incoming.lock();
         let mut done = Ok(());
         records.begun(|piece| {
