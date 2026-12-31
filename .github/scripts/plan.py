@@ -228,7 +228,8 @@ class Tree:
         return []
 
     def tests_with(self, module):
-        """The tests that use a module which they share, unless many do."""
+        """The tests that use a module which they share, unless many do. A bench
+        judges nothing, so it is one of them only if no other test uses it."""
         cases = self.root / "userspace/tests/cases/src"
         found, left = set(), {module}
         while left:
@@ -239,8 +240,13 @@ class Tree:
                 file.stem for file in cases.glob("*.rs") if used.search(file.read_text())
             } - found - {"lib"}
         used = re.compile(rf"\bcases::(?:\{{[^;]*?\b)?(?:{'|'.join(sorted(found))})\b")
-        tests = [f for f in sorted((cases / "bin").glob("*.rs")) if used.search(f.read_text())]
-        return [f"user::{test.stem}" for test in tests] if len(tests) <= MANY else []
+        tests = [
+            file.stem
+            for file in sorted((cases / "bin").glob("*.rs"))
+            if used.search(file.read_text())
+        ]
+        tests = [test for test in tests if not is_bench(test)] or tests
+        return [f"user::{test}" for test in tests] if len(tests) <= MANY else []
 
     def script(self, path):
         """What a console script boots, and the machines that have it."""
@@ -466,6 +472,9 @@ def choose(tree, changed, before, is_pull_request, labels=()):
                         # On the CPUs of the runner, even if a whole run has it
                         # emulated and nowhere else.
                         run = "x86_64"
+                    if run == "aarch64" and is_bench(name.rpartition("::")[2]):
+                        # Its times say nothing of a machine that is emulated.
+                        continue
                     plan.boot(run, [name])
                     if name.startswith(ONE_CPU) and not is_suite:
                         plan.boot_one_cpu(run, [name])

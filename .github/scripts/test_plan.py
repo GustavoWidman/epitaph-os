@@ -235,9 +235,16 @@ class Choice(unittest.TestCase):
                 self.assertEqual(list(boots(choose(path))), ["x86_64"])
 
     def test_a_bench_runs_if_it_changes(self):
-        options = options_of(boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))["x86_64"])
+        found = boots(choose("userspace/tests/cases/src/bin/poll_bench.rs"))
+        self.assertEqual(list(found), ["x86_64"])
+        options = options_of(found["x86_64"])
         self.assertIn(" user::poll_bench ", options)
         self.assertIn("--no-benches", options)
+
+    def test_a_bench_does_not_run_for_what_it_shares_with_tests(self):
+        tests = TREE.tests_of("userspace/tests/cases/src/served.rs")
+        self.assertIn("user::fuse_files", tests)
+        self.assertNotIn("user::fuse_bench", tests)
 
     def test_a_console_script_for_the_kernel_with_tests_is_beside_it(self):
         found = boots(choose("tests/console/no_serial.expect"))
