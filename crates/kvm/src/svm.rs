@@ -289,6 +289,10 @@ impl Control {
         self.shadow & 1 != 0
     }
 
+    pub fn set_shadow(&mut self, is_there: bool) {
+        self.shadow = is_there.into();
+    }
+
     /// The guest is past the instruction that no interrupt comes behind.
     pub fn end_shadow(&mut self) {
         self.shadow = 0;
