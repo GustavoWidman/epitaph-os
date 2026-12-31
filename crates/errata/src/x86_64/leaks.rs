@@ -448,6 +448,10 @@ impl Facts {
             Leak::ReturnStackOverflow if self.cpu.family < 0x19 && !self.has_threads => {
                 "Mitigation: SMT disabled"
             }
+            // Other CPUs run no guests here.
+            Leak::VmScape if self.cpu.vendor == Vendor::Amd && set.programs.barrier => {
+                "Mitigation: IBPB before exit to userspace"
+            }
             _ => VULNERABLE,
         })
     }
@@ -742,7 +746,7 @@ mod tests {
                 (Leak::ReturnStackOverflow, VULNERABLE),
                 (Leak::StoreBypass, VULNERABLE),
                 (Leak::Tsa, "Vulnerable: No microcode"),
-                (Leak::VmScape, VULNERABLE),
+                (Leak::VmScape, "Mitigation: IBPB before exit to userspace"),
                 (
                     Leak::SpectreV2,
                     "Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; STIBP: always-on; \
@@ -750,6 +754,7 @@ mod tests {
                 ),
             ],
         );
+        assert_eq!(told(&cpu, Leak::VmScape, false), VULNERABLE);
         assert_eq!(cpu.registers(true).efer, EFER_AIBRSE);
         assert_eq!(cpu.registers(true).speculation, STIBP);
         assert!(!cpu.registers(true).programs.keeps_returns);
