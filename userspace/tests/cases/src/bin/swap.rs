@@ -175,6 +175,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "low" => low(disk),
         "swappiness" => swappiness(disk),
         "who_asks" => who_asks(),
+        "kept_free" => kept_free(disk),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1592,6 +1593,49 @@ fn swappiness(disk: &str) {
     }
     set(60);
     let _ = fs::remove_file(FILE);
+    area.off();
+}
+
+/// After a program took more than the memory, as much of it is free as
+/// `vm.min_free_kbytes` says, and more with a large `vm.watermark_scale_factor`.
+fn kept_free(disk: &str) {
+    let path = |name: &str| format!("/proc/sys/vm/{name}");
+    let [least, part] = ["min_free_kbytes", "watermark_scale_factor"].map(path);
+    let get = |path: &str| must(fs::read_to_string(path), path);
+    let before = [&least, &part].map(|path| get(path));
+    let area = Area::on(disk, 0);
+    let all = pages_of(memory());
+    must_lock();
+    // A multiple of what a page has also as an eighth.
+    let kib = (all * PAGE / 1024) as u64 / 128 * 128;
+    // An eighth of the memory, and a tenth on top of a 32nd.
+    for (kept, of_all, free) in [(kib / 8, 10, kib / 8), (kib / 32, 1000, kib / 10)] {
+        must(fs::write(&least, kept.to_string()), &least);
+        must(fs::write(&part, of_all.to_string()), &part);
+        check("vm.min_free_kbytes", get(&least), format!("{kept}\n"));
+        check(
+            "vm.watermark_scale_factor",
+            get(&part),
+            format!("{of_all}\n"),
+        );
+        in_child("what takes the memory", || {
+            unlock();
+            let more = private(2 * all);
+            fill(&more, 0..all, 9);
+            // Linux only looks whether enough is free when somebody takes some.
+            let mut next = all..2 * all;
+            until("enough is free", || {
+                next.next().inspect(|&page| fill(&more, page..page + 1, 9));
+                meminfo("MemFree") >= free
+            });
+            0
+        });
+    }
+    for (path, value) in [(&least, "-1"), (&part, "0"), (&part, "3001")] {
+        check(path, fs::write(path, value).is_err(), true);
+    }
+    must(fs::write(&least, &before[0]), &least);
+    must(fs::write(&part, &before[1]), &part);
     area.off();
 }
 

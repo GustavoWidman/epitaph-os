@@ -267,6 +267,10 @@ struct FreeLists {
     /// of them are not for programs, a quarter not for files either, and an
     /// eighth not for packets: the kernel cannot do without what it asks for.
     low: usize,
+    /// With fewer free pages the writer of swap begins.
+    begins: usize,
+    /// With as many it rests.
+    rests: usize,
     /// The writer of swap sleeps until free memory runs low ([`watch`]).
     is_watched: bool,
 }
@@ -298,6 +302,8 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     total_pages: 0,
     free_pages: 0,
     low: 0,
+    begins: 0,
+    rests: 0,
     is_watched: false,
 });
 
@@ -557,6 +563,35 @@ pub fn kept() -> usize {
     FRAMES.lock().low
 }
 
+/// What somebody set [`kept`] to, or 0.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
+/// `/proc/sys/vm/watermark_scale_factor`: how many more pages than [`kept`] are
+/// free when the writer of swap begins, in parts of 10,000 of the memory, if
+/// that is more than without the setting.
+static AHEAD: AtomicU32 = AtomicU32::new(10);
+
+/// Has [`kept`] return `pages`, or `false` if that is less than the kernel needs
+/// or more than a quarter of the memory.
+pub fn keep_free(pages: usize) -> bool {
+    let mut frames = FRAMES.lock();
+    let is_right = (LEAST_LOW..=frames.most_kept()).contains(&pages);
+    if is_right {
+        KEPT.store(pages, Ordering::Relaxed);
+        frames.set_low();
+    }
+    is_right
+}
+
+pub fn ahead() -> u32 {
+    AHEAD.load(Ordering::Relaxed)
+}
+
+pub fn set_ahead(part: u32) {
+    let mut frames = FRAMES.lock();
+    AHEAD.store(part, Ordering::Relaxed);
+    frames.set_low();
+}
+
 /// How many free pages the machine keeps from programs, and more than from any
 /// other [`Purpose`].
 pub fn kept_from_programs() -> usize {
@@ -581,6 +616,13 @@ pub fn shortage() -> usize {
 pub fn missing(times: usize) -> usize {
     let frames = FRAMES.lock();
     (times * frames.low).saturating_sub(frames.free_pages)
+}
+
+/// How many more pages would have to be free for the writer of swap to rest.
+/// Those in the caches of the CPUs do not count.
+pub fn missing_ahead() -> usize {
+    let frames = FRAMES.lock();
+    frames.rests.saturating_sub(frames.free_pages)
 }
 
 /// Whether the writer of swap waits for free memory to run low.
@@ -1109,13 +1151,28 @@ impl FreeLists {
     }
 
     fn set_low(&mut self) {
-        self.low = (self.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
+        let usual = (self.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
+        self.low = match KEPT.load(Ordering::Relaxed) {
+            0 => usual,
+            kept => kept.min(self.most_kept()).max(LEAST_LOW),
+        };
+        let part = AHEAD.load(Ordering::Relaxed) as usize;
+        let ahead = self.total_pages / 10_000 * part;
+        // With the most of both settings that is less than the memory, so the
+        // writer does come to rest.
+        self.begins = self.low + ahead.max(usual);
+        self.rests = self.begins + ahead.max(2 * usual);
         self.note_spare();
+    }
+
+    /// The most that `low` may be.
+    fn most_kept(&self) -> usize {
+        self.total_pages / 4
     }
 
     /// Whether the machine will soon be short of memory if this goes on.
     fn runs_low(&self) -> bool {
-        self.free_pages < 2 * self.low
+        self.free_pages < self.begins
     }
 
     /// Keeps [`HAS_SPARE`] right after a change.

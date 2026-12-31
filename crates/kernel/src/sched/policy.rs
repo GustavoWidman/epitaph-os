@@ -104,7 +104,8 @@ impl Task {
     }
 
     fn begin_turn(&self) {
-        self.turn.store(round().as_nanos() as i64, Ordering::Relaxed);
+        self.turn
+            .store(round().as_nanos() as i64, Ordering::Relaxed);
     }
 }
 

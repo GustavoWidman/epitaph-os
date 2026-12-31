@@ -523,6 +523,8 @@ EPITAPH_SWAP_STRESS=7:200000 EPITAPH_TIMEOUT_SCALE=20 nix develop -c cargo xtask
 
 `swap::who_asks` turns no swap on. With `vm.oom_kill_allocating_task` a program that asks for all memory has to end, and one that rests with half of it has to live.
 
+`swap::kept_free` has a program write more than the memory and expects as much to be free afterwards as `vm.min_free_kbytes` says, an eighth of the memory, and then a tenth of it for a `vm.watermark_scale_factor` of 1000.
+
 `swap::killed` kills 256 processes whose robust lists are in swap, a few at a time while another takes all memory and most of the swap, and expects the kernel to mark the futexes that they held.
 
 `swap::low` has a program take all memory and a small swap area while another looks at all of its mapped file twice a second. That file must go before what `memory.low` keeps for a third group, which read its own file once. On Linux it turns the multi-generational LRU off meanwhile, which takes from a group within its `memory.low` while others still have memory to give.

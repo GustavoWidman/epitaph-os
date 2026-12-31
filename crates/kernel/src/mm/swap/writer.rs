@@ -288,7 +288,7 @@ fn make_room() -> bool {
     /// The pages it looks for at a time, among files first.
     const AT_ONCE: u64 = 1024;
     loop {
-        let missing = frame::missing(4) as u64;
+        let missing = frame::missing_ahead() as u64;
         if missing == 0 {
             return true;
         }
