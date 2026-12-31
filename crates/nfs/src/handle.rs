@@ -8,7 +8,7 @@ use core::{
 };
 
 use crate::{
-    xdr::{Reader, Writer},
+    xdr::{Reader, View, Writer},
     Result,
 };
 
@@ -43,11 +43,21 @@ impl Handle {
     }
 
     pub fn read(reader: &mut Reader<'_>) -> Result<Handle> {
-        let bytes = reader.opaque(MOST)?;
         let mut handle = Handle::NONE;
-        bytes.copy_to(&mut handle.bytes[..bytes.len()]);
-        handle.len = bytes.len() as u8;
+        handle.fill(Handle::view(reader)?);
         Ok(handle)
+    }
+
+    /// The bytes of one in a message, for [`fill`](Self::fill).
+    pub(crate) fn view<'a>(reader: &mut Reader<'a>) -> Result<View<'a>> {
+        reader.opaque(MOST)
+    }
+
+    /// Makes this the one with these `bytes`.
+    pub(crate) fn fill(&mut self, bytes: View<'_>) {
+        *self = Handle::NONE;
+        bytes.copy_to(&mut self.bytes[..bytes.len()]);
+        self.len = bytes.len() as u8;
     }
 
     pub fn write(&self, writer: &mut Writer) {

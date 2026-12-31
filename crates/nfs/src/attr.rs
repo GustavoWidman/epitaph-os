@@ -291,23 +291,25 @@ pub struct Fsid {
     pub minor: u64,
 }
 
-/// One attribute with its value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Value {
+/// One attribute with its value. It is small, as the stack has several of them
+/// at once while a list is read.
+#[derive(Clone, Copy, Debug)]
+enum Value<'a> {
     Map(Bitmap),
     Kind(Kind),
     Short(u32),
     Long(u64),
     Flag(bool),
     Fsid(Fsid),
-    Handle(Handle),
+    /// The bytes of a [`Handle`], which is large.
+    Handle(View<'a>),
     Owner(Owner),
     Device(u32, u32),
     Time(Time),
 }
 
-impl Value {
-    fn read(attribute: Attribute, reader: &mut Reader<'_>) -> Result<Value> {
+impl<'a> Value<'a> {
+    fn read(attribute: Attribute, reader: &mut Reader<'a>) -> Result<Value<'a>> {
         Ok(match attribute {
             Attribute::SUPPORTED | Attribute::SUPPATTR_EXCLCREAT => {
                 Value::Map(Bitmap::read(reader)?)
@@ -348,7 +350,7 @@ impl Value {
                 major: reader.u64()?,
                 minor: reader.u64()?,
             }),
-            Attribute::FILEHANDLE => Value::Handle(Handle::read(reader)?),
+            Attribute::FILEHANDLE => Value::Handle(Handle::view(reader)?),
             Attribute::OWNER | Attribute::OWNER_GROUP => Value::Owner(Owner::read(reader)?),
             Attribute::RAWDEV => Value::Device(reader.u32()?, reader.u32()?),
             Attribute::TIME_ACCESS
@@ -363,7 +365,10 @@ impl Value {
 }
 
 /// Reads a list of attributes, and hands each to `take`. Returns which it had.
-fn read_list(reader: &mut Reader<'_>, mut take: impl FnMut(Attribute, Value)) -> Result<Bitmap> {
+fn read_list(
+    reader: &mut Reader<'_>,
+    mut take: impl FnMut(Attribute, Value<'_>),
+) -> Result<Bitmap> {
     let (map, has_more) = Bitmap::read_all(reader)?;
     if has_more {
         return Err(Error::Garbled);
@@ -426,7 +431,8 @@ impl Attributes {
         Attribute::MOUNTED_ON_FILEID,
     ]);
 
-    const NONE: Attributes = Attributes {
+    /// Those of a file of which nothing is known.
+    pub const NONE: Attributes = Attributes {
         has: Bitmap([0; WORDS]),
         kind: Kind::Regular,
         change: 0,
@@ -465,7 +471,7 @@ impl Attributes {
         out.has = read_list(reader, |attribute, value| match (attribute, value) {
             (_, Value::Kind(kind)) => out.kind = kind,
             (_, Value::Fsid(fsid)) => out.fsid = fsid,
-            (_, Value::Handle(handle)) => out.handle = handle,
+            (_, Value::Handle(handle)) => out.handle.fill(handle),
             (_, Value::Device(major, minor)) => out.device = (major, minor),
             (Attribute::CHANGE, Value::Long(change)) => out.change = change,
             (Attribute::SIZE, Value::Long(size)) => out.size = size,
