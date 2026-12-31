@@ -10,6 +10,7 @@ use super::{page_flags, take_out, usage::is_memory, AddressSpace, Resident, Shar
 use crate::{
     cgroup::memory::{self, Choice, Looks},
     mm::{
+        frame,
         paging::{self, Entry as Place, Leaf, TABLE_SPAN},
         swap::{self, Pushed},
         tlb::{Batch, Scope},
@@ -256,9 +257,13 @@ impl PushPieces<'_> {
         });
     }
 
-    /// Whether the page of `leaf` is one of a program's own that may go.
+    /// Whether the page of `leaf` is one of a program's own that may go, which
+    /// those are not that are lent.
     fn wanted(&self, leaf: &Leaf) -> bool {
         let frame = leaf.frame();
-        is_memory(frame) && memory::kind_of(frame) == Some(Kind::Private) && self.choice.has(frame)
+        is_memory(frame)
+            && memory::kind_of(frame) == Some(Kind::Private)
+            && self.choice.has(frame)
+            && !frame::page_info(frame).is_lent()
     }
 }
