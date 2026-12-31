@@ -432,8 +432,13 @@ fn packet_sockets() -> impl Locals {
             ),
             describe: alloc::boxed::Box::new(move |out, show| {
                 if show & SHOW_INFO != 0 {
-                    out.words(INFO, &[shown.index, 0, 0, 0, 0, 0]);
+                    let version = shown.version.number() as u32;
+                    let (reserve, times) = (shown.reserve, shown.times);
+                    out.words(INFO, &[shown.index, version, reserve, 0, times, 0]);
                     out.u32(UID, uid);
+                }
+                if let Some(ring) = shown.ring.filter(|_| show & SHOW_RINGS != 0) {
+                    out.words(RECEIVE_RING, &ring.words());
                 }
                 if show & SHOW_MEMORY != 0 {
                     out.words(MEMORY, &memory(shown.queued, shown.buffers, 0, shown.drops));

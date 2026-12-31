@@ -100,6 +100,11 @@ impl Last {
     }
 }
 
+/// Whether the `SOF_TIMESTAMPING_*` in `flags` ask for the software's times.
+pub fn is_of_software(flags: u32) -> bool {
+    flags & SOFTWARE != 0
+}
+
 /// Whether `cmd` is `SIOCGSTAMP` or a relative. The old and the new ones
 /// both give two 64-bit words.
 pub fn is_ioctl(cmd: u32) -> bool {

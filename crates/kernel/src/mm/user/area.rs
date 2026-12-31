@@ -1,5 +1,5 @@
 //! Memory that a program and the kernel share: the rings of an `io_uring`,
-//! their entries and the rings of provided buffers.
+//! their entries, the rings of provided buffers and those of packet sockets.
 //!
 //! The kernel reaches it through its own mapping, so it neither faults nor
 //! sleeps there, and may touch it under a lock and from an interrupt handler.
@@ -7,7 +7,10 @@
 //! and believed no further than it is checked.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU16, AtomicU32};
+use core::{
+    ptr,
+    sync::atomic::{AtomicU16, AtomicU32, AtomicU64},
+};
 
 use abi::{Errno, Pod};
 
@@ -25,6 +28,11 @@ impl Area {
     pub fn new(pages: usize) -> Result<Area, Errno> {
         let pages = KernelPages::new_ring(pages).ok_or(Errno::ENOMEM)?;
         Ok(Area(Arc::new(pages)))
+    }
+
+    /// The same for as many pages as a program likes.
+    pub fn asked(pages: usize) -> Result<Area, Errno> {
+        Ok(Area(Arc::new(KernelPages::asked_ring(pages)?)))
     }
 
     /// The `pages` pages of the calling program at `address`, with what they
@@ -54,6 +62,11 @@ impl Area {
         &self.0
     }
 
+    /// Whether an address space maps it, or is about to.
+    pub fn is_mapped(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Where a `T` lies `offset` bytes in.
     fn at<T>(&self, offset: u64) -> *mut T {
         let (page, within) = (offset as usize / PAGE_SIZE, offset as usize % PAGE_SIZE);
@@ -70,6 +83,11 @@ impl Area {
         unsafe { &*self.at::<AtomicU32>(offset) }
     }
 
+    pub fn long(&self, offset: u64) -> &AtomicU64 {
+        // SAFETY: as in `word`.
+        unsafe { &*self.at::<AtomicU64>(offset) }
+    }
+
     pub fn half(&self, offset: u64) -> &AtomicU16 {
         // SAFETY: as in `word`.
         unsafe { &*self.at::<AtomicU16>(offset) }
@@ -84,5 +102,18 @@ impl Area {
     pub fn write<T: Pod>(&self, offset: u64, value: T) {
         // SAFETY: as in `read`.
         unsafe { self.at::<T>(offset).write_volatile(value) };
+    }
+
+    /// Copies `bytes` to `offset`, over as many pages as it takes.
+    pub fn copy_in(&self, mut offset: u64, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let left = PAGE_SIZE - offset as usize % PAGE_SIZE;
+            let (now, later) = bytes.split_at(left.min(bytes.len()));
+            // SAFETY: `now` ends with the page at the latest. A program may
+            // have lent these very pages for what the bytes are of.
+            unsafe { ptr::copy(now.as_ptr(), self.at::<u8>(offset), now.len()) };
+            offset += now.len() as u64;
+            bytes = later;
+        }
     }
 }

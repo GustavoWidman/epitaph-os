@@ -736,6 +736,8 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
             ("UDP", socket.why_not_kept())
         } else if let Some(socket) = file.ops_as::<RawSocket>() {
             ("raw", socket.why_not_kept())
+        } else if let Some(socket) = file.ops_as::<PacketSocket>() {
+            ("packet", socket.why_not_kept())
         } else {
             let socket = file.ops_as::<NetlinkSocket>()?;
             ("netlink", socket.why_not_kept())
