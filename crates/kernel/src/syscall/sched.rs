@@ -255,7 +255,7 @@ pub fn sched_rr_get_interval(tid: Pid, interval: u64) -> Result {
     let scheduling = thread(tid)?.scheduling();
     let turn = match scheduling.policy {
         Policy::Fifo => Duration::ZERO,
-        Policy::RoundRobin => sched::ROUND,
+        Policy::RoundRobin => sched::round(),
         _ => sched::SLICE,
     };
     let turn = Timespec {

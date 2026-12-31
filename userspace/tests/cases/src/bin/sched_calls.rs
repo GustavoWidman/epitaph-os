@@ -169,6 +169,16 @@ fn turns() {
     expect(turn(), Ok([0, 0]), "SCHED_FIFO, which takes no turns");
     must(set(0, RR, 1), "sched_setscheduler");
     expect(turn(), Ok([0, 100_000_000]), "a turn of SCHED_RR");
+    const SETTING: &str = "/proc/sys/kernel/sched_rr_timeslice_ms";
+    // Zero and less stand for the usual time.
+    for (value, shown) in [("40", 40), ("0", 100), ("1200", 1200), ("-1", 100)] {
+        let set = std::fs::write(SETTING, value).map_err(|err| err.raw_os_error());
+        expect(set, Ok(()), SETTING);
+        let now = std::fs::read_to_string(SETTING).ok();
+        expect(now, Some(format!("{shown}\n")), "a set turn");
+        let turn_is = [shown / 1000, shown % 1000 * 1_000_000];
+        expect(turn(), Ok(turn_is), "a set turn of SCHED_RR");
+    }
     let nobody = call(Sys::sched_rr_get_interval, [NOBODY_THERE as u64, 8]);
     expect(nobody, Err(ESRCH), "the turn of no thread");
 }

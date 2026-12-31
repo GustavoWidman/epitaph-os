@@ -1038,6 +1038,10 @@ static SYS_KERNEL: Table = Table {
                 |text| set_limit(&layout::RANDOMIZE, text),
             ),
         ),
+        (
+            "sched_rr_timeslice_ms",
+            Entry::Control(|| limit(&sched::ROUND_MS), set_round),
+        ),
         ("sem", Entry::Control(ipc::sem_limits, ipc::set_sem_limits)),
         (
             "sem_next_id",
@@ -1362,6 +1366,16 @@ fn set_watchdog(text: &[u8]) -> vfs::Result<()> {
 /// Takes a write to a file whose value stays as it is, as Linux does for
 /// the settings its random number generator has outgrown.
 fn ignore(_text: &[u8]) -> vfs::Result<()> {
+    Ok(())
+}
+
+/// Zero or less stands for the usual time.
+fn set_round(text: &[u8]) -> vfs::Result<()> {
+    let time = match policy_value(text)? {
+        ..=0 => sched::USUAL_ROUND_MS,
+        time => time as u32,
+    };
+    sched::ROUND_MS.store(time, Ordering::Relaxed);
     Ok(())
 }
 

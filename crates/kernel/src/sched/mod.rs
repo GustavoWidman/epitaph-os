@@ -49,7 +49,7 @@ pub use idle::idle;
 pub(crate) use idle::Idle;
 #[cfg(feature = "ktest")]
 pub(crate) use idle::{find_host_busy, gate, is_host_busy, quiet, unheard, EMPTY_HALTS, KICKS};
-pub use policy::{lend, set_scheduling, ROUND};
+pub use policy::{lend, round, set_scheduling, ROUND_MS, USUAL_ROUND_MS};
 pub use pressure::{io_wait, memory_stall};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
