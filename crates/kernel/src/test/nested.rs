@@ -56,6 +56,7 @@ pub(super) const TESTS: &[Test] = &[
     ("counts_as_use", counts_as_use),
     ("several", several),
     ("beside_changes", beside_changes),
+    ("early_visitor", early_visitor),
 ];
 
 /// A machine with one slot, and the program that owns it.
@@ -568,5 +569,61 @@ fn beside_changes() -> TestResult {
     let owner = owner();
     is_over.store(true, Ordering::Release);
     join.wait(guests)?;
+    owner
+}
+
+/// A CPU may come to the guest while its owner takes memory away, and find
+/// some of that in the tables. The count that it came with is not the last
+/// one then, so it keeps nothing in its TLB.
+fn early_visitor() -> TestResult {
+    const LAST: u64 = PAGES - 1;
+    #[derive(Default)]
+    struct Visits {
+        is_over: AtomicBool,
+        count: AtomicU64,
+        /// The machine's count at the last visit that found the last page.
+        found_at: AtomicU64,
+    }
+    let machine = Arc::new(Machine::new()?);
+    let (join, visits) = (Join::new(), Arc::new(Visits::default()));
+    let visitor = (machine.clone(), visits.clone());
+    join.spawn(move || {
+        let (machine, visits) = visitor;
+        while !visits.is_over.load(Ordering::Acquire) {
+            for _ in 0..64 {
+                let changes = machine.memory.changes();
+                if machine.has(LAST..PAGES) {
+                    visits.found_at.store(changes, Ordering::Relaxed);
+                }
+                visits.count.fetch_add(1, Ordering::Release);
+            }
+            sched::yield_now();
+        }
+        Ok(())
+    })?;
+    let owner = || {
+        let all = machine.own(0).as_u64()..machine.own(PAGES).as_u64();
+        for _ in 0..rounds_of_race(200) {
+            for page in (0..PAGES).step_by(16).chain([LAST]) {
+                check(machine.fault(page, true).is_ok(), "a fault failed")?;
+            }
+            let gone = machine
+                .mm
+                .advise(all.clone(), Advice::Discard { locked: false });
+            check(gone.is_ok(), "madvise failed")?;
+            // Whoever found the page before that has said so by then.
+            let before = visits.count.load(Ordering::Acquire);
+            wait_for(|| (visits.count.load(Ordering::Acquire) > before + 1).then_some(()))
+                .ok_or("nobody visits")?;
+            check(
+                visits.found_at.load(Ordering::Relaxed) != machine.memory.changes(),
+                "a CPU keeps what is gone",
+            )?;
+        }
+        Ok(())
+    };
+    let owner = owner();
+    visits.is_over.store(true, Ordering::Release);
+    join.wait(1)?;
     owner
 }
