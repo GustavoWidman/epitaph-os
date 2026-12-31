@@ -70,6 +70,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── gpt/           # gpt partition tables
 │   ├── mapper/        # the tables and ioctls of the device mapper
 │   ├── aes/           # aes-xts for encrypted disks
+│   ├── zram/          # pages in less memory than they have, for disks in memory
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
 │   ├── spcr/          # the serial port that acpi names
