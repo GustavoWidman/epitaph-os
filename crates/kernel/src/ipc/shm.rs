@@ -17,7 +17,7 @@ use abi::{Errno, OpenFlags};
 use cred::{Capability, Cred, UserNs};
 use vfs::{OpenFile, Path};
 
-use super::{now, Limit, Namespace};
+use super::{in_pieces, now, Limit, Namespace};
 use crate::{
     fs,
     mm::{
@@ -311,16 +311,16 @@ impl Segments {
     }
 
     pub fn usage(&self) -> Usage {
-        let (segments, pages): (Vec<Segment>, u64) = {
+        let (segments, pages) = {
             let table = self.table.lock();
-            let each = table.ids.iter().map(|(_, _, it)| it.clone());
-            (each.collect(), table.pages)
+            (table.ids.len(), table.pages)
         };
         // A look at the memory of a segment takes a lock that masks no
         // interrupts, and may wait for one who adds a page to it.
-        let resident = segments.iter().map(Segment::resident);
+        let each = in_pieces(|from, most| self.list(from, most), |(id, _, _)| *id);
+        let resident = each.map(|(_, _, it)| it.resident());
         Usage {
-            segments: segments.len(),
+            segments,
             pages,
             resident_pages: resident.sum::<u64>() / PAGE_SIZE as u64,
         }
