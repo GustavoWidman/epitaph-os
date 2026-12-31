@@ -326,7 +326,8 @@ fn dead_disks_hold_nothing_up() -> TestResult {
 }
 
 /// The log says which device took long to stop, which did not and for which no
-/// time was left, with what the disks on it had to do.
+/// time was left, with what the disks on it had to do, and what all of the time
+/// went to.
 fn who_holds_a_stop_up_is_named() -> TestResult {
     const LIMIT: Duration = Duration::from_millis(200);
     let driver = Arc::new(Stubborn {
@@ -359,6 +360,7 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
     let slow = device::in_turn([slow].into_iter(), time::now() + 50 * LIMIT);
     let steps = [
         step("ktest quick", |_, _| true),
+        step("ktest short", |took, _| took >= LIMIT / 4),
         step("ktest stuck", |_, is_let_go| is_let_go),
         step("ktest next", |_, _| true),
     ];
@@ -373,12 +375,14 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
         "a slow device counts as one that does not stop",
     )?;
     check(stuck.is_err(), "a device that does not stop goes unnoticed")?;
-    let mut said = Vec::new();
-    let mut text = [0; 256];
+    let (mut said, mut spent) = (Vec::new(), None);
+    let mut text = [0; 512];
     while let Some(len) = log::next(&mut cursor, &mut text) {
         let line = String::from_utf8_lossy(&text[..len]).into_owned();
         if line.starts_with("Epitaph ktest ") {
             said.push(line);
+        } else if line.starts_with("Epitaph devices took ") {
+            spent = Some(line);
         }
     }
     let under_way = format!(", requests of {} under way: 1", disk.name);
@@ -398,7 +402,16 @@ fn who_holds_a_stop_up_is_named() -> TestResult {
     let wanted = format!("Epitaph ktest stuck: it does not stop in time{under_way}");
     check(*stuck == wanted, "which one is stuck")?;
     let wanted = "Epitaph ktest next: no time is left to stop it";
-    check(next == wanted, "for which there is no time")
+    check(next == wanted, "for which there is no time")?;
+    let spent = spent.ok_or("the log does not say what the time went to")?;
+    kprintln!("{spent}");
+    let names = |who: &str| spent.contains(who);
+    let is_right = names("ktest short ") && names(" ms (done after ") && names("ktest stuck ");
+    check(is_right && names(" ms (not done), "), "who took the time")?;
+    check(
+        !names("ktest quick") && !names("ktest slow"),
+        "who took none of the time",
+    )
 }
 
 /// The controller loses the first read of a new disk, for its partitions. Its
