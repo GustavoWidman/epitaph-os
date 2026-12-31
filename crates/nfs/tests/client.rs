@@ -6,6 +6,7 @@ use buffer::Bytes;
 use common::Noise;
 use nfs::{
     answer::Answers,
+    attr::{Attribute, Bitmap},
     client::{
         lock_name, owner_name, Ask, Begun, Client, Do, Errand, Introduction, Opening, Received,
         Standing,
@@ -843,6 +844,7 @@ enum Wish {
     Open { owner: u64, file: u8, access: u32 },
     Write { open: OpenId, offset: u64 },
     Remove { name: u32 },
+    Look,
     Lock { name: u64, span: Span },
 }
 
@@ -1499,6 +1501,10 @@ impl Machine {
                 compound.put(&Handle::new(b"root").unwrap());
                 compound.remove(&name.to_be_bytes());
             }
+            Wish::Look => {
+                compound.put(&Handle::new(b"root").unwrap());
+                compound.attributes(Bitmap::of(&[Attribute::LEASE_TIME]));
+            }
             Wish::Lock { name, span } => {
                 let owner = &self.owners[&name];
                 let state = self.client.lock_state(owner.id);
@@ -1515,6 +1521,7 @@ impl Machine {
         let request = compound.finish().unwrap();
         let ask = Ask {
             changes_state: request.changes_state(),
+            only_reads: request.only_reads(),
             limit: self.limit,
             opening,
             locking,
@@ -3068,6 +3075,30 @@ fn what_is_on_its_way_keeps_a_client() {
     machine.close((open, share::BOTH, b'a'));
     machine.settle();
     assert_eq!(machine.client.standing(), Standing::Settled);
+}
+
+/// Whoever asks only to know something can ask the next client. The session is
+/// of no use to that as long as there is no answer.
+#[test]
+fn a_question_keeps_no_client() {
+    for (wish, standing) in [
+        (Wish::Look, Standing::Settled),
+        (Wish::Remove { name: 1 }, Standing::Owes),
+    ] {
+        for is_wanted in [true, false] {
+            let mut machine = Machine::ready(4);
+            let slot = machine.ask(wish).unwrap();
+            if !is_wanted {
+                machine.give_up(slot);
+            }
+            let is_kept = is_wanted && standing == Standing::Owes;
+            assert_eq!(machine.client.standing() == Standing::Owes, is_kept);
+            assert_eq!(machine.client.known().unwrap().session, None);
+            machine.settle();
+            assert_eq!(machine.client.standing(), Standing::Settled);
+            assert!(machine.client.known().unwrap().session.is_some());
+        }
+    }
 }
 
 /// Says which one it was if the test fails.

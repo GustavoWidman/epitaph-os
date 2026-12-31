@@ -180,7 +180,7 @@ impl View {
         let mut had = None;
         loop {
             match data.pages.get(part.index) {
-                Lookup::Loading(_, done) => wait_for(&done)?,
+                Lookup::Loading(_, done) => wait_for(&done, false)?,
                 Lookup::Ready(page) => {
                     let copied = part.fill(&page, filled.len, &had, fill)?;
                     filled.pages.push(page);

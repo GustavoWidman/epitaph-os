@@ -14,6 +14,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    any::Any,
     iter, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Bound,
@@ -41,7 +42,11 @@ use vfs::{FileOps, Page, PollEvents, PollHead, WatchPlace, Watcher, PAGE_SIZE};
 
 use super::lock::Held;
 use crate::{
-    fs::served::{turns::wait_killably, WRITABLE},
+    block::Completion,
+    fs::served::{
+        turns::{wait_killably, wait_or_rest},
+        WRITABLE,
+    },
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
         Family, Owner,
@@ -49,9 +54,10 @@ use crate::{
     mm::contents,
     namespace::NetNs,
     poll::Head,
+    process::{self, way, Pid, Thread},
     sched::{self, Task, WaitQueue},
     sync::{Mutex, SpinLock},
-    time,
+    time::{self, Instant},
 };
 
 type Result<T> = core::result::Result<T, Errno>;
@@ -155,6 +161,8 @@ pub enum End {
 struct Waiting {
     head: Head,
     news: SpinLock<News>,
+    /// The number of the thread, 0 for one of the kernel.
+    tid: Pid,
 }
 
 enum News {
@@ -162,6 +170,13 @@ enum News {
     End(End),
     /// Nobody waits any more.
     Unwanted,
+}
+
+/// Who waits for what a request brings.
+enum Who {
+    /// A thread by its number.
+    Caller(Pid),
+    Watchers(Arc<Completion>),
 }
 
 /// What is done at the end of a request that nobody waits for. It runs on the
@@ -180,6 +195,16 @@ pub struct Body {
     /// Where they begin in the first page.
     pub start: usize,
     pub len: usize,
+}
+
+/// What there may be to a request that nobody waits for.
+#[derive(Default)]
+pub struct Aside {
+    pub body: Option<Arc<Body>>,
+    /// It does not go out before.
+    pub not_before: u64,
+    /// Where others wait for what it brings.
+    pub brings: Option<Arc<Completion>>,
 }
 
 /// A request that goes out once there is a place for it.
@@ -205,6 +230,8 @@ struct Call {
     whom: Option<Whom>,
     /// The access that it asks for, if it is to open a file.
     opens: Option<u32>,
+    /// Where others wait for what it brings, if it has no caller.
+    brings: Option<Arc<Completion>>,
 }
 
 struct State {
@@ -397,7 +424,46 @@ impl Server {
         let mut under_way = state.calls.iter().flatten().chain(orders);
         let first = under_way.find_map(Call::changes);
         // Of one that is unmounted nobody has anything any more.
-        first.or_else(|| state.client.owed().filter(|_| !state.is_leaving))
+        let owed = first.or_else(|| state.client.owed().filter(|_| !state.is_leaving));
+        drop(state);
+        owed.or_else(|| self.is_needed().then_some("a question"))
+    }
+
+    /// Whether somebody waits for an answer who cannot give way to a rest.
+    fn is_needed(&self) -> bool {
+        let count = {
+            let state = self.state.lock();
+            state.count + state.orders.len()
+        };
+        let mut waiting = Vec::new();
+        if waiting.try_reserve_exact(count).is_err() {
+            return true;
+        }
+        {
+            let state = self.state.lock();
+            let orders = state.orders.iter().map(|order| &order.call);
+            let calls = state.calls.iter().flatten().chain(orders);
+            let those = calls.filter_map(|call| match (&call.whom, &call.brings) {
+                (Some(Whom::Caller(waiting)), _) => Some(Who::Caller(waiting.tid)),
+                (_, Some(done)) => Some(Who::Watchers(done.clone())),
+                _ => None,
+            });
+            // Whoever has come since is seen the next time.
+            waiting.extend(those.take(waiting.capacity()));
+        }
+        // What is no task is a request of a ring.
+        let has_to_stay = |watcher: Arc<dyn Watcher>| {
+            let watcher: Arc<dyn Any + Send + Sync> = watcher;
+            !(watcher.downcast::<Task>()).is_ok_and(|task| way::may_give_way(&task))
+        };
+        waiting.iter().any(|who| match who {
+            Who::Caller(0) => true,
+            // One that is gone waits for nothing.
+            Who::Caller(tid) => {
+                process::find_thread(*tid).is_some_and(|task| !way::may_give_way(&task))
+            }
+            Who::Watchers(done) => done.any_watcher(has_to_stay),
+        })
     }
 
     /// Whether it took a file away that somebody still has open, or a lock that
@@ -491,13 +557,17 @@ impl Server {
         make: &dyn Fn() -> nfs::Result<Request>,
     ) -> Result<(Record, Option<OpenId>)> {
         debug_assert!(self.state.lock().pause != Pause::Before);
+        // One who gave way to a rest has waited since then.
+        let mut since = patience.limit.map(|_| way::asked_since());
         loop {
             let request = make().map_err(|_| Errno::ENOMEM)?;
+            let only_reads = body.is_none() && request.only_reads();
             let waiting = Arc::new(Waiting {
                 head: Head::new(),
                 news: SpinLock::new(News::NoneYet),
+                tid: sched::with_current(|task| task.user().map_or(0, Thread::asks_as)),
             });
-            self.submit_for(&waiting, request, leaves, body, patience)?;
+            self.submit_for(&waiting, request, leaves, body, patience, since)?;
             // It may be anywhere in a call, even in another socket that copies
             // from a mapped file of the server.
             if sched::has_room(SENDING) {
@@ -505,7 +575,13 @@ impl Server {
             } else {
                 self.bell.ring();
             }
-            let end = wait_killably(&waiting.head, || waiting.take());
+            let end = match only_reads {
+                true => wait_or_rest(&waiting.head, || waiting.take()),
+                false => wait_killably(&waiting.head, || waiting.take()),
+            };
+            if end.is_ok() && since.take().is_some() {
+                way::is_answered();
+            }
             match end {
                 Ok(End::Answer(record, open)) => return Ok((record, open)),
                 Ok(End::Again | End::Refused(Status::DELAY)) => {}
@@ -514,6 +590,9 @@ impl Server {
                 Ok(End::Late) => return Err(patience.error),
                 Err(error) => {
                     self.give_up(&waiting);
+                    if let Some(since) = since {
+                        way::waits_since(since);
+                    }
                     if let (Some(end), Some(opening)) = (waiting.leave(), leaves.opening()) {
                         self.undo(end, opening.access);
                     }
@@ -523,8 +602,8 @@ impl Server {
         }
     }
 
-    /// Has `request` of a caller go out in its turn. Apart from
-    /// [`Server::ask`], which sends with what is left of the stack.
+    /// Has `request` of a caller who has waited `since` then go out in its turn.
+    /// Apart from [`Server::ask`], which sends with what is left of the stack.
     #[inline(never)]
     fn submit_for(
         &self,
@@ -533,9 +612,14 @@ impl Server {
         leaves: Leaves,
         body: Option<&Arc<Body>>,
         patience: &Patience,
+        since: Option<Instant>,
     ) -> Result<()> {
         let whom = Whom::Caller(waiting.clone());
-        self.submit(Order::new(request, leaves, body.cloned(), patience, whom)?);
+        let mut order = Order::new(request, leaves, body.cloned(), patience, whom)?;
+        if let Some((since, limit)) = since.zip(patience.limit) {
+            order.look = Some(first_look(since, limit));
+        }
+        self.submit(order);
         Ok(())
     }
 
@@ -543,19 +627,14 @@ impl Server {
     /// and `then` called at its end, maybe before this returns. Waits for
     /// nothing. The thread sends it: callers may be deep in their stack, and a
     /// socket takes most of one.
-    pub fn order(
-        &self,
-        patience: &Patience,
-        request: Request,
-        body: Option<Arc<Body>>,
-        not_before: u64,
-        then: Then,
-    ) {
+    pub fn order(&self, patience: &Patience, request: Request, aside: Aside, then: Then) {
         match copy_of(&request) {
             Ok(copy) => {
                 let whom = Whom::Then(then);
+                let body = aside.body;
                 let mut order = Order::with(copy, request, Leaves::Nothing, body, patience, whom);
-                order.not_before = not_before;
+                order.not_before = aside.not_before;
+                order.call.brings = aside.brings;
                 self.submit(order);
                 self.bell.ring();
             }
@@ -1309,6 +1388,7 @@ impl Order {
         Order {
             ask: Ask {
                 changes_state: request.changes_state(),
+                only_reads: body.is_none() && request.only_reads(),
                 limit: patience.limit,
                 opening,
                 locking: leaves.locking(),
@@ -1319,6 +1399,7 @@ impl Order {
                 body,
                 whom: Some(whom),
                 opens: opening.map(|opening| opening.access),
+                brings: None,
             },
             not_before: 0,
             look: patience.limit.map(|limit| now().saturating_add(limit)),
@@ -1326,6 +1407,17 @@ impl Order {
             is_first: patience.is_first,
         }
     }
+}
+
+/// When to look first whether the server is away for somebody who has waited
+/// `since` then and does so for as long as `limit`. If that is over already,
+/// the server has as long as for a last attempt.
+fn first_look(since: Instant, limit: u64) -> u64 {
+    let last = now().saturating_add(LAST_TRY);
+    since
+        .as_nanos()
+        .saturating_add(limit)
+        .max(last.min(now().saturating_add(limit)))
 }
 
 /// Takes the order at `at` out, without memory for that.

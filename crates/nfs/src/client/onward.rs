@@ -61,7 +61,8 @@ impl Client {
     }
 
     /// What the server has yet to answer before another client could go on, or
-    /// what it has yet to be asked for.
+    /// what it has yet to be asked for. Callers who wait for something that
+    /// [only reads](crate::slots::Entry::only_reads) can ask the next client.
     pub fn owed(&self) -> Option<&'static str> {
         let is_sure = self.id.is_some() && self.knows_lease && self.is_complete;
         let is_idle = self.over == 0
@@ -70,7 +71,7 @@ impl Client {
                 // or not, and nobody waits for it.
                 let is_for_nobody =
                     matches!(entry.holder, Holder::Nobody | Holder::Own(Own::Renew));
-                is_for_nobody && !entry.changes_state
+                entry.only_reads || is_for_nobody && !entry.changes_state
             });
         if !is_sure {
             Some("a session")

@@ -275,6 +275,8 @@ pub enum Do {
 pub struct Ask {
     /// See [`Request::changes_state`].
     pub changes_state: bool,
+    /// See [`Request::only_reads`].
+    pub only_reads: bool,
     /// The caller has an error instead of a reply if the server is
     /// [away](Client::is_away) after this time, or after twice as long and so
     /// on, or if it goes away later for longer than [`LAST_TRY`]. `None` for one
@@ -542,6 +544,7 @@ impl Client {
             return Begun::NeedsRoom;
         }
         let mut entry = Entry::new(Holder::Caller, ask.changes_state);
+        entry.only_reads = ask.only_reads;
         entry.limit = ask.limit.map(|every| Limit {
             every,
             next: now.saturating_add(every),

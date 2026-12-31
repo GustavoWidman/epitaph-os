@@ -27,7 +27,7 @@ use super::{
     mount::{read_end, Why, PAUSES},
     node::Node,
     open::View,
-    server::Body,
+    server::{Aside, Body},
 };
 use crate::{
     cgroup::memory,
@@ -313,10 +313,14 @@ impl Piece {
         };
         let stable = self.stable;
         let then = Box::new(move |end| self.answered(end, state));
-        export.start_at(
+        let aside = Aside {
+            body: Some(Arc::new(body)),
             not_before,
+            ..Default::default()
+        };
+        export.start_as(
+            aside,
             &view.cred,
-            Some(Arc::new(body)),
             |compound| {
                 compound.put(&view.node.handle);
                 compound.write(state, offset, stable, len);
@@ -485,10 +489,13 @@ fn commit(view: &Arc<View>, kept: Kept, not_before: u64, pause: Duration) {
         kept.into_iter()
             .for_each(|taken| taken.span.end(Err(error)));
     });
-    view.export().start_at(
+    let aside = Aside {
         not_before,
+        ..Default::default()
+    };
+    view.export().start_as(
+        aside,
         &view.cred,
-        None,
         |compound| {
             compound.put(&view.node.handle);
             compound.commit(0, 0);

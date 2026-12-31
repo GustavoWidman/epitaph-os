@@ -34,6 +34,7 @@ use super::{
     mount::{read_end, read_found, Export},
     names::next_attributes,
     node::{Node, Seen},
+    server::Aside,
 };
 use crate::{
     fs::served::{Arriving, Fill, OpenFile, Served, Sink, Span, PAGE},
@@ -422,6 +423,10 @@ impl View {
         let export = self.export();
         let state = export.server.state(self.open)?;
         let (view, seen) = (self.clone(), self.node.seen());
+        let aside = Aside {
+            brings: Some(pages.end()),
+            ..Default::default()
+        };
         let mut filling = Filling { pages, done: 0 };
         let (offset, count) = filling.range();
         let then = move |end| {
@@ -433,7 +438,8 @@ impl View {
                 filling.are_read(&view.node, seen);
             }
         };
-        export.start(
+        export.start_as(
+            aside,
             &self.cred,
             |compound| {
                 compound.put(&self.node.handle);
@@ -499,6 +505,8 @@ impl OpenFile for View {
         let size = u64::from(self.export().agreed.read_size);
         Ok((size * 2).clamp(AHEAD.start, AHEAD.end))
     }
+
+    const LETS_GO: bool = true;
 
     fn is_congested(&self) -> bool {
         self.export().server.is_busy()

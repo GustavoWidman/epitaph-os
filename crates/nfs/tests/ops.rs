@@ -85,6 +85,25 @@ fn a_request_in_a_session_gets_its_turn_when_it_goes() {
         .any(|bytes| bytes == hex("00000008 00000003 00000004")));
 }
 
+/// Of a request nothing is lost without the answer if none of its operations
+/// changes anything.
+#[test]
+fn a_request_says_whether_it_only_reads() {
+    let reads = |add: &dyn Fn(&mut Compound)| {
+        let mut compound = Compound::new(Credential::None, 2);
+        compound.look_up(b"a");
+        add(&mut compound);
+        compound.attributes(Bitmap::default());
+        compound.finish().unwrap().only_reads()
+    };
+    assert!(reads(&|compound| compound.read(STATE, 0, 1)));
+    assert!(reads(&|compound| compound.access(1)));
+    assert!(!reads(&|compound| compound.write(STATE, 0, Stable::No, 1)));
+    assert!(!reads(&|compound| compound.commit(0, 0)));
+    assert!(!reads(&|compound| compound.remove(b"a")));
+    assert!(!reads(&|compound| compound.close(STATE)));
+}
+
 /// The server keeps the reply to a request that must not be carried out twice.
 #[test]
 fn a_request_says_whether_its_reply_is_kept() {

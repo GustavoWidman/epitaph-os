@@ -125,7 +125,7 @@ fn store_part(node: &Arc<Node>, at: u64, bytes: &[u8], is_end: bool) -> Result<(
                 return Ok(());
             }
             // Else what is on its way would take the place of the bytes.
-            Lookup::Loading(_, done) => wait_for(&done)?,
+            Lookup::Loading(_, done) => wait_for(&done, false)?,
             Lookup::Absent if !is_whole => return Ok(()),
             Lookup::Absent => {
                 let page = Arc::new(memory::patiently(Page::new)?);

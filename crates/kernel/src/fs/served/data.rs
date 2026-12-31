@@ -29,7 +29,7 @@ use crate::{
     fs::clock::{Clock, HasPages, Table},
     mm::contents,
     poll::Head,
-    process::signal,
+    process::{signal, way},
     sched,
     sync::SpinLock,
 };
@@ -131,6 +131,11 @@ pub struct Arriving {
 }
 
 impl Arriving {
+    /// Where others wait for them.
+    pub fn end(&self) -> Arc<Completion> {
+        self.done.clone()
+    }
+
     /// They have their contents.
     pub fn are_there(mut self) {
         self.is_there = true;
@@ -144,8 +149,9 @@ impl Drop for Arriving {
 }
 
 /// Waits for the end of a read, whether it went well or not. `ENOMEM` if the
-/// caller cannot settle the memory it owes before that.
-pub fn wait_for(done: &Completion) -> Result<()> {
+/// caller cannot settle the memory it owes before that. If the server `lets_go`,
+/// the caller may [give way](way) to a rest of all programs.
+pub fn wait_for(done: &Completion, lets_go: bool) -> Result<()> {
     if done.is_done() {
         return Ok(());
     }
@@ -156,10 +162,10 @@ pub fn wait_for(done: &Completion) -> Result<()> {
     let gives_up = || task.user().is_some_and(signal::gives_up);
     memory::settle_holding()?;
     let watcher: Arc<dyn Watcher> = task.clone();
-    if !done.watch(watcher) {
+    if !done.watch(watcher.clone()) {
         return Ok(());
     }
-    sched::io_wait(|| loop {
+    let result = sched::io_wait(|| loop {
         task.take_woken();
         if done.is_done() {
             return Ok(());
@@ -167,8 +173,12 @@ pub fn wait_for(done: &Completion) -> Result<()> {
         if gives_up() {
             return Err(Errno::EINTR);
         }
-        sched::sleep_until_woken(None, || task.is_woken() || gives_up());
-    })
+        way::sleep(&task, lets_go, || task.is_woken() || gives_up())?;
+    });
+    if result.is_err() {
+        done.unwatch(&watcher);
+    }
+    result
 }
 
 impl Data {

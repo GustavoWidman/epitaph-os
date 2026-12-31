@@ -756,6 +756,26 @@ impl Completion {
         true
     }
 
+    /// Forgets `watcher`, which waits no longer.
+    pub fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
+        let mut watchers = self.watchers.lock();
+        for _ in 0..watchers.len() {
+            let Some(other) = watchers.pop_front() else {
+                break;
+            };
+            if !core::ptr::addr_eq(Arc::as_ptr(&other), Arc::as_ptr(watcher)) {
+                watchers.push_back(other);
+            }
+        }
+    }
+
+    /// Whether one of its watchers `is` so. One that comes or goes meanwhile
+    /// may be missed.
+    pub fn any_watcher(&self, is: impl Fn(Arc<dyn Watcher>) -> bool) -> bool {
+        let nth = |at| self.watchers.lock().get(at).cloned();
+        (0..).map_while(nth).any(is)
+    }
+
     /// Does `work` with whether every request went well once all finished:
     /// at once, or else where the last one completes, which may be an
     /// interrupt handler.
