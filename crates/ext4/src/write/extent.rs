@@ -412,7 +412,7 @@ impl<S: BlockSource> Filesystem<S> {
         let changed = &self.state()?.txn.blocks;
         let is_new = |block: &&u64| !changed.contains_key(block);
         let new = needed - old.len().min(needed) + old.iter().take(needed).filter(is_new).count();
-        if new > 0 && !self.has_place_for_map(new) {
+        if new > 0 && !self.has_place_for(new) {
             return Err(Error::NoSpace);
         }
         let goal = old

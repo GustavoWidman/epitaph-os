@@ -27,6 +27,14 @@ pub(super) struct Trims {
     groups: BTreeMap<u32, Trimmed>,
 }
 
+impl Trims {
+    /// Notes that group `group` got free blocks in the last commit counted.
+    fn has_more(&mut self, group: u32) {
+        let freed = self.commits;
+        self.groups.insert(group, Trimmed { freed, least: None });
+    }
+}
+
 #[derive(Default)]
 struct Trimmed {
     /// The commit that last freed blocks of the group, counted from 1.
@@ -245,11 +253,17 @@ impl<S: BlockSource> Filesystem<S> {
         };
         state.trims.commits += 1;
         for group in groups {
-            let freed = state.trims.commits;
-            state
-                .trims
-                .groups
-                .insert(group, Trimmed { freed, least: None });
+            state.trims.has_more(group);
+        }
+    }
+
+    /// Notes that group `group` has more free blocks than somebody may have
+    /// seen there: those that make it longer.
+    pub(super) fn has_more_free(&mut self, group: u32) {
+        if let Some(state) = &mut self.state {
+            state.trims.commits += 1;
+            state.trims.has_more(group);
+            state.longest.forget(group);
         }
     }
 }
