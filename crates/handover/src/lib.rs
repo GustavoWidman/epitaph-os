@@ -31,6 +31,7 @@ pub mod parts;
 mod record;
 pub mod section;
 pub mod stack;
+pub mod steps;
 #[cfg(test)]
 mod tests;
 pub mod waiting;
