@@ -44,6 +44,7 @@ mod native;
 mod netfilter;
 mod nets;
 mod nfs;
+mod nfsd;
 mod once;
 mod overlay;
 mod pci;
@@ -148,6 +149,7 @@ impl Record {
         screens::check(self)?;
         overlay::check(self)?;
         nfs::check(self)?;
+        nfsd::check(self)?;
         fuse::check(self)?;
         self.check_files_of_sockets()?;
         self.check_sockets()?;
@@ -208,6 +210,11 @@ impl Record {
             && self.locks.is_empty()
             && self.nfs_opens.is_empty()
             && self.nfs_locks.is_empty()
+            && self.nfs_servers.is_empty()
+            && self.nfs_server_clients.is_empty()
+            && self.nfs_server_sessions.is_empty()
+            && self.nfs_server_opens.is_empty()
+            && self.nfs_server_connections.is_empty()
             && self.fuse_connections.is_empty()
             && self.fuse_files.is_empty()
             && self.fuse_opens.is_empty()
@@ -721,13 +728,15 @@ impl Record {
             own.is_none_or(|own| own.stage == TcpStage::Open)
         };
         let served = self.served_connections().filter(|served| served.file == 0);
-        let count = self.files.len() + served.clone().count();
+        let of_servers = self.sockets_of_nfs_servers();
+        let count = self.files.len() + served.clone().count() + of_servers.clone().count();
         let mut numbers = list_of(count).map_err(|why| why.of(File::NAME))?;
         numbers.extend(self.files.iter().filter_map(|file| match file.to {
             To::TcpSocket(number) => Some(number),
             _ => None,
         }));
         numbers.extend(served.map(|served| served.socket));
+        numbers.extend(of_servers);
         sort_by_key(&mut numbers, |number| *number);
         match numbers
             .iter()

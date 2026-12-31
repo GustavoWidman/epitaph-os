@@ -104,6 +104,7 @@ fn file(record: &mut Record, to: To) {
 /// Adds to the namespace `net` what has the same address, port, place or number
 /// as something in the first one.
 fn add_twins(record: &mut Record, net: u32) {
+    super::nfsd::take_away(record);
     let device = record.tun_devices[1].clone();
     let is_it = |at: &&Interface| (at.net, at.number) == (INITIAL, device.interface);
     let interface = record.interfaces.iter().find(is_it).unwrap().clone();

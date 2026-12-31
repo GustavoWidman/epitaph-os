@@ -70,6 +70,7 @@ mod log;
 mod mounts;
 mod namespaces;
 mod nfs;
+mod nfsd;
 mod overlay;
 mod requests;
 mod screens;
@@ -91,6 +92,7 @@ pub use log::*;
 pub use mounts::*;
 pub use namespaces::*;
 pub use nfs::*;
+pub use nfsd::*;
 pub use overlay::*;
 pub use requests::*;
 pub use screens::*;
@@ -250,6 +252,11 @@ sections! {
     145 NfsFiles "files of NFS" version 1,
     146 NfsOpens "opens of NFS" version 1,
     147 NfsLocks "locks of NFS" version 1,
+    170 NfsServer "NFS server" version 1,
+    173 NfsServerClients "clients of an NFS server" version 1,
+    175 NfsServerSession "session at an NFS server" version 1,
+    176 NfsServerOpens "opens at an NFS server" version 1,
+    177 NfsServerConnection "connection of an NFS server" version 1,
     159 FuseConnection "connection of FUSE" version 2 with the bytes of 1,
     160 FuseFiles "files of FUSE" version 1,
     161 FuseOpens "opens of FUSE" version 1,
@@ -600,7 +607,7 @@ fields! {
     }
 
     /// A socket of TCP. Those that no file is open for have a connection, which
-    /// says why they are there.
+    /// says why they are there, or a server of NFS has them.
     pub struct TcpSocket {
         pub number: u32,
         /// The number of its network namespace.

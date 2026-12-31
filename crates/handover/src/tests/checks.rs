@@ -1260,6 +1260,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             without_sockets(record);
             record.nfs_opens.clear();
             record.nfs_locks.clear();
+            super::nfsd::clear(record);
             super::fuse::take_away(record);
             record.locks.clear();
             record.leases.clear();
@@ -2258,8 +2259,11 @@ fn locks_of_two_owners_exclude_each_other() {
                 process: -1,
             }],
         };
-        let change = |record: &mut Record| record.locks.insert(0, own);
-        assert_eq!(after(change), wanted, "{first} to {last}");
+        let said = after(|record| {
+            super::nfsd::take_away(record);
+            record.locks.insert(0, own);
+        });
+        assert_eq!(said, wanted, "{first} to {last}");
     }
 }
 

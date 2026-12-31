@@ -15,11 +15,12 @@ use crate::{
         MappedTarget, MemoryAttributes, MemoryDisk, MemoryFilesystem, MemoryFrames, MemoryInodes,
         MemoryNames, MessageQueue, Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile,
         Namespace, NativeQueue, Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers,
-        Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles,
-        Owner, PacketFilter, PacketRing, PacketSocket, Payers, PciFunction, Pipe, Places,
-        PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket,
-        Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText,
-        Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
+        Nexthop, NfsFiles, NfsLocks, NfsMount, NfsOpens, NfsServer, NfsServerClients,
+        NfsServerConnection, NfsServerOpens, NfsServerSession, Notices, Object, Overlay,
+        OverlayFiles, Owner, PacketFilter, PacketRing, PacketSocket, Payers, PciFunction, Pipe,
+        Places, PosixQueue, Process, ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents,
+        RawSocket, Requests, Route, RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen,
+        ScreenText, Segment, SemaphoreSet, SemaphoreUndo, SemaphoreWait, SentDatagram, Setting,
         SocketAttributes, SocketFilter, SocketProgram, Space, SwapArea, SwappedPages, TcpClosed,
         TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd, TrackedConnections,
         TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket, Unread,
@@ -180,6 +181,13 @@ pub struct Record {
     pub nfs_files: Vec<NfsFiles>,
     pub nfs_opens: Vec<NfsOpens>,
     pub nfs_locks: Vec<NfsLocks>,
+    /// Servers in the order of their namespaces, and what each has in that
+    /// order, but for the connections, which are in that of their sockets.
+    pub nfs_servers: Vec<NfsServer>,
+    pub nfs_server_clients: Vec<NfsServerClients>,
+    pub nfs_server_sessions: Vec<NfsServerSession>,
+    pub nfs_server_opens: Vec<NfsServerOpens>,
+    pub nfs_server_connections: Vec<NfsServerConnection>,
     pub fuse_connections: Vec<FuseConnection>,
     /// In the order of their connections.
     pub fuse_files: Vec<FuseFiles>,
@@ -415,6 +423,11 @@ impl Record {
             nfs_files: Vec::new(),
             nfs_opens: Vec::new(),
             nfs_locks: Vec::new(),
+            nfs_servers: Vec::new(),
+            nfs_server_clients: Vec::new(),
+            nfs_server_sessions: Vec::new(),
+            nfs_server_opens: Vec::new(),
+            nfs_server_connections: Vec::new(),
             fuse_connections: Vec::new(),
             fuse_files: Vec::new(),
             fuse_opens: Vec::new(),
@@ -596,6 +609,11 @@ impl Record {
         all(taker, &self.nfs_files)?;
         all(taker, &self.nfs_opens)?;
         all(taker, &self.nfs_locks)?;
+        all(taker, &self.nfs_servers)?;
+        all(taker, &self.nfs_server_clients)?;
+        all(taker, &self.nfs_server_sessions)?;
+        all(taker, &self.nfs_server_opens)?;
+        all(taker, &self.nfs_server_connections)?;
         all(taker, &self.fuse_connections)?;
         all(taker, &self.fuse_files)?;
         all(taker, &self.fuse_opens)?;
@@ -863,6 +881,11 @@ pub(crate) struct Parts {
     nfs_files: Vec<NfsFiles>,
     nfs_opens: Vec<NfsOpens>,
     nfs_locks: Vec<NfsLocks>,
+    nfs_servers: Vec<NfsServer>,
+    nfs_server_clients: Vec<NfsServerClients>,
+    nfs_server_sessions: Vec<NfsServerSession>,
+    nfs_server_opens: Vec<NfsServerOpens>,
+    nfs_server_connections: Vec<NfsServerConnection>,
     fuse_connections: Vec<FuseConnection>,
     fuse_files: Vec<FuseFiles>,
     fuse_opens: Vec<FuseOpens>,
@@ -1021,6 +1044,11 @@ impl Parts {
             NfsFiles::KIND => found.read_into(&mut self.nfs_files),
             NfsOpens::KIND => found.read_into(&mut self.nfs_opens),
             NfsLocks::KIND => found.read_into(&mut self.nfs_locks),
+            NfsServer::KIND => found.read_into(&mut self.nfs_servers),
+            NfsServerClients::KIND => found.read_into(&mut self.nfs_server_clients),
+            NfsServerSession::KIND => found.read_into(&mut self.nfs_server_sessions),
+            NfsServerOpens::KIND => found.read_into(&mut self.nfs_server_opens),
+            NfsServerConnection::KIND => found.read_into(&mut self.nfs_server_connections),
             FuseConnection::KIND => found.read_into(&mut self.fuse_connections),
             FuseFiles::KIND => found.read_into(&mut self.fuse_files),
             FuseOpens::KIND => found.read_into(&mut self.fuse_opens),
@@ -1198,6 +1226,11 @@ impl Parts {
             nfs_files: self.nfs_files,
             nfs_opens: self.nfs_opens,
             nfs_locks: self.nfs_locks,
+            nfs_servers: self.nfs_servers,
+            nfs_server_clients: self.nfs_server_clients,
+            nfs_server_sessions: self.nfs_server_sessions,
+            nfs_server_opens: self.nfs_server_opens,
+            nfs_server_connections: self.nfs_server_connections,
             fuse_connections: self.fuse_connections,
             fuse_files: self.fuse_files,
             fuse_opens: self.fuse_opens,

@@ -63,6 +63,9 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// clients.
 const PATIENCE: Duration = Duration::from_secs(1);
 
+/// The bytes that a place in the tables of its state takes at most.
+pub const PLACE_BYTES: usize = nfsd::state::place_bytes::<Arc<OpenFile>>();
+
 /// A socket that the server accepts connections from.
 pub struct Listener {
     pub socket: Arc<TcpSocket>,

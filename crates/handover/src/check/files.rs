@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// The last byte that a lock may have.
-const LAST_BYTE: u64 = i64::MAX as u64;
+pub(super) const LAST_BYTE: u64 = i64::MAX as u64;
 /// `O_ACCMODE` and `O_RDWR`, which a file has to be open with for a mapping that
 /// takes stores.
 const ACCESS: u32 = 0o3;
