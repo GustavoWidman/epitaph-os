@@ -599,7 +599,10 @@ fn lower_limits_refuse_no_record() {
     world.load(&batch);
     let before = seen(&world);
     let pieces = world.record().unwrap();
-    world.limits = Limits { memory: 1000 };
+    world.limits = Limits {
+        memory: 1000,
+        ..common::LIMITS
+    };
     world.resume(&pieces).unwrap();
     assert!(seen(&world) == before);
     let mut one = Batch::new(IPV4);

@@ -95,7 +95,10 @@ fn add_set(batch: &mut Batch, flags: u32, fields: &[u32]) {
 
 fn with_elements(flags: u32, fields: &[u32], count: u32) -> World {
     let mut world = World::new();
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     let mut batch = Batch::new(IPV4);
     batch.table();
     add_set(&mut batch, flags, fields);
@@ -134,7 +137,10 @@ fn with_elements(flags: u32, fields: &[u32], count: u32) -> World {
 
 fn with_rules(count: u32) -> World {
     let mut world = World::new();
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     let mut batch = Batch::new(IPV4);
     batch.table().base("f", "filter", (hook::FORWARD, 0), DROP);
     for number in 0..count {
@@ -150,7 +156,10 @@ fn with_rules(count: u32) -> World {
 
 fn with_ipset(flags: u32, count: u32) -> World {
     let mut world = World::new();
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     let request = |request: &[u8]| assert!(matches!(world.ipset(request), Reply::Done));
     request(&ipset(2, 7, b"s", |out| {
         out.string(3, b"hash:ip");
@@ -178,7 +187,10 @@ fn with_ipset(flags: u32, count: u32) -> World {
 /// As many tables with a chain, a set and an element each.
 fn with_small_things(count: usize) -> World {
     let mut world = World::new();
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     for number in 0..count {
         let name: &'static str = format!("table{number}").leak();
         let mut batch = Batch::named(IPV4, name);

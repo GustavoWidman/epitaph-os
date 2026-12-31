@@ -157,7 +157,10 @@ fn large_sets_load() {
 fn elements_that_time_out_count_for_the_limit() {
     const COUNT: u32 = 1000;
     let mut world = with_set(flag::TIMEOUT, &[4], 0);
-    world.limits = Limits { memory: 512 << 10 };
+    world.limits = Limits {
+        memory: 512 << 10,
+        ..common::LIMITS
+    };
     let all = |from: u32| -> Vec<Element> {
         (from..from + COUNT)
             .map(|at| (at.to_be_bytes().to_vec(), None))

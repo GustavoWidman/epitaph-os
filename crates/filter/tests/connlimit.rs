@@ -238,7 +238,10 @@ fn a_long_list_is_cleaned_in_pieces() {
 #[test]
 fn what_a_rule_holds_counts_as_memory_of_the_namespace() {
     let mut world = World::new();
-    world.limits = Limits { memory: 32 << 10 };
+    world.limits = Limits {
+        memory: 32 << 10,
+        ..common::LIMITS
+    };
     let rules = rules(family::IPV4, limit(9, 0, EACH));
     let fill = |world: &World| {
         let passed = (0..200).take_while(|&number| asks(world, client(number), 1000, SERVER));

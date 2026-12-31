@@ -204,6 +204,25 @@ fn elements(batch: &mut Batch, name: &str, list: &[(&[u8], bool, Option<i32>)]) 
     });
 }
 
+/// Adds an element to a verdict map, which jumps to a chain.
+fn leads_to(batch: &mut Batch, name: &str, key: &[u8], chain: &str) {
+    batch.message(12, net::netlink::flags::CREATE, |out| {
+        out.string(1, b"t");
+        out.string(2, name.as_bytes());
+        out.nested(3, |out| {
+            out.nested(1, |out| {
+                out.nested(1, |out| out.bytes(1, key));
+                out.nested(2, |out| {
+                    out.nested(2, |out| {
+                        out.be32(1, JUMP as u32);
+                        out.string(2, chain.as_bytes());
+                    });
+                });
+            });
+        });
+    });
+}
+
 fn lookup(name: &str, to_verdict: bool) -> Vec<u8> {
     expression("lookup", |out| {
         out.string(1, name.as_bytes());
@@ -212,6 +231,92 @@ fn lookup(name: &str, to_verdict: bool) -> Vec<u8> {
             out.be32(3, 0);
         }
     })
+}
+
+/// Whether a namespace takes a ruleset when a packet may go through `steps`
+/// rules.
+fn fits(ruleset: &[u8], steps: u64) -> bool {
+    let mut world = World::new();
+    world.limits.steps = steps;
+    let acks = world.run(ruleset);
+    match acks.iter().find_map(|ack| ack.error) {
+        None => true,
+        Some(error) => {
+            assert_eq!(error, Errno::EMLINK);
+            assert!(world.ruleset.is_empty());
+            false
+        }
+    }
+}
+
+/// Fails unless the longest way through a ruleset has so many rules.
+fn has_steps(ruleset: &[u8], steps: u64) {
+    assert!(fits(ruleset, steps), "{steps} are too few");
+    assert!(!fits(ruleset, steps - 1), "{steps} are too many");
+}
+
+#[test]
+fn a_way_through_the_chains_has_a_bound() {
+    /// The jumps from the base chain to the last.
+    const DEEP: usize = 15;
+    let chains = |each: usize, code: i32| {
+        let mut batch = Batch::new(family::INET);
+        batch
+            .table()
+            .base("c0", "filter", (hook::FORWARD, FILTER), ACCEPT);
+        for index in 1..=DEEP {
+            batch.chain(&format!("c{index}"));
+        }
+        for index in 0..DEEP {
+            let next = format!("c{}", index + 1);
+            for _ in 0..each {
+                batch.rule(&format!("c{index}"), &[verdict(code, Some(&next))]);
+            }
+        }
+        batch.rule(&format!("c{DEEP}"), &[verdict(DROP, None)]);
+        batch.end()
+    };
+    // Of n rules, each takes a step and those of the next chain.
+    let steps = |each: u64| (0..DEEP).fold(1, |next, _| each * (1 + next));
+    has_steps(&chains(1, JUMP), steps(1));
+    has_steps(&chains(2, JUMP), steps(2));
+    has_steps(&chains(2, GOTO), steps(2));
+    let most = common::LIMITS.steps;
+    assert!(steps(2) < most && steps(3) > most);
+    assert!(fits(&chains(2, JUMP), most));
+    assert!(!fits(&chains(3, JUMP), most));
+    assert!(fits(&chains(3, JUMP), u64::MAX));
+}
+
+/// The rules of `nft` in the test of what Linux answers.
+#[test]
+fn the_way_through_a_usual_ruleset_is_short() {
+    let ruleset = include_bytes!("data/rules.batch");
+    assert!(fits(ruleset, common::LIMITS.steps / 1000));
+}
+
+#[test]
+fn of_a_verdict_map_the_longest_way_counts() {
+    const MAP: u32 = 8;
+    const VERDICT: u32 = 0xffff_ff00;
+    let mut batch = Batch::new(family::INET);
+    batch
+        .table()
+        .base("f", "filter", (hook::FORWARD, FILTER), DROP)
+        .chain("short")
+        .chain("long")
+        .rule("short", &[verdict(ACCEPT, None)]);
+    for _ in 0..5 {
+        batch.rule("long", &[verdict(CONTINUE, None)]);
+    }
+    set(&mut batch, "ports", MAP, 1, 2, &[(6, VERDICT), (7, 4)]);
+    for (port, chain) in [(80_u16, "short"), (81, "long"), (82, "long")] {
+        leads_to(&mut batch, "ports", &port.to_be_bytes(), chain);
+    }
+    for _ in 0..2 {
+        batch.rule("f", &[payload(2, 2, 2), lookup("ports", true)]);
+    }
+    has_steps(&batch.end(), 2 * (1 + 5));
 }
 
 #[test]

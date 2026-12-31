@@ -85,13 +85,18 @@ pub(super) fn asks_groups() -> bool {
 }
 
 /// What the rules of `net` may take: a namespace that anybody may make has
-/// less.
+/// less, and only there the way of a packet has a bound.
 pub fn limits(net: &Net) -> Limits {
-    let memory = match net.origin.owner.is_initial() {
-        true => 1 << 30,
-        false => 64 << 20,
-    };
-    Limits { memory }
+    match net.origin.owner.is_initial() {
+        true => Limits {
+            memory: 1 << 30,
+            ..Limits::NONE
+        },
+        false => Limits {
+            memory: 64 << 20,
+            steps: 1 << 20,
+        },
+    }
 }
 
 /// How often a share of what timed out is taken away, while there is much that

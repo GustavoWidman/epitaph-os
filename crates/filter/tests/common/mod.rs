@@ -30,7 +30,10 @@ pub const ASKER: Asker = Asker {
     name: *b"test\0\0\0\0\0\0\0\0\0\0\0\0",
 };
 
-pub const LIMITS: Limits = Limits { memory: 16 << 20 };
+pub const LIMITS: Limits = Limits {
+    memory: 16 << 20,
+    steps: 1 << 20,
+};
 
 thread_local! {
     /// How many requests for memory go well before there is none any more.

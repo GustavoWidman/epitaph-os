@@ -1874,7 +1874,7 @@ impl<'a> Batch<'a> {
 
     /// Whether the rules of every table that changed make sense in the
     /// chains that packets come to them from, and no packet can go round in
-    /// them.
+    /// them or has too long a way.
     pub(super) fn check(&self) -> Result<()> {
         for &place in &self.touched {
             let Some(table) = self.ruleset.tables.get(place) else {
@@ -1904,6 +1904,9 @@ impl<'a> Batch<'a> {
                     if let Some(chain) = table.chain(place) {
                         walk.rules(chain, depth)?;
                     }
+                }
+                if self.limits.steps != u64::MAX && walk.steps(chain)? > self.limits.steps {
+                    return Err(Errno::EMLINK.into());
                 }
             }
         }
@@ -2233,7 +2236,8 @@ struct Walk<'a> {
     /// How deep each chain and set was come to: the same or less deep there
     /// is nothing new to see.
     chains: BTreeMap<u32, usize>,
-    sets: BTreeMap<u32, usize>,
+    /// With the chains that the elements of each set lead to.
+    sets: BTreeMap<u32, (usize, BTreeSet<u32>)>,
     pending: LinkedList<(u32, usize)>,
 }
 
@@ -2274,11 +2278,14 @@ impl Walk<'_> {
         if set.data_type != expr::VERDICT || !set.is(flag::MAP) {
             return Ok(());
         }
-        if self.sets.get(&place).is_some_and(|&seen| seen >= depth) {
+        if self
+            .sets
+            .get(&place)
+            .is_some_and(|(seen, _)| *seen >= depth)
+        {
             return Ok(());
         }
         self.meter.take(TOLD)?;
-        self.sets.insert(place, depth);
         let elements = left_in(self.staged, self.of, place, set);
         let mut chains = BTreeSet::new();
         for chain in elements.filter_map(|element| element.chain()) {
@@ -2287,10 +2294,61 @@ impl Walk<'_> {
                 chains.insert(chain);
             }
         }
-        chains
-            .into_iter()
-            .try_for_each(|chain| self.chain(chain, depth))
+        for &chain in &chains {
+            self.chain(chain, depth)?;
+        }
+        self.sets.insert(place, (depth, chains));
+        Ok(())
     }
+
+    /// The most rules that a packet goes through from the start of `base` on, as
+    /// if every rule jumped, once the walk has seen all of them. An element of a
+    /// set is one of many, so of those the longest way counts.
+    fn steps(&self, base: &Chain) -> Result<u64> {
+        let mut known = Steps::default();
+        // Who jumps to a chain is less deep than that.
+        for depth in (1..DEEPEST).rev() {
+            for (&place, _) in self.chains.iter().filter(|(_, seen)| **seen == depth) {
+                if let Some(chain) = self.table.chain(place) {
+                    let steps = self.steps_of(chain, &mut known)?;
+                    self.meter.take(TOLD)?;
+                    known.chains.insert(place, steps);
+                }
+            }
+        }
+        self.steps_of(base, &mut known)
+    }
+
+    /// The same for a chain that leads only to those that are `known`.
+    fn steps_of(&self, chain: &Chain, known: &mut Steps) -> Result<u64> {
+        let mut steps = chain.rules.len() as u64;
+        for used in chain.rules.iter().flat_map(|rule| &rule.uses) {
+            let more = match used {
+                Use::Chain(place) => known.chains.get(place).copied(),
+                Use::Set(place) => match (known.sets.get(place), self.sets.get(place)) {
+                    (Some(&longest), _) => Some(longest),
+                    (None, Some((_, chains))) => {
+                        let ways = chains.iter().filter_map(|chain| known.chains.get(chain));
+                        let longest = ways.copied().max().unwrap_or(0);
+                        self.meter.take(TOLD)?;
+                        known.sets.insert(*place, longest);
+                        Some(longest)
+                    }
+                    (None, None) => None,
+                },
+                Use::Object(_) => None,
+            };
+            steps = steps.saturating_add(more.unwrap_or(0));
+        }
+        Ok(steps)
+    }
+}
+
+/// How many rules the longest way from a chain or a set on has.
+#[derive(Default)]
+struct Steps {
+    chains: BTreeMap<u32, u64>,
+    sets: BTreeMap<u32, u64>,
 }
 
 impl Build<'_, '_> {
@@ -2320,7 +2378,7 @@ impl Ruleset {
             pid: 0,
             name: [0; 16],
         };
-        let limits = Limits { memory: usize::MAX };
+        let limits = Limits::NONE;
         let mut batch = Batch::new(self, &asker, host, limits, listening);
         // The socket is closed, whatever the memory.
         batch.insists = true;

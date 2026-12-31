@@ -447,6 +447,16 @@ pub struct Ruleset {
 pub struct Limits {
     /// Bytes, about.
     pub memory: usize,
+    /// The most rules on the way of a packet through one base chain and all that
+    /// it jumps to. A chain counts every time that something jumps to it.
+    pub steps: u64,
+}
+
+impl Limits {
+    pub const NONE: Limits = Limits {
+        memory: usize::MAX,
+        steps: u64::MAX,
+    };
 }
 
 impl Ruleset {
