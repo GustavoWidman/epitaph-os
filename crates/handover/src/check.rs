@@ -206,6 +206,7 @@ impl Record {
             && self.fuse_connections.is_empty()
             && self.fuse_files.is_empty()
             && self.fuse_opens.is_empty()
+            && self.fuse_lock_owners.is_empty()
             && self.leases.is_empty()
             && self.watches.is_empty()
             && self.heard.is_empty()

@@ -42,7 +42,8 @@ fields! {
         pub last_request: u64,
         pub last_watch: u64,
         pub next_device: u32,
-        /// Makes the names under which the server knows owners of locks.
+        /// Makes the names under which the server knows owners of locks that are
+        /// not among the [`FuseLockOwners`].
         pub key: [u32; 4],
     }
 
@@ -143,6 +144,33 @@ fields! {
         /// Whoever mounts waits until the server has started.
         pub starts_first: bool,
     }
+
+    /// Who may have locks that a server keeps itself, with the names that it
+    /// knows them by. There may be several sections for one server, one after
+    /// the other.
+    pub struct FuseLockOwners {
+        /// The number of the connection.
+        pub connection: u64,
+        /// Both are in the order of their numbers.
+        pub tables: Vec<FuseLockTable>,
+        pub files: Vec<FuseLockFile>,
+    }
+
+    /// Processes with one table of descriptors.
+    pub struct FuseLockTable {
+        /// The number of the [`super::Descriptors`].
+        pub descriptors: u32,
+        pub name: u64,
+    }
+
+    /// An open file.
+    pub struct FuseLockFile {
+        /// That of the [`FuseOpen`].
+        pub file: u32,
+        pub name: u64,
+        /// The server is to let go of the lock on the whole file once it closes.
+        pub is_whole: bool,
+    }
 }
 
 choices! {
@@ -172,4 +200,9 @@ impl FuseOpens {
         let largest = FuseOpen::LEAST + 2 * u64::LEAST;
         (section::MOST_BYTES - Self::LEAST) / largest
     };
+}
+
+impl FuseLockOwners {
+    /// How many tables and files together fit into one section.
+    pub const MOST: usize = (section::MOST_BYTES - Self::LEAST) / FuseLockFile::LEAST;
 }

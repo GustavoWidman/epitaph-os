@@ -202,6 +202,8 @@ const COSTS: Costs = Costs {
     // memory of its last message to the server.
     fuse_file: 4096,
     fuse_open: 1024,
+    // Its place in a tree, and in a list until that is made.
+    fuse_lock_owner: 128,
     // Its directory, its account, its pressure and its place in the tree, with
     // what it has for each CPU.
     control_group: 4096 + GROUP_ON_CPU,

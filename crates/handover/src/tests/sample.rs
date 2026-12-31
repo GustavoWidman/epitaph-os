@@ -3219,6 +3219,7 @@ fn machine_and_program() -> Record {
         fuse_connections: vec![],
         fuse_files: vec![],
         fuse_opens: vec![],
+        fuse_lock_owners: vec![],
         autofs: vec![autofs()],
         autofs_files: autofs_files(),
         requests: vec![requests()],

@@ -1,19 +1,21 @@
 //! Whether filesystems of FUSE are whole: each has its connection with devices
 //! that somebody reads, its files are there, also those that are only watched,
-//! and each that is open is open at the server.
+//! each that is open is open at the server, and that knows each owner of locks by
+//! a name of its own.
 
 use alloc::vec::Vec;
 
 use super::{
-    each, find, list_of,
+    each, exists, find, list_of,
     mounts::{filesystem_of, inode_at},
     namespaces, rising, Checked, NO_FILE,
 };
 use crate::{
     order::sort_by_key,
     parts::{
-        File, FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseOpen, FuseOpens,
-        FuseSession, KernelFilesystem, Kind, NamedFile, To, Watches, FUSE,
+        File, FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseLockFile,
+        FuseLockOwners, FuseLockTable, FuseOpen, FuseOpens, FuseSession, KernelFilesystem, Kind,
+        NamedFile, To, Watches, FUSE,
     },
     section::Section,
     Error, Record, Why,
@@ -48,6 +50,8 @@ pub fn check(record: &Record) -> Result<(), Error> {
         watches.try_for_each(|watch| all.is_there(watch.filesystem, Some(watch.inode)))
     })?;
     all.check_opens().map_err(|why| why.of(FuseOpens::NAME))?;
+    let owners = all.check_lock_owners();
+    owners.map_err(|why| why.of(FuseLockOwners::NAME))?;
     each(&record.fuse_connections, |own| all.check_life(own))?;
     each(&record.files, |file| all.check_opened(file))
 }
@@ -64,6 +68,8 @@ struct All<'a> {
     files: Vec<(u64, &'a FuseFile)>,
     opens: Vec<(u64, &'a FuseOpen)>,
     devices: Vec<(u64, &'a FuseDevice)>,
+    lock_tables: Vec<(u64, &'a FuseLockTable)>,
+    lock_files: Vec<(u64, &'a FuseLockFile)>,
 }
 
 /// The things of all sections, each with the number of its connection.
@@ -98,13 +104,15 @@ impl<'a> All<'a> {
         let with_one = all.iter().filter(|own| own.filesystem != 0);
         served.extend(with_one.map(|own| (own.filesystem, own.number)));
         sort_by_key(&mut served, |own| *own);
-        let opens = &record.fuse_opens;
+        let (opens, owners) = (&record.fuse_opens, &record.fuse_lock_owners);
         Ok(Self {
             record,
             served,
             files: joined(&record.fuse_files, |own| (own.connection, &own.files))?,
             opens: joined(opens, |own| (own.connection, &own.opens))?,
             devices: joined(opens, |own| (own.connection, &own.devices))?,
+            lock_tables: joined(owners, |own| (own.connection, &own.tables))?,
+            lock_files: joined(owners, |own| (own.connection, &own.files))?,
         })
     }
 
@@ -274,6 +282,32 @@ impl<'a> All<'a> {
             0 => Err("a number without a connection"),
             _ if device.number < self.connection(connection)?.next_device => Ok(()),
             _ => Err("a number that is still free"),
+        }
+    }
+
+    fn check_lock_owners(&self) -> Result<(), Why> {
+        let (tables, files) = (&self.lock_tables, &self.lock_files);
+        if !in_order(tables, |own| own.descriptors) || !in_order(files, |own| own.file) {
+            return Err(Why::Value("owners out of order"));
+        }
+        let mut names = list_of(tables.len() + files.len())?;
+        for (connection, own) in tables {
+            self.connection(*connection).map_err(Why::Value)?;
+            let (all, number) = (&self.record.descriptors, own.descriptors);
+            let table = exists(all, |at| at.number, number, "no such descriptors");
+            table.map_err(Why::Value)?;
+            names.push((*connection, own.name));
+        }
+        for (connection, own) in files {
+            self.connection(*connection).map_err(Why::Value)?;
+            if self.open(*connection, own.file).is_none() {
+                return Err(Why::Value(NOT_OPEN));
+            }
+            names.push((*connection, own.name));
+        }
+        match is_once(&mut names) {
+            true => Ok(()),
+            false => Err(Why::Value("two owners with one name")),
         }
     }
 
