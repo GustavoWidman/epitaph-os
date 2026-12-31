@@ -19,7 +19,8 @@ use handover::{Bytes, Record, Why};
 use record::empty_record;
 use vfs::notify::Identity;
 use vfs::places::{
-    self, rule_in_the_way, Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM,
+    self, rule_in_the_way, Arrived, Files, Gone, Known, Leaving, LookAhead, Mounts, Trees,
+    NO_FILESYSTEM,
 };
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
@@ -818,6 +819,7 @@ fn only_files_with_the_same_numbers_are_found_by_them() {
 struct Machine {
     is_silent: AtomicBool,
     has_removed: AtomicBool,
+    looked: Mutex<Vec<Vec<u8>>>,
 }
 
 /// The directory 1 has the directory 2, and that the files 3 and 4.
@@ -868,6 +870,7 @@ impl Inode for Remote {
     }
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {
         assert!(!self.at.is_silent.load(Relaxed), "nobody answers");
+        self.at.looked.lock().unwrap().push(name.to_vec());
         match (self.number, name) {
             (1, b"d") => Ok(self.file(2)),
             (2, b"kept") => Ok(self.file(3)),
@@ -1112,6 +1115,57 @@ impl FileSystem for OnRemote {
     fn layer(&self, at: usize) -> Option<&Path> {
         (at == 0).then_some(&self.layer)
     }
+}
+
+/// Each name that a record asks for is looked up once ahead of it: those of
+/// open files, of the places of mounts and of what layers show. Nobody looks for
+/// one in a filesystem that may have others wait.
+#[test]
+fn names_are_looked_up_once_ahead_of_a_record() {
+    let kernel = Kernel::new();
+    kernel.directories(&["/a", "/b"]);
+    let machine = Arc::new(Machine::default());
+    let remote = |number| Remote {
+        at: machine.clone(),
+        number,
+    };
+    let (mounts, flags) = (&kernel.world.mounts, MountFlags::default());
+    mounts
+        .mount(&kernel.at("/a"), Arc::new(remote(1)), flags)
+        .unwrap();
+    let layer = mounts.layer(&kernel.at("/a/d"), &vfs::Cred::root());
+    let above = Arc::new(OnRemote {
+        own: remote(1),
+        layer: layer.unwrap(),
+    });
+    mounts.mount(&kernel.at("/b"), above, flags).unwrap();
+    let on_it = kernel.world.tmpfs(7);
+    mounts.mount(&kernel.at("/a/d"), on_it, flags).unwrap();
+    let kept = kernel.at("/b/d/kept");
+    let looked = || std::mem::take(&mut *machine.looked.lock().unwrap());
+    looked();
+
+    let is_on_disk = |filesystem: &Arc<dyn FileSystem>| filesystem.name() == "remote";
+    let mut ahead = LookAhead::new(&is_on_disk);
+    ahead.path(&kept).unwrap();
+    // What its layer shows, and not the file itself.
+    assert_eq!(looked(), [b"d"]);
+    assert_eq!(ahead.names(), 1);
+    ahead.tree(mounts).unwrap();
+    assert_eq!(looked(), [b""; 0]);
+
+    let mut ahead = LookAhead::new(&is_on_disk);
+    ahead.tree(mounts).unwrap();
+    // The place of the third mount, which the layer shows as well.
+    assert_eq!(looked(), [b"d"]);
+
+    let all = |_: &Arc<dyn FileSystem>| true;
+    let mut ahead = LookAhead::new(&all);
+    assert!(!ahead.has(&kept));
+    ahead.path(&kept).unwrap();
+    assert!(ahead.has(&kept));
+    ahead.path(&kept).unwrap();
+    assert_eq!(looked(), [&b"kept"[..], b"d", b"d"]);
 }
 
 /// Those below come first, and what somebody has of the filesystem on them is

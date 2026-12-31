@@ -505,7 +505,7 @@ fn internal_id(mount: &Mount) -> Option<u64> {
 
 /// Whether `name` in `directory` is the file at `dentry`. A driver removes the
 /// node of its device without a look at who has it open.
-fn leads(directory: &Dentry, name: &[u8], dentry: &Dentry) -> Result<bool, Why> {
+pub(super) fn leads(directory: &Dentry, name: &[u8], dentry: &Dentry) -> Result<bool, Why> {
     match directory.inode().lookup(name) {
         Ok(inode) => Ok(same_object(&inode, dentry.inode())),
         Err(Errno::ENOENT) => Ok(false),
