@@ -1,7 +1,9 @@
-//! Extended programs on the sockets of a control group:
+//! Extended programs on sockets. Those of a control group are
 //! `BPF_PROG_TYPE_CGROUP_SOCK`, which runs when a socket is made or closed,
 //! and `BPF_PROG_TYPE_CGROUP_SOCK_ADDR`, which runs when one is bound,
-//! connected or sent from, and may rewrite the address.
+//! connected or sent from, and may rewrite the address. A
+//! `BPF_PROG_TYPE_SOCKET_FILTER` is on one socket and says how much of each
+//! packet that gets.
 //!
 //! [`Program::check`] follows every way through a program, loops included,
 //! with what each register may hold: a number in a known range, or a pointer
@@ -24,10 +26,11 @@ use crate::{
     arithmetic::{holds, math},
     device::{Instruction, MAX_INSTRUCTIONS},
     map::{self, Map},
+    Data, Size,
 };
 use decode::{Helper, Op, Operand, FRAME, REGISTERS};
+use fields::{encode_packet, Loads, ADDRESS_SIZE, SOCKET_SIZE};
 pub use fields::{Address, Kind, Socket};
-use fields::{Loads, ADDRESS_SIZE, SOCKET_SIZE};
 
 const STACK: usize = 512;
 
@@ -42,6 +45,8 @@ pub enum Refused {
     /// A read of what was never set, or an access that a pointer does not
     /// allow.
     Access(usize),
+    /// A call that would write past either end of the stack.
+    Room(usize),
     /// A map that the loader has no descriptor of.
     Descriptor(i32),
     /// A result that means nothing where the program runs.
@@ -57,6 +62,8 @@ pub struct Context<'a> {
     fields: &'a mut [u8],
     /// The socket that the program finds behind the address.
     socket: &'a [u8; SOCKET_SIZE],
+    /// What a filter is to judge.
+    packet: Option<&'a dyn Data>,
     /// What the event ends with: zero, or an error number below zero.
     pub outcome: i32,
 }
@@ -70,6 +77,7 @@ impl<'a> Context<'a> {
         Context {
             fields,
             socket,
+            packet: None,
             outcome: 0,
         }
     }
@@ -220,6 +228,17 @@ impl Program {
         result
     }
 
+    /// How many bytes of the packet `data` its socket is to get.
+    pub fn keep(&self, data: &dyn Data) -> u32 {
+        let mut context = Context {
+            fields: &mut encode_packet(data),
+            socket: &[0; SOCKET_SIZE],
+            packet: Some(data),
+            outcome: 0,
+        };
+        self.steps(&mut context).unwrap_or(0)
+    }
+
     fn steps(&self, context: &mut Context<'_>) -> Option<u32> {
         let mut registers = [const { Register::Number(0) }; REGISTERS];
         registers[1] = Register::Context;
@@ -306,6 +325,19 @@ impl Program {
                         _ => return None,
                     }
                 }
+                Op::Packet {
+                    size,
+                    index,
+                    offset,
+                } => {
+                    let by = match index {
+                        Some(index) => registers[index].number()? as u32,
+                        None => 0,
+                    };
+                    let offset = by.wrapping_add(offset as u32);
+                    let number = context.packet?.load(offset, size)?;
+                    registers[0] = Register::Number(number.into());
+                }
                 Op::Store {
                     to,
                     offset,
@@ -375,6 +407,11 @@ impl Program {
                             context.outcome = registers[1].number()? as i32;
                             Register::Number(0)
                         }
+                        Helper::LoadBytes => {
+                            let [_, _, offset, to, length, ..] = &registers;
+                            let (offset, length) = (offset.number()? as u32, length.number()?);
+                            load_bytes(context.packet?, offset, to, length as usize, &mut stack)?
+                        }
                     };
                     registers[0] = result;
                 }
@@ -413,6 +450,39 @@ impl Program {
             None => Register::Number(0),
         })
     }
+}
+
+/// Copies `length` bytes at `offset` of `packet` to where `to` points, and
+/// tells whether it has them. If not, there are zeros.
+fn load_bytes<'a>(
+    packet: &dyn Data,
+    offset: u32,
+    to: &Register<'a>,
+    length: usize,
+    stack: &mut Stack<'a>,
+) -> Option<Register<'a>> {
+    const EFAULT: i64 = 14;
+    let is_there = u64::from(offset) + length as u64 <= packet.len().into();
+    for done in 0..length {
+        let byte = match is_there {
+            true => packet.load(offset + done as u32, Size::Byte)?,
+            false => 0,
+        };
+        match to {
+            Register::Stack(base) => {
+                let at = place(base.checked_add(done as i64)?, 0)?;
+                stack.store(at, 1, Register::Number(byte.into()))?;
+            }
+            Register::Value(value, base) => {
+                value.store(place(base.checked_add(done as i64)?, 0)?, 1, byte.into())?;
+            }
+            _ => return None,
+        }
+    }
+    Some(Register::Number(match is_there {
+        true => 0,
+        false => -EFAULT as u64,
+    }))
 }
 
 /// The low `bits` of `number`, in the other order if `reverse`.

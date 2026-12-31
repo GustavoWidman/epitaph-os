@@ -90,6 +90,16 @@ pub enum Size {
     Byte,
 }
 
+impl Size {
+    pub(crate) fn bytes(self) -> usize {
+        match self {
+            Size::Word => 4,
+            Size::Half => 2,
+            Size::Byte => 1,
+        }
+    }
+}
+
 /// What a program looks at.
 pub trait Data {
     fn len(&self) -> u32;
@@ -153,6 +163,20 @@ impl Ancillary {
             Ancillary::VlanProtocol => 60,
         };
         Ancillary::START + from_start
+    }
+}
+
+impl<D: Data + ?Sized> Data for &D {
+    fn len(&self) -> u32 {
+        (**self).len()
+    }
+
+    fn load(&self, offset: u32, size: Size) -> Option<u32> {
+        (**self).load(offset, size)
+    }
+
+    fn ancillary(&self, what: Ancillary) -> Option<u32> {
+        (**self).ancillary(what)
     }
 }
 
