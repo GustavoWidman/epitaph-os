@@ -7,7 +7,8 @@ use buffer::Bytes;
 use nfs::{
     attr::{Attribute, Bitmap, Changes, Kind, NewTime, Time},
     handle::{Handle, StateId},
-    ops::{access, share, Listing, New, Operation, Stable, Turn, Verifier},
+    locks::Span,
+    ops::{access, share, Listing, New, Operation, Range, Stable, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
@@ -18,10 +19,12 @@ use crate::{
     connections::ConnectionId,
     limits::Limits,
     request::{
-        check_comparison, Arguments, Claim, Introduction, Making, Name, NewFile, NewSession,
-        Opening, Request, NAME_MAX,
+        check_comparison, Arguments, Asking, Claim, Introduction, Making, Name, NewFile,
+        NewSession, Opening, Request, NAME_MAX,
     },
-    state::{is_special, Peer, Random, Shape, Started, State, Ticket, CLOSED},
+    state::{
+        is_special, Asker, Blocked, Gone, Held, Peer, Random, Shape, Started, State, Ticket, CLOSED,
+    },
     Outcome, Status,
 };
 
@@ -141,6 +144,27 @@ pub trait Host {
     /// and `open` if the caller has it open to write.
     fn set(&self, file: &Self::File, open: Option<&Self::Open>, changes: &Changes) -> Outcome<()>;
 
+    /// Has the owner with this number lock bytes of a file that nobody else has
+    /// locked against it. Returns how many runs of bytes it has there then, or
+    /// what is in the way. The state is held, so nothing here waits.
+    fn lock(&self, file: &Self::Open, owner: u64, span: &Span) -> Outcome<Result<u32, Held>>;
+
+    /// Has an owner let go of bytes. Returns how many runs of them it has left.
+    /// The state is held here, too.
+    fn unlock(&self, file: &Self::Open, owner: u64, range: Range) -> Outcome<u32>;
+
+    /// Has an owner that is gone let go of all that it has locked in a file.
+    fn unlock_all(&self, file: &Self::Open, owner: u64);
+
+    /// What is in the way of such a lock, but for those of this owner. The state
+    /// is held here, too.
+    fn find_lock(
+        &self,
+        file: &Self::File,
+        owner: Option<u64>,
+        span: &Span,
+    ) -> Outcome<Option<Held>>;
+
     /// Whether the file may be reached with this kind of credential.
     fn takes(&self, file: &Self::File, flavor: u32) -> bool;
 }
@@ -189,15 +213,25 @@ pub fn serve<H: Host>(host: &H, peer: &Peer, connection: ConnectionId, call: Cal
     let again = work.carry_out(&call);
     let has_session = work.has_session;
     let done = work.finish(call.xid, again);
-    // Whatever this ended is closed when nobody waits for the state.
-    while let Some(file) = host.with_state(State::take_gone) {
-        drop(file);
-    }
+    let_go(host);
     Served {
         reply: done.ok(),
         has_session,
     }
 }
+
+/// Lets go of what opens had that are gone, while nobody waits for the state.
+pub fn let_go<H: Host>(host: &H) {
+    while let Some(gone) = host.with_state(State::take_gone) {
+        if let Gone::Locks(file, owner) = &gone {
+            host.unlock_all(file, *owner);
+        }
+    }
+}
+
+/// How often a lock is tried that somebody has in the way who goes for it. After
+/// that the client has to ask again.
+const ATTEMPTS: usize = 8;
 
 /// A file that operations work on, and the state that one of them left.
 struct Chosen<F> {
@@ -533,6 +567,36 @@ impl<H: Host> Work<'_, H> {
                 }
             }
             Arguments::Access(wanted) => self.access(&chosen.file, wanted),
+            Arguments::Lock {
+                asking,
+                span,
+                is_reclaim,
+            } => {
+                if is_reclaim {
+                    // Nothing is known from before a restart.
+                    return Err(Status::NO_GRACE);
+                }
+                self.lock(&chosen, ticket, asking, &span)
+            }
+            Arguments::TestLock { span, owner } => {
+                self.check_regular(&chosen.file)?;
+                let owner = owner.to_vec().map_err(|_| Status::DELAY)?;
+                let host = self.host;
+                self.try_lock(|known, now| {
+                    let find = |number| host.find_lock(&chosen.file, number, &span);
+                    known.test_lock(now, ticket.client, &owner, &chosen.handle, find)
+                })
+            }
+            Arguments::Unlock { state, range } => {
+                let state = self.resolve(state)?;
+                let host = self.host;
+                let state = host.with_state(|known| {
+                    let unlock = |file: &H::Open, number| host.unlock(file, number, range);
+                    known.unlock(ticket.client, &state, &chosen.handle, unlock)
+                })?;
+                self.leave(state);
+                Ok(())
+            }
             Arguments::LookUp(name) => {
                 let file = self.look_up(&name)?;
                 self.choose(file)
@@ -781,6 +845,52 @@ impl<H: Host> Work<'_, H> {
             }
             false => known.file(ticket.client, &state, handle, access).map(Some),
         })
+    }
+
+    fn lock(
+        &mut self,
+        chosen: &Chosen<H::File>,
+        ticket: &Ticket,
+        asking: Asking<'_>,
+        span: &Span,
+    ) -> Outcome<()> {
+        let name;
+        let asker = match asking {
+            Asking::New { open, owner } => {
+                name = owner.to_vec().map_err(|_| Status::DELAY)?;
+                Asker::New {
+                    open: self.resolve(open)?,
+                    owner: &name,
+                }
+            }
+            Asking::Known(state) => Asker::Known(self.resolve(state)?),
+        };
+        let host = self.host;
+        let state = self.try_lock(|known, now| {
+            let lock = |file: &H::Open, number| host.lock(file, number, span);
+            known.lock(now, ticket.client, &asker, &chosen.handle, span, lock)
+        })?;
+        self.leave(state);
+        Ok(())
+    }
+
+    /// Does something that a lock may be in the way of. If it is one of somebody
+    /// who is gone, it is let go of.
+    fn try_lock<T>(
+        &mut self,
+        attempt: impl Fn(&mut State<H::Open>, u64) -> Result<T, Blocked>,
+    ) -> Outcome<T> {
+        let host = self.host;
+        for _ in 0..ATTEMPTS {
+            let now = host.now();
+            match host.with_state(|known| attempt(known, now)) {
+                Ok(done) => return Ok(done),
+                Err(Blocked::By(holder)) => return Err(self.answer.deny(holder)),
+                Err(Blocked::Failed(status)) => return Err(status),
+                Err(Blocked::Going) => let_go(host),
+            }
+        }
+        Err(Status::DELAY)
     }
 
     fn check_regular(&self, file: &H::File) -> Outcome<()> {
@@ -1090,6 +1200,8 @@ fn is_change(operation: Operation) -> bool {
         Operation::CLOSE
             | Operation::CREATE
             | Operation::LINK
+            | Operation::LOCK
+            | Operation::LOCKU
             | Operation::OPEN
             | Operation::OPEN_DOWNGRADE
             | Operation::REMOVE

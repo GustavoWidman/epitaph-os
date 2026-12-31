@@ -62,6 +62,8 @@ pub(super) struct Client {
     /// Places of its sessions.
     pub(super) sessions: Vec<u32>,
     pub(super) opens: u32,
+    /// Its owners of locks and the runs of bytes that they have, together.
+    pub(super) locks: u32,
     /// It has said that it takes nothing back from before a restart.
     has_reclaimed: bool,
     /// The number of the last request for a session, and its answer.
@@ -229,6 +231,7 @@ impl<F: Clone> State<F> {
             busy: 0,
             sessions: with_room(limits::SESSIONS)?,
             opens: 0,
+            locks: 0,
             has_reclaimed: false,
             creation: random,
             created: None,

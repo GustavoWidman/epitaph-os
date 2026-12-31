@@ -9,7 +9,8 @@ use cred::Cred;
 use nfs::{
     attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Fsid, Kind, Owner, Time},
     handle::Handle,
-    ops::{access, share, New, Stable, Verifier},
+    locks::Span,
+    ops::{access, share, New, Range, Stable, Verifier},
     rpc::{Caller, AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
@@ -19,7 +20,7 @@ use nfsd::{
     export::flag,
     handle::{self, File as Name, Fsid as ExportName},
     serve::{Host, Written},
-    state::{Random, State},
+    state::{Held, Random, State},
     Outcome, Status,
 };
 use vfs::{Access, FileType, Metadata, OpenFile, Path, NAME_MAX};
@@ -693,6 +694,20 @@ impl Host for Files<'_> {
 
     fn set(&self, _: &File, _: Option<&Arc<OpenFile>>, _: &Changes) -> Outcome<()> {
         Err(Status::ROFS)
+    }
+
+    fn lock(&self, _: &Arc<OpenFile>, _: u64, _: &Span) -> Outcome<Result<u32, Held>> {
+        Err(Status::NOTSUPP)
+    }
+
+    fn unlock(&self, _: &Arc<OpenFile>, _: u64, _: Range) -> Outcome<u32> {
+        Err(Status::NOTSUPP)
+    }
+
+    fn unlock_all(&self, _: &Arc<OpenFile>, _: u64) {}
+
+    fn find_lock(&self, _: &File, _: Option<u64>, _: &Span) -> Outcome<Option<Held>> {
+        Err(Status::NOTSUPP)
     }
 
     fn takes(&self, file: &File, flavor: u32) -> bool {

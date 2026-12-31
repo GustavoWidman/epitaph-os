@@ -5,7 +5,8 @@
 use nfs::{
     attr::{Attribute, Bitmap, Changes},
     handle::{Handle, StateId},
-    ops::{share, Channel, Listing, Operation, SessionId, Stable, Turn, Verifier},
+    locks::Span,
+    ops::{share, Channel, Listing, Operation, Range, SessionId, Stable, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
     xdr::{Reader, View},
     Error,
@@ -217,6 +218,17 @@ pub enum NewFile<'a> {
     Fifo,
 }
 
+/// Who asks for a lock.
+#[derive(Clone, Copy, Debug)]
+pub enum Asking<'a> {
+    /// One that has none on the file yet, by this open.
+    New {
+        open: StateId,
+        owner: View<'a>,
+    },
+    Known(StateId),
+}
+
 /// The states that a client asks about.
 #[derive(Clone, Debug)]
 pub struct States<'a> {
@@ -246,6 +258,20 @@ pub enum Arguments<'a> {
     GetHandle,
     /// Gives the saved file this name in the current directory.
     Link(Name<'a>),
+    Lock {
+        asking: Asking<'a>,
+        span: Span,
+        /// The client had it before the server restarted.
+        is_reclaim: bool,
+    },
+    TestLock {
+        span: Span,
+        owner: View<'a>,
+    },
+    Unlock {
+        state: StateId,
+        range: Range,
+    },
     LookUp(Name<'a>),
     LookUpParent,
     /// Goes on if the file has these, or if it has not all of them.
@@ -346,6 +372,26 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
         Operation::GETATTR => Arguments::GetAttributes(Bitmap::read(reader)?),
         Operation::GETFH => Arguments::GetHandle,
         Operation::LINK => return read_name(reader).map(|name| name.map(Arguments::Link)),
+        Operation::LOCK => return read_lock(reader),
+        Operation::LOCKT => {
+            let is_write = read_lock_type(reader)?;
+            let range = read_range(reader)?;
+            // The client's own number, which its session says already.
+            reader.u64()?;
+            let owner = reader.opaque(limits::NAME)?;
+            return Ok(range.map(|range| Arguments::TestLock {
+                span: Span { range, is_write },
+                owner,
+            }));
+        }
+        Operation::LOCKU => {
+            // Of what kind it was, and a number that sessions have taken the place
+            // of.
+            read_lock_type(reader)?;
+            reader.u32()?;
+            let state = StateId::read(reader)?;
+            return Ok(read_range(reader)?.map(|range| Arguments::Unlock { state, range }));
+        }
         Operation::LOOKUP => return read_name(reader).map(|name| name.map(Arguments::LookUp)),
         Operation::LOOKUPP => Arguments::LookUpParent,
         Operation::VERIFY => read_comparison(reader, true)?,
@@ -449,6 +495,61 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
 fn read_name<'a>(reader: &mut Reader<'a>) -> Read<Name<'a>> {
     let name = reader.opaque(usize::MAX)?;
     Ok(Name::read(name))
+}
+
+/// Whether nobody else may have such a lock. Those that a client would like to
+/// wait for are as any other: it is refused, and asks again.
+fn read_lock_type(reader: &mut Reader<'_>) -> Result<bool, Error> {
+    match reader.u32()? {
+        1 | 3 => Ok(false),
+        2 | 4 => Ok(true),
+        _ => Err(Error::Garbled),
+    }
+}
+
+/// Bytes that a file can have. No file has any behind the last that fits in 63
+/// bits.
+fn read_range(reader: &mut Reader<'_>) -> Read<Range> {
+    let range = Range {
+        start: reader.u64()?,
+        len: reader.u64()?,
+    };
+    let is_endless = range.len == Range::TO_END;
+    if range.len == 0 || !is_endless && range.start.checked_add(range.len).is_none() {
+        return Ok(Err(Status::INVAL));
+    }
+    match i64::try_from(range.start) {
+        Ok(_) => Ok(Ok(range)),
+        Err(_) => Ok(Err(Status::BAD_RANGE)),
+    }
+}
+
+fn read_lock<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
+    let is_write = read_lock_type(reader)?;
+    let is_reclaim = reader.bool()?;
+    let range = read_range(reader)?;
+    let asking = match reader.bool()? {
+        true => {
+            // Numbers of the open and of the lock that sessions have taken the
+            // place of, and the client's own.
+            reader.u32()?;
+            let open = StateId::read(reader)?;
+            reader.u32()?;
+            reader.u64()?;
+            let owner = reader.opaque(limits::NAME)?;
+            Asking::New { open, owner }
+        }
+        false => {
+            let state = StateId::read(reader)?;
+            reader.u32()?;
+            Asking::Known(state)
+        }
+    };
+    Ok(range.map(|range| Arguments::Lock {
+        asking,
+        span: Span { range, is_write },
+        is_reclaim,
+    }))
 }
 
 fn read_creation<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {

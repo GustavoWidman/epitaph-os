@@ -11,6 +11,7 @@
 //! is never taken from it before.
 
 mod clients;
+mod locks;
 mod opens;
 mod sessions;
 mod shared;
@@ -18,9 +19,16 @@ mod shared;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use self::{clients::Client, opens::Open, sessions::Session, shared::Shared};
+use self::{
+    clients::Client,
+    locks::{Holding, Locker},
+    opens::Open,
+    sessions::Session,
+    shared::Shared,
+};
 pub use self::{
     clients::{About, ClientKey, NewClient, Peer, Who, EXPIRED},
+    locks::{AboutLocker, Asker, Blocked, Held, Holder},
     opens::{is_special, AboutOpen, CLOSED},
     sessions::{OpenedSession, Shape, Started, Ticket},
 };
@@ -51,11 +59,27 @@ pub struct State<F> {
     shared: Table<Shared>,
     /// Those by handle.
     handles: Index,
+    lockers: Table<Locker>,
+    /// Those by client, name and file.
+    lockers_by_name: Index,
+    lockers_by_number: Index,
+    /// What they have locked.
+    holdings: Table<Holding>,
+    /// The last one that an owner of locks got.
+    number: u64,
     /// The first of the opens that are gone and whose files the caller has not
     /// taken yet.
     gone: Option<u32>,
     /// Bytes that all of this takes.
     used: usize,
+}
+
+/// What the caller is to let go of when nobody waits for the state.
+#[derive(Clone, Debug)]
+pub enum Gone<F> {
+    /// All locks on a file of the owner with this number.
+    Locks(F, u64),
+    Files([Option<F>; 2]),
 }
 
 /// Numbers that nobody can guess.
@@ -77,6 +101,11 @@ impl<F: Clone> State<F> {
             owners: Index::new(),
             shared: Table::new(),
             handles: Index::new(),
+            lockers: Table::new(),
+            lockers_by_name: Index::new(),
+            lockers_by_number: Index::new(),
+            holdings: Table::new(),
+            number: 0,
             gone: None,
             used: 0,
         }
@@ -125,6 +154,14 @@ impl<F: Clone> State<F> {
         }
     }
 
+    /// Counts `bytes` that are there already.
+    fn charge(&mut self, client: u32, bytes: usize) {
+        self.used = self.used.saturating_add(bytes);
+        if let Some(one) = self.clients.get_mut(client) {
+            one.used = one.used.saturating_add(bytes);
+        }
+    }
+
     fn give(&mut self, client: u32, bytes: usize) {
         self.used = self.used.saturating_sub(bytes);
         if let Some(one) = self.clients.get_mut(client) {
@@ -132,12 +169,20 @@ impl<F: Clone> State<F> {
         }
     }
 
-    /// Takes the files of an open that is gone. Closing them may take a while,
-    /// so the caller does it when nobody waits for this.
-    pub fn take_gone(&mut self) -> Option<[Option<F>; 2]> {
-        let open = self.opens.remove(self.gone?)?;
+    /// Takes something of an open that is gone, its locks first. To let go of it
+    /// may take a while, so the caller does that when nobody waits for this.
+    pub fn take_gone(&mut self) -> Option<Gone<F>> {
+        let place = self.gone?;
+        while let Some(number) = self.take_locker(place) {
+            let open = self.opens.get(place)?;
+            let file = open.files.iter().flatten().next();
+            if let Some((number, file)) = number.zip(file) {
+                return Some(Gone::Locks(file.clone(), number));
+            }
+        }
+        let open = self.opens.remove(place)?;
         self.gone = open.next_gone;
-        Some(open.files)
+        Some(Gone::Files(open.files))
     }
 }
 

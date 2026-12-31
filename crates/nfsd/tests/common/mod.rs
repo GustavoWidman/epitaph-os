@@ -1,7 +1,7 @@
 // Each test is a crate of its own, and none uses all of this.
 #![allow(dead_code, unused_imports)]
 
-mod files;
+pub mod files;
 mod noise;
 
 use std::cell::{Cell, RefCell};

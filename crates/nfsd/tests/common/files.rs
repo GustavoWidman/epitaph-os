@@ -9,7 +9,8 @@ use buffer::Bytes;
 use nfs::{
     attr::{Attributes, Bitmap, Changes, Filesystem, Fsid as Id, Kind, NewTime, Owner, Time},
     handle::Handle,
-    ops::{New, Stable, Verifier},
+    locks::Span,
+    ops::{New, Range, Stable, Verifier},
     rpc::AUTH_SYS,
     xdr::View,
 };
@@ -18,7 +19,7 @@ use nfsd::{
     handle::{compose, parse, File, Fsid},
     limits::Limits,
     serve::{Host, Written},
-    state::{Random, State},
+    state::{Held, Random, State},
     Outcome, Status,
 };
 
@@ -42,6 +43,51 @@ struct Named {
     node: usize,
 }
 
+/// Bytes from the first to the last one that an owner has locked. 0 is a program
+/// here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Locked {
+    pub node: usize,
+    pub owner: u64,
+    pub first: u64,
+    pub last: u64,
+    pub is_write: bool,
+}
+
+impl Locked {
+    pub fn new(node: usize, owner: u64, span: &Span) -> Locked {
+        let Range { start, len } = span.range;
+        Locked {
+            node,
+            owner,
+            first: start,
+            last: start.saturating_add(len - 1),
+            is_write: span.is_write,
+        }
+    }
+
+    fn overlaps(&self, other: &Locked) -> bool {
+        self.node == other.node && self.first <= other.last && other.first <= self.last
+    }
+
+    fn held(&self) -> Held {
+        let range = Range {
+            start: self.first,
+            len: match self.last {
+                u64::MAX => Range::TO_END,
+                last => last - self.first + 1,
+            },
+        };
+        Held {
+            span: Span {
+                range,
+                is_write: self.is_write,
+            },
+            owner: (self.owner != 0).then_some(self.owner),
+        }
+    }
+}
+
 /// Counts how many are open.
 #[derive(Clone)]
 pub struct Opened {
@@ -59,6 +105,8 @@ pub struct Files {
     pub now: Cell<u64>,
     random: Cell<u64>,
     count: Rc<()>,
+    /// None of the same owner overlap.
+    pub locks: RefCell<Vec<Locked>>,
     /// Nobody may change a file who has it not open to write.
     pub is_read_only: Cell<bool>,
     /// What the next look at a file comes to.
@@ -74,6 +122,7 @@ impl Files {
             now: Cell::new(1_000_000_000_000),
             random: Cell::new(0x1234_5678_9abc_def1),
             count: Rc::new(()),
+            locks: RefCell::new(Vec::new()),
             is_read_only: Cell::new(false),
             failure: Cell::new(None),
         }
@@ -118,6 +167,42 @@ impl Files {
     /// How many files are open.
     pub fn open_count(&self) -> usize {
         Rc::strong_count(&self.count) - 1
+    }
+
+    /// Whose lock is in the way of this one.
+    pub fn against(&self, wanted: &Locked) -> Option<Held> {
+        let locks = self.locks.borrow();
+        let against = locks.iter().filter(|one| {
+            one.owner != wanted.owner && one.overlaps(wanted) && (one.is_write || wanted.is_write)
+        });
+        against.min_by_key(|one| one.first).map(Locked::held)
+    }
+
+    /// Takes these bytes from what their owner has.
+    pub fn cut(&self, gone: &Locked) {
+        let mut locks = self.locks.borrow_mut();
+        for one in std::mem::take(&mut *locks) {
+            if one.owner != gone.owner || !one.overlaps(gone) {
+                locks.push(one);
+                continue;
+            }
+            if one.first < gone.first {
+                let last = gone.first - 1;
+                locks.push(Locked { last, ..one });
+            }
+            if one.last > gone.last {
+                let first = gone.last + 1;
+                locks.push(Locked { first, ..one });
+            }
+        }
+    }
+
+    fn runs(&self, node: usize, owner: u64) -> u32 {
+        let locks = self.locks.borrow();
+        let own = locks
+            .iter()
+            .filter(|one| one.node == node && one.owner == owner);
+        own.count() as u32
     }
 
     pub fn handle_of(&self, node: usize) -> Handle {
@@ -445,6 +530,33 @@ impl Host for Files {
         }
         node.change += 1;
         Ok(())
+    }
+
+    fn lock(&self, file: &Opened, owner: u64, span: &Span) -> Outcome<Result<u32, Held>> {
+        let wanted = Locked::new(file.node, owner, span);
+        if let Some(held) = self.against(&wanted) {
+            return Ok(Err(held));
+        }
+        self.cut(&wanted);
+        self.locks.borrow_mut().push(wanted);
+        Ok(Ok(self.runs(file.node, owner)))
+    }
+
+    fn unlock(&self, file: &Opened, owner: u64, range: Range) -> Outcome<u32> {
+        let is_write = false;
+        self.cut(&Locked::new(file.node, owner, &Span { range, is_write }));
+        Ok(self.runs(file.node, owner))
+    }
+
+    fn unlock_all(&self, file: &Opened, owner: u64) {
+        let mut locks = self.locks.borrow_mut();
+        locks.retain(|one| (one.node, one.owner) != (file.node, owner));
+    }
+
+    fn find_lock(&self, file: &usize, owner: Option<u64>, span: &Span) -> Outcome<Option<Held>> {
+        // Nobody has this number.
+        let owner = owner.unwrap_or(u64::MAX);
+        Ok(self.against(&Locked::new(*file, owner, span)))
     }
 
     fn takes(&self, _file: &usize, flavor: u32) -> bool {
