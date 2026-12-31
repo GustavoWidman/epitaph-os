@@ -1,5 +1,5 @@
 use crate::{
-    note::{check, has_setting, Accepts, Unfit, VDSO_DATA},
+    note::{check, has_setting, takes_watchdog, Accepts, Unfit, VDSO_DATA},
     parts::{Aarch64Registers, Clock, TrackedConnections, X86Registers, READS},
     section::{Reads, Section},
 };
@@ -48,8 +48,20 @@ fn a_kernel_takes_its_own_records() {
     const SIZE: usize = size_of::<Accepts>();
     // SAFETY: the note is words without gaps.
     let bytes: [u8; SIZE] = unsafe { core::mem::transmute(Accepts::new(16, CALLS)) };
-    assert!(bytes[..] == note(present)[..]);
+    let (own, watchdog) = bytes.split_at(SIZE - 8);
+    assert!(own == &note(present)[..]);
+    assert_eq!(watchdog, [172, 0, 0, 0, 1, 0, 1, 0]);
     assert_eq!(on_both(&bytes), [Ok(()); 2]);
+    assert!(takes_watchdog(&bytes));
+}
+
+/// It gets its programs, and a watchdog has to stop before it starts.
+#[test]
+fn a_kernel_may_know_no_hardware_watchdog() {
+    let without = note(present);
+    assert_eq!(on_both(&without), [Ok(()); 2]);
+    assert!(!takes_watchdog(&without));
+    assert!(!takes_watchdog(&[]));
 }
 
 #[test]

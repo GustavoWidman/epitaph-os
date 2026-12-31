@@ -25,12 +25,17 @@ pub const VDSO_DATA: Reads = Reads {
     newest: 1,
 };
 
+/// The kind of the entry of a kernel that takes over a hardware watchdog that
+/// runs. No record has a section of this kind, and a kernel without the entry
+/// gets its programs all the same.
+const HARDWARE_WATCHDOG: u32 = 172;
+
 /// The kind of the entry for the calls of Epitaph's own. Its versions are the
 /// revisions of them that the kernel has.
 const NATIVE_CALLS: u32 = VDSO_DATA.kind + 1;
 
-/// The sections, the vDSO and the calls.
-const ENTRIES: usize = READS.len() + 2;
+/// The sections, the vDSO, the calls and the watchdog.
+const ENTRIES: usize = READS.len() + 3;
 
 const X86_64: u16 = 62;
 const HEAD: usize = 8;
@@ -80,10 +85,15 @@ impl Accepts {
             };
             at += 1;
         }
-        sections[ENTRIES - 1] = Versions {
+        sections[ENTRIES - 2] = Versions {
             kind: NATIVE_CALLS,
             oldest: calls,
             newest: calls,
+        };
+        sections[ENTRIES - 1] = Versions {
+            kind: HARDWARE_WATCHDOG,
+            oldest: 1,
+            newest: 1,
         };
         Self {
             page: page::VERSION,
@@ -98,6 +108,14 @@ impl Accepts {
 /// after it, and zeroes up to the next word.
 pub fn has_setting(paths: &[u8], path: &[u8]) -> bool {
     paths.split(|&byte| byte == b'\n').any(|own| own == path)
+}
+
+/// Whether a kernel with this `note` takes over a hardware watchdog that runs.
+pub fn takes_watchdog(note: &[u8]) -> bool {
+    let entries = note.get(HEAD..).unwrap_or_default().as_chunks::<ENTRY>().0;
+    entries
+        .iter()
+        .any(|entry| versions(entry, "").kind == HARDWARE_WATCHDOG)
 }
 
 /// Why programs cannot go on under another kernel.
