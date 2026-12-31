@@ -479,9 +479,9 @@ pub fn directories(at: &str) -> Vec<String> {
         "dev" => &["block", "char"],
         // Where the firmware's variables mount.
         "firmware/efi" if firmware::is_there() => &["efivars"],
-        // Where the control groups mount, and what controls the servers of
-        // filesystems.
-        "fs" => &["cgroup", "fuse"],
+        // Where the control groups mount, what controls the servers of
+        // filesystems, and the last lines of a kernel that failed.
+        "fs" => &["cgroup", "fuse", "pstore"],
         "fs/fuse" => &["connections"],
         _ => match at.strip_prefix("bus/").and_then(|bus| bus.split_once('/')) {
             None if at.starts_with("bus/") => &["devices", "drivers"],

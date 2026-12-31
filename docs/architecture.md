@@ -20,7 +20,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── kernel/        # the kernel, with arch/x86_64 and arch/aarch64 beside the shared code
 │   ├── loader/        # the uefi loader surtr starts
 │   ├── boot/          # what the loader hands the kernel
-│   ├── efi/           # uefi's runtime services, and the variables of `efivarfs`
+│   ├── efi/           # uefi's runtime services, and the variables of `efivarfs` and `pstore`
 │   ├── smbios/        # what the firmware says the machine is
 │   ├── kexec/         # which files another kernel may start from, and what memory it finds
 │   ├── handover/      # what a kernel leaves to the next one, so that a program goes on under it

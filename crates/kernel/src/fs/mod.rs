@@ -19,6 +19,7 @@ pub mod nsfs;
 pub mod overlays;
 pub mod places;
 pub(crate) mod pseudo;
+mod pstore;
 pub mod rest;
 pub mod resume;
 pub(crate) mod root;
@@ -465,7 +466,7 @@ pub fn next_dev() -> Dev {
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
-/// an autofs, or the one devtmpfs, sysfs, cgroup2, mqueue or efivarfs. A
+/// an autofs, or the one devtmpfs, sysfs, cgroup2, mqueue, efivarfs or pstore. A
 /// ramfs is a tmpfs, as nothing swaps. `ENODEV` for a type the kernel does
 /// not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
@@ -487,6 +488,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"cgroup2" => cgroup::files::filesystem(next_dev, options, &CgroupNs::current())?,
         b"mqueue" => crate::ipc::Namespace::current().mqueue.clone(),
         b"efivarfs" => efivars::mount(options, &process::cred())?,
+        b"pstore" => pstore::mount(),
         b"autofs" => autofs::Autofs::mount(next_dev(), options)?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         b"fusectl" => fuse::control(next_dev),
@@ -506,6 +508,7 @@ pub fn check_option(kind: &[u8], text: &[u8], cred: &Cred) -> vfs::Result<()> {
         b"vfat" => vfat::Options::parse(text).map(drop),
         b"tmpfs" | b"devtmpfs" => Tmpfs::check_options(text, cred, &Kernel),
         b"efivarfs" => efivars::check_options(text, cred),
+        b"pstore" => Ok(()),
         b"proc" => procfs::check_options(text, cred),
         b"devpts" => devpts::DevPts::check_options(text, cred),
         b"cgroup2" => cgroup::files::parse(text).map(drop),
@@ -543,7 +546,7 @@ pub fn watch_closes(files: &FdTable) {
 }
 
 /// The types of filesystems without a disk.
-pub const TYPES: [&str; 20] = [
+pub const TYPES: [&str; 21] = [
     "autofs",
     "configfs",
     "debugfs",
@@ -557,6 +560,7 @@ pub const TYPES: [&str; 20] = [
     "cgroup2",
     "mqueue",
     "efivarfs",
+    "pstore",
     "devtmpfs",
     "overlay",
     "fuse",
