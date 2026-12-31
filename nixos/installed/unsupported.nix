@@ -73,6 +73,10 @@ in
       "Epitaph has no zram: zramSwap and services.zram-generator have no effect on it."
     ++ lib.optional (config.networking.bonds != { })
       "Epitaph has no bonded network links: networking.bonds has no effect on it."
+    ++ lib.optional config.services.nfs.server.enable
+      "Epitaph has no NFS server: services.nfs.server exports nothing on it."
+    ++ lib.optional config.virtualisation.libvirtd.enable
+      "Epitaph has no KVM: the machines of virtualisation.libvirtd are emulated on it, or do not start."
     ++ lib.optional (modules != [ ])
       "Epitaph loads no modules: the drivers of boot.extraModulePackages are missing on it.";
 }

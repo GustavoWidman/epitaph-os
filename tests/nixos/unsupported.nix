@@ -53,6 +53,8 @@ let
       { swapDevices = [ { device = "/swap"; size = 256; randomEncryption.enable = true; } ]; }
       "encrypted swap file /swap"
     ];
+    nfs-server = [ { services.nfs.server.enable = true; } "!no NFS server" ];
+    kvm = [ { virtualisation.libvirtd.enable = true; security.polkit.enable = true; } "!no KVM" ];
     bond = [ { networking.bonds.bond0.interfaces = [ "eth0" ]; } "!networking.bonds" ];
     module = [
       ({ config, ... }: { boot.extraModulePackages = [ config.boot.kernelPackages.v4l2loopback ]; })
