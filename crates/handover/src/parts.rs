@@ -265,6 +265,7 @@ sections! {
     134 FrameMarks "marks of frames" version 1,
     11 X86Registers "x86_64 registers" version 2,
     12 Aarch64Registers "aarch64 registers" version 2,
+    165 DiskInodes "disk inodes" version 1,
     34 MemoryInodes "memory inodes" version 1,
     35 MemoryNames "memory names" version 1,
     36 MemoryAttributes "memory attributes" version 1,

@@ -1112,6 +1112,7 @@ fn the_files_of_a_fat_volume_have_numbers() {
             filesystem.unnamed.clear();
             change(filesystem, &mut fat);
             filesystem.fat = Some(fat);
+            record.disk_inodes.clear();
         })
     }
     assert_eq!(with(|_, _| ()), "fits");

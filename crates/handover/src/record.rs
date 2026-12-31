@@ -6,9 +6,9 @@ use crate::{
     parts::{
         Aarch64Registers, ApartTree, Autofs, AutofsFiles, BpfMap, BpfNumbers, BpfProgram,
         BridgePort, BridgeStations, CairnVolume, CallFilter, CallLimits, Clock, ConsoleControl,
-        Consoles, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskSettings, Epoll,
-        EventFd, File, FrameMarks, Frames, FurtherOptions, FuseConnection, FuseFiles,
-        FuseLockOwners, FuseOpens, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
+        Consoles, Credentials, Datagrams, Descriptors, Devpts, DiskFilesystem, DiskInodes,
+        DiskSettings, Epoll, EventFd, File, FrameMarks, Frames, FurtherOptions, FuseConnection,
+        FuseFiles, FuseLockOwners, FuseOpens, Gone, Group, GroupFile, GroupOpening, GroupPrograms,
         GroupReports, Groups, Handlers, Handles, Heard, Interests, Interface, InterfaceAddress,
         Interfaces, IoRing, Ipc, KernelFilesystem, Key, Keyrings, Layer, Lease, Locks, Log,
         LogReader, LoopDisk, LowerDisk, Machine, MadeInterface, MappedDisk, MappedFile,
@@ -201,6 +201,8 @@ pub struct Record {
     /// Of those, by their numbers.
     pub cairn_volumes: Vec<CairnVolume>,
     pub memory_filesystems: Vec<MemoryFilesystem>,
+    /// By their filesystems and then their own numbers.
+    pub disk_inodes: Vec<DiskInodes>,
     pub memory_inodes: Vec<MemoryInodes>,
     pub memory_names: Vec<MemoryNames>,
     pub memory_attributes: Vec<MemoryAttributes>,
@@ -418,6 +420,7 @@ impl Record {
             disk_filesystems: Vec::new(),
             cairn_volumes: Vec::new(),
             memory_filesystems: Vec::new(),
+            disk_inodes: Vec::new(),
             memory_inodes: Vec::new(),
             memory_names: Vec::new(),
             memory_attributes: Vec::new(),
@@ -599,6 +602,7 @@ impl Record {
         all(taker, &self.frame_marks)?;
         all(taker, &self.x86_registers)?;
         all(taker, &self.aarch64_registers)?;
+        all(taker, &self.disk_inodes)?;
         all(taker, &self.memory_inodes)?;
         all(taker, &self.memory_names)?;
         all(taker, &self.memory_attributes)?;
@@ -852,6 +856,7 @@ pub(crate) struct Parts {
     disk_filesystems: Vec<DiskFilesystem>,
     cairn_volumes: Vec<CairnVolume>,
     memory_filesystems: Vec<MemoryFilesystem>,
+    disk_inodes: Vec<DiskInodes>,
     memory_inodes: Vec<MemoryInodes>,
     memory_names: Vec<MemoryNames>,
     memory_attributes: Vec<MemoryAttributes>,
@@ -1003,6 +1008,7 @@ impl Parts {
             DiskFilesystem::KIND => found.read_into(&mut self.disk_filesystems),
             CairnVolume::KIND => found.read_into(&mut self.cairn_volumes),
             MemoryFilesystem::KIND => found.read_into(&mut self.memory_filesystems),
+            DiskInodes::KIND => found.read_into(&mut self.disk_inodes),
             MemoryInodes::KIND => found.read_into(&mut self.memory_inodes),
             MemoryNames::KIND => found.read_into(&mut self.memory_names),
             MemoryAttributes::KIND => found.read_into(&mut self.memory_attributes),
@@ -1173,6 +1179,7 @@ impl Parts {
             disk_filesystems: self.disk_filesystems,
             cairn_volumes: self.cairn_volumes,
             memory_filesystems: self.memory_filesystems,
+            disk_inodes: self.disk_inodes,
             memory_inodes: self.memory_inodes,
             memory_names: self.memory_names,
             memory_attributes: self.memory_attributes,

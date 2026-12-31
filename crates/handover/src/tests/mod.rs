@@ -6,6 +6,7 @@ mod disks;
 mod examples;
 mod filters;
 mod fuse;
+mod inodes;
 mod links;
 mod made;
 mod multicast;
