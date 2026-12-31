@@ -458,9 +458,8 @@ impl TunFile {
 
     /// Whether the kernel has a program carry packets by this one.
     pub fn takes_packets(&self) -> bool {
-        self.queue
-            .port()
-            .is_some_and(|(_, number)| number.is_some())
+        let inbox = self.queue.inbox.lock();
+        inbox.port.is_some() && inbox.number.is_some()
     }
 
     fn port(&self) -> Result<Arc<Port>, Errno> {

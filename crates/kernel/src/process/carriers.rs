@@ -5,9 +5,9 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
-use vfs::FdTable;
+use vfs::OpenFile;
 
-use super::{Mm, Process, Thread};
+use super::{Process, Shared, Thread};
 use crate::{
     fs::nfs,
     kexec::memory::push,
@@ -47,17 +47,19 @@ struct Found {
 }
 
 impl Found {
-    fn add(&mut self, files: &FdTable) {
+    fn add(&mut self, thread: &Thread) {
+        let mut look = |file: &OpenFile| {
+            self.has_served |= file.path().is_some_and(nfs::has);
+            let takes_packets = || {
+                file.ops_as::<TunFile>()
+                    .is_some_and(|it| it.takes_packets())
+            };
+            self.has_queue |= file.is_ops::<TunFile>() && takes_packets();
+        };
         let mut first = Some(0);
         while let Some(from) = first {
-            first = files.look_at(from, TOGETHER, |file| {
-                self.has_served |= file.path().is_some_and(nfs::has);
-                let takes_packets = || {
-                    file.ops_as::<TunFile>()
-                        .is_some_and(|it| it.takes_packets())
-                };
-                self.has_queue |= file.is_ops::<TunFile>() && takes_packets();
-            });
+            let next = thread.with_files(|files| files.look_at(from, TOGETHER, &mut look));
+            first = next.flatten();
             sched::reschedule_if_needed();
         }
     }
@@ -68,17 +70,19 @@ fn carries(process: &Process) -> Result<bool, Errno> {
     let threads = || threads.iter().filter_map(|task| task.user());
     let mut found = Found::default();
     // Most threads share the table of the one before.
-    let mut last = None;
-    for files in threads().filter_map(Thread::live_files) {
-        if last.replace(Arc::as_ptr(&files)) != Some(Arc::as_ptr(&files)) {
-            found.add(&files);
+    let mut last = 0;
+    for thread in threads() {
+        let files = thread.identity(Shared::Files);
+        if last != files {
+            last = files;
+            found.add(thread);
         }
     }
     let is_served = |vma: &Vma| match &vma.backing {
         Backing::Object { object, .. } => object.file().is_some_and(nfs::has),
         Backing::Anonymous => false,
     };
-    let maps_served = |mm: Arc<Mm>| mm.with(|space| space.vmas().any(is_served));
+    let maps_served = |thread: &Thread| thread.with_space(|space| space.vmas().any(is_served));
     let is_apart = found.has_queue && !found.has_served;
-    Ok(is_apart && !threads().find_map(Thread::live_mm).is_some_and(maps_served))
+    Ok(is_apart && !threads().find_map(maps_served).unwrap_or(false))
 }
