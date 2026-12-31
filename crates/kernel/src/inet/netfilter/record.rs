@@ -24,7 +24,7 @@ use filter::{
     ruleset::Ruleset,
 };
 use handover::{
-    parts::{of_net, PacketFilter, TrackedConnections},
+    parts::{of_net, LegacyTables, PacketFilter, TrackedConnections},
     sort_by_key, Bytes, Record,
 };
 
@@ -35,6 +35,7 @@ use crate::{
         programs::refused,
     },
     log,
+    mm::asked,
     namespace::Net,
     netdev::netlink,
     time::{self, Instant},
@@ -50,8 +51,9 @@ impl Netfilter {
     }
 
     /// The messages that say what it is, and about how much memory it takes to
-    /// make it of them. Whoever calls this keeps others from changing the rules.
-    fn written(&self, net: &Net) -> Result<(Vec<Vec<u8>>, usize), Unfit> {
+    /// make it of them. The last ones say what tables of `iptables-legacy` there
+    /// are. Whoever calls this keeps others from changing the rules.
+    fn written(&self, net: &Net) -> Result<Written, Unfit> {
         let ruleset = (*self.ruleset()).clone();
         let config = net.config();
         let machine = Machine::of(net, &config);
@@ -62,7 +64,16 @@ impl Netfilter {
             let need = record::write(&ruleset, &self.ipsets, &self.recent, &machine, &mut take);
             tries += 1;
             match need {
-                Ok(need) => return Ok((pieces, need)),
+                Ok(need) => {
+                    let mut legacy = Vec::new();
+                    let mut take = |piece| Ok(push(&mut legacy, piece)?);
+                    record::write_legacy(&ruleset, &machine, &mut take)?;
+                    return Ok(Written {
+                        pieces,
+                        legacy,
+                        need,
+                    });
+                }
                 Err(Unfit::Errno(Errno::EAGAIN)) if tries < TRIES => {}
                 Err(why) => return Err(why),
             }
@@ -77,13 +88,25 @@ impl Netfilter {
             if self.checked.load(Ordering::Relaxed) == changes {
                 return Ok(());
             }
-            (self.written(net)?.0, changes)
+            let mut written = self.written(net)?;
+            asked::grow(&mut written.pieces, written.legacy.len())?;
+            written.pieces.append(&mut written.legacy);
+            (written.pieces, changes)
         };
         let config = net.config();
         record::check(&pieces, &Machine::of(net, &config), limits(net))?;
         self.checked.store(changes, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// The messages of a filter.
+struct Written {
+    pieces: Vec<Vec<u8>>,
+    /// Those about its tables of `iptables-legacy`, which come last.
+    legacy: Vec<Vec<u8>>,
+    /// About how much memory it takes to make it of all of them.
+    need: usize,
 }
 
 /// Why the filter of `net` cannot go on, if so.
@@ -105,6 +128,7 @@ pub fn in_the_way(net: &Net) -> Option<String> {
 #[derive(PartialEq)]
 pub struct Left {
     pub filter: Vec<PacketFilter>,
+    pub legacy: Vec<LegacyTables>,
     pub connections: Vec<TrackedConnections>,
 }
 
@@ -116,29 +140,37 @@ pub fn recorded(net: &Net, number: u32) -> Result<Left, Errno> {
     let Some(_writer) = filter.writer.try_lock() else {
         return Err(refused(&"somebody is changing the packet filter"));
     };
+    let (rules, legacy) = recorded_rules(net, number)?;
     Ok(Left {
-        filter: recorded_rules(net, number)?,
+        filter: rules,
+        legacy,
         connections: recorded_connections(net, number)?,
     })
 }
 
-fn recorded_rules(net: &Net, number: u32) -> Result<Vec<PacketFilter>, Errno> {
+type Rules = (Vec<PacketFilter>, Vec<LegacyTables>);
+
+fn recorded_rules(net: &Net, number: u32) -> Result<Rules, Errno> {
     let filter = &net.netfilter;
     if filter.is_new() {
-        return Ok(Vec::new());
+        return Ok(Rules::default());
     }
     let from = time::now();
     if filter.checked.load(Ordering::Relaxed) != filter.changes.load(Ordering::Relaxed) {
         return Err(refused(&"the packet filter changed"));
     }
-    let (pieces, need) = filter.written(net).map_err(errno_of)?;
+    let Written {
+        pieces,
+        legacy,
+        need,
+    } = filter.written(net).map_err(errno_of)?;
     let ruleset = filter.ruleset();
     let mut owners = list_of(ruleset.owners().count())?;
     owners.extend(ruleset.owners());
     sort_by_key(&mut owners, |port| *port);
     owners.dedup();
     let mut parts = list_of(pieces.len())?;
-    let bytes: usize = pieces.iter().map(Vec::len).sum();
+    let bytes: usize = pieces.iter().chain(&legacy).map(Vec::len).sum();
     for (at, messages) in pieces.into_iter().enumerate() {
         let is_first = at == 0;
         parts.push(PacketFilter {
@@ -153,7 +185,12 @@ fn recorded_rules(net: &Net, number: u32) -> Result<Vec<PacketFilter>, Errno> {
         "Epitaph leaves a packet filter of {bytes} bytes, which took {} us and takes {need} bytes",
         since(from)
     );
-    Ok(parts)
+    let mut tables = list_of(legacy.len())?;
+    tables.extend(legacy.into_iter().map(|messages| LegacyTables {
+        net: number,
+        messages: Bytes(messages),
+    }));
+    Ok((parts, tables))
 }
 
 /// The connections. How many there are changes until the last packet, so only
@@ -231,7 +268,8 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), String> {
     super::rest(net);
     let _writer = filter.writer();
     let from = time::now();
-    let rules = made_of(of_net(&record.packet_filter, number), net)?;
+    let legacy = of_net(&record.legacy_tables, number);
+    let rules = made_of(of_net(&record.packet_filter, number), legacy, net)?;
     if rules.is_some() {
         log!(
             Info,
@@ -267,15 +305,21 @@ pub fn go_on(record: &Record, net: &Net, number: u32) -> Result<(), String> {
 
 /// The rules in a record, if it has any, and the sets that they ask, which are
 /// the machine's by then.
-fn made_of(left: &[PacketFilter], net: &Net) -> Result<Option<Ruleset>, String> {
+fn made_of(
+    left: &[PacketFilter],
+    legacy: &[LegacyTables],
+    net: &Net,
+) -> Result<Option<Ruleset>, String> {
     let Some(first) = left.first() else {
         return Ok(None);
     };
     let filter = &net.netfilter;
     let config = net.config();
     let machine = Machine::of(net, &config);
+    let rules = left.iter().map(|part| &part.messages.0[..]);
+    let legacy = legacy.iter().map(|part| &part.messages.0[..]);
     let ruleset = record::read(
-        left.iter().map(|part| &part.messages.0[..]),
+        rules.chain(legacy),
         &filter.ipsets,
         &filter.recent,
         &machine,

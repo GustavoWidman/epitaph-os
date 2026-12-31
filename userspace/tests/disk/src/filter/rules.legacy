@@ -1,0 +1,24 @@
+*raw
+:PREROUTING ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+-A PREROUTING -i lo -p udp -m udp --dport 6101 -j CT --notrack
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:other - [0:0]
+[7:700] -A INPUT -i lo -p udp -m udp --dport 6102 -m comment --comment "what comes by lo" -g other
+[3:300] -A INPUT -i lo -p udp -m multiport --dports 6103,6110:6120 -m limit --limit 3/min --limit-burst 4 -j ACCEPT
+-A INPUT -i lo -p udp -m udp --dport 6104 -m recent --rcheck --seconds 3000 --hitcount 2 --name seen --rsource -j other
+-A INPUT -i lo -m udp -p udp --dport 6105 -m statistic --mode nth --every 3 --packet 0 -j DROP
+-A INPUT -i lo -p udp -m udp --dport 6106 -m set --match-set hosts src -j ACCEPT
+-A other -m length --length 0:300 -j RETURN
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A OUTPUT -d 10.8.0.13/32 -p tcp -m tcp --dport 7009 -j DNAT --to-destination 10.7.0.2:7
+COMMIT

@@ -476,6 +476,7 @@ impl Holding {
     /// of, after those of the namespaces with lower numbers.
     pub fn with_filter(mut self, left: netfilter::record::Left) -> Result<Self, Errno> {
         join(&mut self.record.packet_filter, left.filter)?;
+        join(&mut self.record.legacy_tables, left.legacy)?;
         join(&mut self.record.tracked_connections, left.connections)?;
         Ok(self)
     }
