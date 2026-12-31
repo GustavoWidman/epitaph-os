@@ -64,6 +64,13 @@ impl Query {
         })
     }
 
+    /// Asks for what a controller says of its health as a whole.
+    pub fn health() -> Query {
+        const LEN: u32 = 512;
+        let words = [(LEN / 4 - 1) << 16 | LOG_HEALTH, 0, 0, 0, 0, 0];
+        Query::parse(ADMIN_GET_LOG_PAGE, u32::MAX, words).expect("it only reads")
+    }
+
     /// The command, which writes its answer to the page at `page`.
     pub fn command(&self, page: u64) -> Command {
         self.command.with_memory([page, 0])

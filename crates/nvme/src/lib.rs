@@ -10,12 +10,14 @@
 
 extern crate alloc;
 
+mod health;
 pub mod host;
 mod identify;
 mod name;
 mod query;
 mod queue;
 
+pub use health::{celsius, Temperatures};
 pub use host::HostMemory;
 pub use identify::{active_namespaces, controller, namespace, Controller, Namespace};
 pub use name::{Identity, Names};

@@ -34,6 +34,10 @@ pub struct Controller {
     /// The blocks a write covers whole or not at all after a power cut.
     pub atomic_blocks: u32,
     pub host_memory: HostMemory,
+    /// Above this it is too hot, in kelvin, if it says so.
+    pub warm: Option<u16>,
+    /// Above this it may stop or lose data, in kelvin, if it says so.
+    pub hot: Option<u16>,
 }
 
 pub fn controller(page: &[u8; LEN]) -> Controller {
@@ -57,6 +61,8 @@ pub fn controller(page: &[u8; LEN]) -> Controller {
             least_block: u32_at(page, 332),
             most_blocks: u16_at(page, 336),
         },
+        warm: Some(u16_at(page, 266)).filter(|&kelvin| kelvin != 0),
+        hot: Some(u16_at(page, 268)).filter(|&kelvin| kelvin != 0),
     }
 }
 
