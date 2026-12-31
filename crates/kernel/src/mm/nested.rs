@@ -98,6 +98,19 @@ impl Memory {
         self.tables.changes.load(Ordering::Acquire)
     }
 
+    /// The [`changes`](Self::changes) for an entry of the guest on this CPU,
+    /// whose interrupts are masked. Whoever takes something away from here on
+    /// interrupts the CPU, as it does each that has the owner's root. `mm` is
+    /// the owner's.
+    #[cfg(target_arch = "x86_64")]
+    pub fn about_to_enter(&self, mm: &Mm) -> u64 {
+        assert!(mm.has_root(&self.owner), "a guest of another program");
+        self.owner.activate();
+        // The other side counts first and looks at the CPUs second.
+        fence(Ordering::SeqCst);
+        self.changes()
+    }
+
     /// Makes, changes or removes a slot. When this returns, no CPU of the
     /// guest gets to what is gone.
     pub fn set_slot(&self, slot: Slot) -> Result<(), Errno> {
@@ -371,7 +384,7 @@ impl Machines {
 
     /// Calls `f` for each, with nothing held.
     fn each(&self, mut f: impl FnMut(&Tables)) {
-        if self.count.load(Ordering::Relaxed) == 0 {
+        if !self.is_any() {
             return;
         }
         for place in 0.. {
@@ -385,9 +398,18 @@ impl Machines {
         }
     }
 
-    /// What the owner had at `owner` is gone, or takes no stores any more.
+    pub(super) fn is_any(&self) -> bool {
+        self.count.load(Ordering::Relaxed) != 0
+    }
+
+    /// What the owner had at `owner` is gone, or takes no stores any more. The
+    /// caller goes on to ask the CPUs, which see that when they come back to
+    /// a guest.
     pub(super) fn forget(&self, owner: &Range<u64>) {
-        self.each(|tables| tables.forget(owner));
+        if self.is_any() {
+            self.each(|tables| tables.forget(owner));
+            fence(Ordering::SeqCst);
+        }
     }
 
     /// Whether a guest used the owner's page at `owner` since the last call.

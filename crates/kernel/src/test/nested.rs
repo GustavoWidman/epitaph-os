@@ -503,7 +503,7 @@ fn all_hear(machine: &Machine) -> TestResult {
 
 /// What `look` finds once it does, for which others have the CPU meanwhile, or
 /// `None` if that takes long.
-fn wait_for<T>(look: impl Fn() -> Option<T>) -> Option<T> {
+pub(super) fn wait_for<T>(look: impl Fn() -> Option<T>) -> Option<T> {
     let deadline = time::now() + Duration::from_secs(10);
     loop {
         let found = look();

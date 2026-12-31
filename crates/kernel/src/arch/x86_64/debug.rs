@@ -63,22 +63,7 @@ impl Debug for X86_64 {
     }
 
     fn arm(breakpoints: &DebugRegisters, _steps: bool) {
-        let [a, b, c, d] = breakpoints.addresses;
-        // SAFETY: the addresses are the user's, so no kernel code stops at
-        // them, and a kernel access that hits one is dropped.
-        unsafe {
-            asm!(
-                "mov dr0, {}",
-                "mov dr1, {}",
-                "mov dr2, {}",
-                "mov dr3, {}",
-                in(reg) a,
-                in(reg) b,
-                in(reg) c,
-                in(reg) d,
-                options(nostack, preserves_flags)
-            );
-        }
+        set_addresses(breakpoints.addresses);
         write_control(breakpoints.hardware_control());
     }
 
@@ -370,7 +355,54 @@ pub(super) fn user_trap(frame: &mut TrapFrame) -> i32 {
     }
 }
 
+/// Has the CPU look for breakpoints here, once its control register says so.
+pub(super) fn set_addresses([a, b, c, d]: [u64; 4]) {
+    // SAFETY: the addresses are the user's, so no kernel code stops at them,
+    // and a kernel access that hits one is dropped.
+    unsafe {
+        asm!(
+            "mov dr0, {}",
+            "mov dr1, {}",
+            "mov dr2, {}",
+            "mov dr3, {}",
+            in(reg) a,
+            in(reg) b,
+            in(reg) c,
+            in(reg) d,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// The addresses that the CPU has, of a guest that may have written them.
+#[cfg(feature = "ktest")]
+pub(super) fn addresses() -> [u64; 4] {
+    let (a, b, c, d);
+    // SAFETY: this only reads them.
+    unsafe {
+        asm!(
+            "mov {}, dr0",
+            "mov {}, dr1",
+            "mov {}, dr2",
+            "mov {}, dr3",
+            out(reg) a,
+            out(reg) b,
+            out(reg) c,
+            out(reg) d,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    [a, b, c, d]
+}
+
+/// Has the CPU say that nothing happened, whatever a guest left there.
+#[cfg(feature = "ktest")]
+pub(super) fn clear_status() {
+    // SAFETY: as in `user_trap`.
+    unsafe { asm!("mov dr6, {}", in(reg) DR6_CLEAR, options(nostack, preserves_flags)) };
+}
+
 fn write_control(control: u64) {
-    // SAFETY: see `arm`.
+    // SAFETY: see `set_addresses`.
     unsafe { asm!("mov dr7, {}", in(reg) control, options(nostack, preserves_flags)) };
 }

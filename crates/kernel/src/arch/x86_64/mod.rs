@@ -29,6 +29,8 @@ mod random;
 mod serial;
 mod signal;
 mod smp;
+#[cfg(feature = "ktest")]
+pub(crate) mod svm;
 pub mod uaccess;
 mod user;
 pub(crate) mod vmgenid;

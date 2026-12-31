@@ -50,6 +50,10 @@ pub(super) const IA32_EFER: u32 = 0xc000_0080;
 /// of other pages that the CPU has cached.
 const EFER: u64 = 1 << 0 | 1 << 8 | 1 << 10 | 1 << 11;
 
+/// The instructions that run a guest, on a CPU that had one.
+#[cfg(feature = "ktest")]
+pub(super) const EFER_SVME: u64 = 1 << 12;
+
 /// [`CR4_FSGSBASE`] is set on every CPU.
 static WRITES_BASES: AtomicBool = AtomicBool::new(false);
 
@@ -157,7 +161,7 @@ pub(super) fn unlike_written(efer: u64) -> Option<&'static str> {
     [
         ("cr0", read_cr0(), CR0),
         ("cr4", read_cr4() & !CR4_MCE, cr4()),
-        ("efer", read_msr(IA32_EFER), EFER | efer),
+        ("efer", read_msr(IA32_EFER) & !EFER_SVME, EFER | efer),
     ]
     .into_iter()
     .find(|(_, value, written)| value != written)
