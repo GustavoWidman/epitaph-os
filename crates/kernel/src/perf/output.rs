@@ -97,6 +97,13 @@ impl Output {
         self.ring.lock().tell();
     }
 
+    /// A record is lost, whether or not there is room for it.
+    pub(super) fn lose(&self) {
+        if !self.is_paused.load(Ordering::Relaxed) {
+            self.ring.lock().lose();
+        }
+    }
+
     /// Whether there are records that somebody was told of and has not read.
     pub fn is_ready(&self) -> bool {
         self.ring.lock().is_ready(self.tail())
