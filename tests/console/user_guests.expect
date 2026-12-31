@@ -1,0 +1,8 @@
+# Virtual machines of a program, on a CPU that can run them.
+boot user
+kernel epitaph
+machine q35-guests
+options tests=user::kvm
+expect suite user start
+expect test kvm pass
+expect suite user end pass=1 fail=0
