@@ -35,15 +35,19 @@
 //! On `aarch64` the TLB maintenance instructions can broadcast to every CPU,
 //! so only leaving a root that is about to be freed needs a request. They
 //! stay on this CPU when no other has current entries.
+//!
+//! The virtual machines of a program reach its memory by tables of their own,
+//! which are told of what changed before any CPU is: see [`nested`].
 
 use alloc::vec::Vec;
 use core::{
     hint::spin_loop,
+    ops::Range,
     ptr::null_mut,
     sync::atomic::{fence, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use super::{frame, paging::kernel_root, PhysAddr, VirtAddr};
+use super::{frame, nested, paging::kernel_root, PhysAddr, VirtAddr, PAGE_SIZE};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Entries, Paging, Reach},
     fatal,
@@ -111,6 +115,8 @@ pub struct Root {
     current: AtomicU64,
     /// How many tables a user root leads to.
     tables: AtomicU64,
+    /// The virtual machines whose memory is that of a user root.
+    pub(super) nested: nested::Machines,
 }
 
 impl Root {
@@ -124,6 +130,7 @@ impl Root {
             tag: TAGS.lock().take(),
             current: AtomicU64::new(0),
             tables: AtomicU64::new(0),
+            nested: nested::Machines::new(),
         }
     }
 
@@ -169,10 +176,16 @@ impl Root {
         CurrentArch::cpu().restore_interrupts(interrupts);
     }
 
+    /// Whether a virtual machine used the page at `virt` since the last call,
+    /// which the accessed bit of the root's own entry does not tell.
+    pub fn guest_used(&self, virt: VirtAddr) -> bool {
+        self.nested.take_young(virt)
+    }
+
     /// Makes every CPU that translates through this root leave it, so its
     /// tables can be freed, and gives its tag back.
     pub fn release(&self) {
-        shoot(Scope::User(self), Pages::All, Action::Leave);
+        shoot(Scope::User(self), Pages::All, &EVERYWHERE, Action::Leave);
         TAGS.lock().give_back(self.tag);
     }
 }
@@ -398,11 +411,21 @@ pub(crate) fn keeping(root: &Root) -> CpuSet {
     CpuSet(root.current.load(Ordering::SeqCst))
 }
 
+/// All addresses, and none.
+const EVERYWHERE: Range<u64> = 0..u64::MAX;
+const NOWHERE: Range<u64> = Range {
+    start: u64::MAX,
+    end: 0,
+};
+
 /// Changed translations of one scope, flushed together, and the frames to
 /// free once they are.
 pub struct Batch<'a> {
     scope: Scope<'a>,
     pages: Pages,
+    /// From the first address that changed to the last, for who does not
+    /// have to drop all when `pages` has too many to name.
+    span: Range<u64>,
     frames: Vec<PhysAddr>,
 }
 
@@ -411,12 +434,14 @@ impl<'a> Batch<'a> {
         Self {
             scope,
             pages: Pages::NONE,
+            span: NOWHERE,
             frames: Vec::new(),
         }
     }
 
     /// The translation of `virt` changed.
     pub fn page(&mut self, virt: VirtAddr) {
+        self.reach(virt.as_u64()..virt.as_u64().saturating_add(PAGE_SIZE as u64));
         if let Pages::Some(pages, count) = &mut self.pages {
             if *count < BATCH_PAGES {
                 pages[*count] = virt.as_u64();
@@ -427,9 +452,15 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Tables went, or more translations than are worth naming.
-    pub fn everything(&mut self) {
+    /// Tables of `range` went, or more translations than are worth naming.
+    pub fn everything(&mut self, range: Range<u64>) {
+        self.reach(range);
         self.pages = Pages::All;
+    }
+
+    fn reach(&mut self, range: Range<u64>) {
+        self.span.start = self.span.start.min(range.start);
+        self.span.end = self.span.end.max(range.end);
     }
 
     /// Drops a reference to `frame`, whose translation the batch has, once no
@@ -451,8 +482,9 @@ impl<'a> Batch<'a> {
     /// then frees the frames held back.
     pub fn flush(&mut self) {
         let pages = core::mem::replace(&mut self.pages, Pages::NONE);
+        let span = core::mem::replace(&mut self.span, NOWHERE);
         if !matches!(pages, Pages::Some(_, 0)) {
-            shoot(self.scope, pages, Action::Flush);
+            shoot(self.scope, pages, &span, Action::Flush);
         }
         for frame in self.frames.drain(..) {
             frame::put_frames(frame);
@@ -543,15 +575,22 @@ fn running(cpus: u64) -> u64 {
 /// A CPU that enters the scope later orders its accesses as it does.
 pub fn barrier(scope: Scope, also: Also) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
-    shoot(scope, Pages::NONE, Action::Order(also));
+    shoot(scope, Pages::NONE, &NOWHERE, Action::Order(also));
     fence(Ordering::SeqCst);
     CurrentArch::cpu().restore_interrupts(interrupts);
 }
 
-fn shoot(scope: Scope, pages: Pages, action: Action) {
+/// Has the CPUs do `action` for `pages`, all of which `span` has.
+fn shoot(scope: Scope, pages: Pages, span: &Range<u64>, action: Action) {
     // The entries changed before this. A CPU that enters the root later than
-    // what follows looks sees them.
+    // what follows looks sees them, and so does a virtual machine that is
+    // made later.
     fence(Ordering::SeqCst);
+    if let (Scope::User(root), Action::Flush | Action::Leave) = (scope, action) {
+        // Before the CPUs, so that one that leaves its guest for the request
+        // finds that something changed.
+        root.nested.forget(span);
+    }
     if CurrentArch::FLUSH_BROADCASTS && action == Action::Flush {
         let reach = match scope {
             Scope::User(root)

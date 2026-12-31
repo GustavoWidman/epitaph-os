@@ -1226,12 +1226,12 @@ impl AddressSpace {
         let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
         let tables = &mut self.remains.tables;
-        tables.take(self.root.table(), range, &mut |place| match place {
+        tables.take(self.root.table(), range.clone(), &mut |place| match place {
             Place::Page(leaf) => take_out(leaf, &mut batch, &mut gone),
             Place::Swapped(swapped) => swap_space::free(swapped.clear()),
         });
         if !tables.is_empty() {
-            batch.everything();
+            batch.everything(range);
         }
         drop(batch);
         self.counts.take(gone);

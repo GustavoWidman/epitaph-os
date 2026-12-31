@@ -41,7 +41,6 @@ host = [
     "crates/*/src/*tests/",
     "crates/*/tests/",
     "!crates/kernel/",
-    "crates/kvm/",
     "crates/nfsd/",
     "crates/xtask/src/bench*",
     "crates/xtask/src/commands/host.rs",
@@ -197,6 +196,7 @@ paths = [
     "!crates/kernel/src/asm/*aarch64*",
     "!crates/kernel/src/asm/*x86_64*",
     "!crates/kernel/src/test/",
+    "!crates/kvm/",
 ]
 x86_64 = ["@short", "kexec"]
 aarch64 = [
@@ -217,6 +217,13 @@ x86_64 = [
     "console::hang_early", "console::hang_masked", "console::late_cpu",
 ]
 aarch64 = ["ktest", "exception"]
+one_cpu = ["ktest"]
+
+# What a virtual machine has and may do. Only the kernel with its own tests has
+# any so far.
+[area.kvm]
+paths = ["crates/kvm/"]
+x86_64 = ["ktest"]
 one_cpu = ["ktest"]
 
 # Code that only aarch64 runs, and what programs see of its registers.

@@ -1477,6 +1477,16 @@ impl Mm {
         Ok(())
     }
 
+    /// Runs `f`, which changes nothing, on the address space, with others at
+    /// the same time if threads share it.
+    #[cfg(feature = "ktest")]
+    pub fn look<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> R {
+        match self.space.share() {
+            Some(space) => f(&space),
+            None => f(&self.alone()),
+        }
+    }
+
     /// Resolves a fault as far as it goes without sleeping, with others at
     /// the same time if threads share the address space.
     fn resolve(&self, address: VirtAddr, access: Access) -> (Result<(), Fault>, Option<Missing>) {

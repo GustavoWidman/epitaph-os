@@ -1239,6 +1239,7 @@ dependencies = [
  "keymap",
  "keys",
  "klog",
+ "kvm",
  "landlock",
  "line",
  "lock",
