@@ -17,6 +17,7 @@ mod nfs;
 mod note;
 mod order;
 mod pages;
+mod pci;
 mod queues;
 mod raw;
 mod rings;

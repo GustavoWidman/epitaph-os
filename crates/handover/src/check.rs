@@ -46,6 +46,7 @@ mod nets;
 mod nfs;
 mod once;
 mod overlay;
+mod pci;
 mod queues;
 mod raw;
 mod requests;
@@ -311,6 +312,7 @@ impl Record {
     /// The part of [`Record::check`] that is about filesystems, which need
     /// nothing of the programs.
     pub fn check_filesystems(&self) -> Result<(), Error> {
+        pci::check(self)?;
         each(&self.disk_settings, check_disk_settings)?;
         if !self.disk_settings.is_sorted_by_key(|disk| &disk.place.0) {
             return Err(Why::Value("disks out of order").of(DiskSettings::NAME));

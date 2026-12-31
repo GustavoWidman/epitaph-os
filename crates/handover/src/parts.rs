@@ -19,6 +19,7 @@ mod multicast;
 mod native;
 mod net;
 mod netfilter;
+mod pci;
 mod queues;
 mod raw;
 mod rings;
@@ -40,6 +41,7 @@ pub use multicast::*;
 pub use native::*;
 pub use net::*;
 pub use netfilter::*;
+pub use pci::*;
 pub use queues::*;
 pub use raw::*;
 pub use rings::*;
@@ -141,6 +143,7 @@ sections! {
     117 View "view" version 5,
     137 ViewTime "time of a view" version 1,
     156 ApartTree "tree of mounts apart" version 1,
+    166 PciFunction "PCI function" version 1,
     54 DiskSettings "settings of a disk" version 1,
     151 LowerDisk "disk below others" version 1,
     149 MappedDisk "mapped disk" version 1,

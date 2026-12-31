@@ -3124,6 +3124,24 @@ fn machine_and_program() -> Record {
         gone: gone(),
         x86_registers: Vec::new(),
         aarch64_registers: Vec::new(),
+        pci_functions: vec![PciFunction {
+            address: 0x1_0018,
+            model: 0x1048_1af4,
+            regions: vec![
+                PciRegion {
+                    register: 1,
+                    start: 0xfebd_5000,
+                    len: 0x1000,
+                    kind: 0,
+                },
+                PciRegion {
+                    register: 4,
+                    start: 0x70_0000_c000,
+                    len: 0x4000,
+                    kind: 0b1100,
+                },
+            ],
+        }],
         disk_settings: vec![DiskSettings {
             place: bytes(b"devices/pci0000:00/0000:00:03.0/nvme/nvme0"),
             namespace: Some(1),

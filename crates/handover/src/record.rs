@@ -16,14 +16,14 @@ use crate::{
         Messages, Mount, MountedFilesystem, MulticastRouters, NamedFile, Namespace, NativeQueue,
         Neighbor, NetNamespace, NetlinkSocket, Network, NextNumbers, Nexthop, NfsFiles, NfsLocks,
         NfsMount, NfsOpens, Notices, Object, Overlay, OverlayFiles, Owner, PacketFilter,
-        PacketSocket, Payers, Pipe, Places, PosixQueue, Process, ProcessTimer, PseudoTerminal,
-        QueueDirectory, QueueEvents, RawSocket, Requests, Route, RouteRule, Routing, Rules,
-        Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet, SemaphoreUndo,
-        SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space, SwapArea,
-        SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute, TimerFd,
-        TrackedConnections, TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket, UnixSocket,
-        Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting, Watches,
-        WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        PacketSocket, Payers, PciFunction, Pipe, Places, PosixQueue, Process, ProcessTimer,
+        PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests, Route, RouteRule,
+        Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
+        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space,
+        SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
+        TimerFd, TrackedConnections, TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket,
+        UnixSocket, Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting,
+        Watches, WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -190,6 +190,8 @@ pub struct Record {
     /// One for each thread, of the one kind or the other.
     pub x86_registers: Vec<X86Registers>,
     pub aarch64_registers: Vec<Aarch64Registers>,
+    /// By their addresses.
+    pub pci_functions: Vec<PciFunction>,
     /// In the order of their places.
     pub disk_settings: Vec<DiskSettings>,
     /// In the order of their device numbers, as the next ones are.
@@ -413,6 +415,7 @@ impl Record {
             gone: Vec::new(),
             x86_registers: Vec::new(),
             aarch64_registers: Vec::new(),
+            pci_functions: Vec::new(),
             disk_settings: Vec::new(),
             lower_disks: Vec::new(),
             mapped_disks: Vec::new(),
@@ -478,6 +481,7 @@ impl Record {
         all(taker, &self.views)?;
         all(taker, &self.view_times)?;
         all(taker, &self.apart_trees)?;
+        all(taker, &self.pci_functions)?;
         all(taker, &self.disk_settings)?;
         all(taker, &self.lower_disks)?;
         all(taker, &self.mapped_disks)?;
@@ -849,6 +853,7 @@ pub(crate) struct Parts {
     gone: Vec<Gone>,
     x86_registers: Vec<X86Registers>,
     aarch64_registers: Vec<Aarch64Registers>,
+    pci_functions: Vec<PciFunction>,
     disk_settings: Vec<DiskSettings>,
     lower_disks: Vec<LowerDisk>,
     mapped_disks: Vec<MappedDisk>,
@@ -1001,6 +1006,7 @@ impl Parts {
             Gone::KIND => found.read_into(&mut self.gone),
             X86Registers::KIND => found.read_into(&mut self.x86_registers),
             Aarch64Registers::KIND => found.read_into(&mut self.aarch64_registers),
+            PciFunction::KIND => found.read_into(&mut self.pci_functions),
             DiskSettings::KIND => found.read_into(&mut self.disk_settings),
             LowerDisk::KIND => found.read_into(&mut self.lower_disks),
             MappedDisk::KIND => found.read_into(&mut self.mapped_disks),
@@ -1172,6 +1178,7 @@ impl Parts {
             gone: self.gone,
             x86_registers: self.x86_registers,
             aarch64_registers: self.aarch64_registers,
+            pci_functions: self.pci_functions,
             disk_settings: self.disk_settings,
             lower_disks: self.lower_disks,
             mapped_disks: self.mapped_disks,
