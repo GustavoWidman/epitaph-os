@@ -216,7 +216,7 @@
         ]);
         # What the debug image's disk holds, likewise: the debuggers, and
         # programs to use them on.
-        debugPrograms = storePaths (p: [ p.bash p.coreutils p.python3 p.gdbHostCpuOnly p.strace ]);
+        debugPrograms = storePaths (p: [ p.bash p.coreutils p.python3 p.gdbHostCpuOnly p.perf p.strace ]);
         # The firmware of QEMU's board sbsa-ref, Arm's Trusted Firmware and edk2,
         # as QEMU's own tests take it: what its two flash chips hold.
         sbsaFirmware = pkgs.linkFarm "sbsa-ref-firmware" (builtins.mapAttrs

@@ -118,7 +118,7 @@ pub(crate) enum Image {
     /// script under `userspace/tests/xfstests`. Only runs when a filter names
     /// it.
     Xfstests,
-    /// A disk with gdb and strace, whose `/init` runs the tests under
+    /// A disk with gdb, perf and strace, whose `/init` runs the tests under
     /// `userspace/tests/debug`.
     Debug,
     /// A disk with programs that use the firmware, whose `/init` runs the
