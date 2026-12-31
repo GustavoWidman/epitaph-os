@@ -41,6 +41,18 @@ impl<D: BlockDevice> Filesystem<D> {
         })?;
         Ok(n)
     }
+    /// Writes `data` over what the file has at `offset`, as far as it goes.
+    /// Neither its size nor its times change.
+    pub fn overwrite(&mut self, file: &File, offset: u64, data: &[u8]) -> Result<()> {
+        self.check_write()?;
+        if file.directory().is_ok() {
+            return Err(Error::IsDir);
+        }
+        let n = data.len().min(file.size().saturating_sub(offset) as usize);
+        self.transfer(file, offset, n, |at, i, n| {
+            self.device.write(at, &data[i..i + n])
+        })
+    }
     fn update(&mut self, file: &File) -> Result<()> {
         self.persist()?;
         if let Some(at) = file.position {
