@@ -127,12 +127,18 @@ impl Nfsd {
 
     pub fn start(&self) {
         // It forgets these with each stop.
+        self.say_exports();
+        control("portlist", "tcp 2049");
+        control("threads", "8");
+    }
+
+    /// Tells the server whom it serves and what, as `rpc.mountd` does when that
+    /// is asked.
+    pub fn say_exports(&self) {
         self.clients.iter().for_each(|client| allow(client));
         for (number, path) in self.exports.iter().enumerate() {
             export(number, path, self.flags);
         }
-        control("portlist", "tcp 2049");
-        control("threads", "8");
     }
 
     /// Serves the machine with the address `client` as well.

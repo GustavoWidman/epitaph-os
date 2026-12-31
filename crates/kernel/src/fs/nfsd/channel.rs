@@ -103,8 +103,7 @@ impl<T: Topic> Channel<T> {
         }
     }
 
-    /// Whether anybody ever could. `rpc.mountd` leaves out what it is not to
-    /// answer, and then nothing is to be found.
+    /// See [`Files::had_listener`].
     fn had_listener(&self) -> bool {
         self.listeners.load(Ordering::Acquire) > 0 || self.left.load(Ordering::Acquire) != 0
     }
@@ -193,6 +192,12 @@ pub trait Files: Send + Sync {
     fn forget(&self);
     /// See [`Channel::flushed`].
     fn flushed(&self) -> i64;
+    /// Whether anybody ever could answer. `rpc.mountd` leaves out what it is not
+    /// to answer, and then nothing is to be found.
+    fn had_listener(&self) -> bool;
+    /// Somebody could under the last kernel, and may yet open it here. All that
+    /// was said there is forgotten.
+    fn has_answered(&self);
     /// Has those look up who wait, whether they have reason to go on.
     fn wake_waiting(&self);
     /// Whether the program has yet to answer something.
@@ -222,6 +227,15 @@ impl<T: Topic> Files for Channel<T> {
 
     fn flushed(&self) -> i64 {
         self.flushed.load(Ordering::Acquire)
+    }
+
+    fn had_listener(&self) -> bool {
+        Channel::had_listener(self)
+    }
+
+    fn has_answered(&self) {
+        self.left.store(now(), Ordering::Release);
+        Channel::flush(self);
     }
 
     fn wake_waiting(&self) {

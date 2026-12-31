@@ -6,14 +6,17 @@
 //! else wants it. So a program that finds such a lock in its way asks the server
 //! first, and one that waits asks again from time to time.
 
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use abi::Errno;
+use handover::sort_by_key;
 use vfs::{Inode, Lock, LockKind, OpenFile, Span};
 
-use super::{Entry, Owner, Space, Table};
+use super::{record::for_each_file, Entry, Owner, Space, Table};
 use crate::{
     fs::nfsd,
+    kexec::memory::{gather, make_room},
     time::{self, Instant},
 };
 
@@ -66,6 +69,10 @@ impl Owner {
         })
     }
 
+    pub(super) fn is_remote(self) -> bool {
+        self.remote().is_some()
+    }
+
     /// Whether it is somebody at a client who is gone for long. Then all that it
     /// had is free.
     pub(super) fn makes_way(self) -> bool {
@@ -113,6 +120,26 @@ pub fn unlock(file: &OpenFile, owner: Remote, span: Span) -> usize {
     entry.unlock(Space::Records, owner.into(), span);
     let mut state = entry.locks().state.lock();
     count(state.table(Space::Records), owner.into())
+}
+
+/// All that clients of the server at this address have locked, with the numbers
+/// of the owners and in the order of these. It takes no other lock meanwhile.
+pub fn all_of(server: usize) -> Result<Vec<(u64, LockKind, Span)>, Errno> {
+    let mut all = Vec::new();
+    let mut of_file = Vec::new();
+    for_each_file(|_, locks| {
+        gather(&mut of_file, |take| {
+            let mut state = locks.state.lock();
+            let held = state.table(Space::Records).held.iter();
+            held.filter(|lock| lock.owner.is_remote() && lock.owner.address == server)
+                .for_each(|lock| take(&(lock.owner.number, lock.kind, lock.span)));
+        })?;
+        make_room(&mut all, of_file.len())?;
+        all.append(&mut of_file);
+        Ok(())
+    })?;
+    sort_by_key(&mut all, |(number, _, span)| (*number, span.first));
+    Ok(all)
 }
 
 /// The lock of anybody but `owner` that is in the way of such a one.

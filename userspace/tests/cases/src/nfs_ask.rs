@@ -201,6 +201,56 @@ impl Asker {
         }
     }
 
+    /// The bytes of a request in a slot, which nobody has sent yet.
+    pub fn message(&mut self, slot: usize, put: impl FnOnce(&mut Compound)) -> Vec<u8> {
+        self.message_as(ROOT, slot, put)
+    }
+
+    fn message_as(
+        &mut self,
+        who: Credential<'_>,
+        slot: usize,
+        put: impl FnOnce(&mut Compound),
+    ) -> Vec<u8> {
+        let mut compound = Compound::new(who, self.minor);
+        put(&mut compound);
+        let mut request = compound.finish().expect("a request");
+        request.address(8, Some(self.turn(slot)));
+        request.message().bytes.to_vec()
+    }
+
+    /// The bytes of the next answer.
+    pub fn answer(&mut self) -> Vec<u8> {
+        let record = self.receive();
+        let bytes = record.reader().raw(record.len()).expect("all of it");
+        bytes.to_vec().expect("memory")
+    }
+
+    /// Hands the results of the next answer in the session to `read`.
+    pub fn hear<T>(&mut self, read: impl FnOnce(Answers<'_>) -> T) -> T {
+        let read = results(&self.receive(), |mut answers| {
+            answers.sequence().expect("a place in the session");
+            read(answers)
+        });
+        read.expect("no refusal")
+    }
+
+    /// Ends the session, and has the server forget the client.
+    pub fn leave(mut self) {
+        let session = self.session;
+        let left = self.alone(
+            |compound| compound.destroy_session(&session),
+            |answers| answers.status(),
+        );
+        assert_eq!(left.unwrap(), Status::OK, "DESTROY_SESSION");
+        let client = self.client;
+        let left = self.alone(
+            |compound| compound.destroy_client(client),
+            |answers| answers.status(),
+        );
+        assert_eq!(left.unwrap(), Status::OK, "DESTROY_CLIENTID");
+    }
+
     /// Sends a request in a slot, and leaves the answer where it is.
     pub fn send(&mut self, slot: usize, put: impl FnOnce(&mut Compound)) -> io::Result<()> {
         self.send_as(ROOT, slot, put)
@@ -212,11 +262,8 @@ impl Asker {
         slot: usize,
         put: impl FnOnce(&mut Compound),
     ) -> io::Result<()> {
-        let mut compound = Compound::new(who, self.minor);
-        put(&mut compound);
-        let mut request = compound.finish().expect("a request");
-        request.address(8, Some(self.turn(slot)));
-        self.write(&request)
+        let message = self.message_as(who, slot, put);
+        self.stream.write_all(&message)
     }
 
     /// Asks in the session, and hands the results to `read`.
@@ -227,12 +274,7 @@ impl Asker {
         read: impl FnOnce(Answers<'_>) -> T,
     ) -> T {
         must(self.send_as(who, 0, put), "a request");
-        let record = self.receive();
-        let read = results(&record, |mut answers| {
-            answers.sequence().expect("a place in the session");
-            read(answers)
-        });
-        read.expect("no refusal")
+        self.hear(read)
     }
 
     pub fn ask<T>(

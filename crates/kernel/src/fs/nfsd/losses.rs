@@ -43,6 +43,33 @@ impl Losses {
         }))
     }
 
+    /// Goes on with a verifier that clients have. All that was written with it is
+    /// safe.
+    pub fn go_on_from(&self, verifier: Verifier) {
+        self.0.lock().verifier = verifier;
+    }
+
+    /// The verifier for the next kernel, once everything is written that ever
+    /// will be. It is another one if anything was lost.
+    pub fn last(&self) -> Verifier {
+        let State { verifier, known } = &mut *self.0.lock();
+        let mut has_lost = false;
+        for Known { filesystem, told } in known {
+            has_lost |= match filesystem.upgrade() {
+                Some(filesystem) => {
+                    let lost = filesystem.lost();
+                    lost.is_some_and(|lost| lost.tell(told).is_err())
+                }
+                // Nobody can say any more whether it wrote everything.
+                None => true,
+            };
+        }
+        if has_lost {
+            *verifier = new_verifier();
+        }
+        *verifier
+    }
+
     /// The verifier of all that is written to `filesystem` from here on, and of
     /// all that is safe there by now.
     pub fn verifier(&self, filesystem: &Arc<dyn FileSystem>) -> Outcome<Verifier> {

@@ -44,6 +44,19 @@ pub fn leave(
         files,
         tables,
     };
+    for_each_file(|key, locks| leaving.add(key, locks, record))?;
+    sort_by_key(&mut record.locks, |own| {
+        let first = own.locks.first().map(|lock| lock.first);
+        (own.file, own.descriptors, own.is_whole, first)
+    });
+    sort_by_key(&mut record.leases, |lease| lease.file);
+    Ok(())
+}
+
+/// Hands out the locks of each file, with what stands for that.
+pub(super) fn for_each_file(
+    mut each: impl FnMut(usize, &FileLocks) -> Result<(), Errno>,
+) -> Result<(), Errno> {
     for bucket in &FILES {
         let mut last = 0;
         loop {
@@ -55,16 +68,11 @@ pub fn leave(
             let Some((key, locks)) = next else {
                 break;
             };
-            leaving.add(key, &locks, record)?;
+            each(key, &locks)?;
             last = key;
             sched::reschedule_if_needed();
         }
     }
-    sort_by_key(&mut record.locks, |own| {
-        let first = own.locks.first().map(|lock| lock.first);
-        (own.file, own.descriptors, own.is_whole, first)
-    });
-    sort_by_key(&mut record.leases, |lease| lease.file);
     Ok(())
 }
 
@@ -107,7 +115,9 @@ impl Leaving<'_> {
                     leases: _,
                 } = &*state.lock();
                 let table = if is_whole { whole } else { records };
-                table.held.iter().for_each(|lock| take(&lock));
+                // The server has those of its clients.
+                let own = table.held.iter().filter(|lock| !lock.owner.is_remote());
+                own.for_each(|lock| take(&lock));
             })?;
             Ok(all)
         };

@@ -15,6 +15,10 @@ use core::{
 
 use abi::Errno;
 use buffer::Bytes;
+use handover::{
+    waiting::{Reader, Writer},
+    Why,
+};
 use nfs::record::{Record, Records};
 use nfsd::{
     address::Address,
@@ -22,7 +26,7 @@ use nfsd::{
     limits::{Limits, OVERHEAD, WINDOW},
 };
 use spin::Once;
-use vfs::{FileOps, PollEvents, PollHead, Result, WatchPlace, Watcher};
+use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::traffic::{Load, Traffic};
 use crate::{
@@ -30,6 +34,7 @@ use crate::{
         tcp::{Data, SendFlags, TcpSocket},
         BufferSize, Held,
     },
+    kexec::memory::buffer_of,
     sched::WaitQueue,
     sync::{IrqSpinLock, Mutex},
 };
@@ -178,7 +183,7 @@ impl Connection {
         row: &Arc<Row>,
         traffic: &Arc<Traffic>,
         now: u64,
-    ) -> Result<Arc<Connection>> {
+    ) -> Result<Arc<Connection>, Errno> {
         let head = FileOps::poll_head(&*socket).ok_or(Errno::EIO)?;
         Ok(Arc::new(Connection {
             id: Once::new(),
@@ -208,9 +213,13 @@ impl Connection {
         }))
     }
 
-    /// Has it be looked at whenever something happens to it, from the start on.
-    pub fn begin(self: &Arc<Self>, id: ConnectionId) {
+    /// Once, before it is among those of the server.
+    pub fn set_id(&self, id: ConnectionId) {
         self.id.call_once(|| id);
+    }
+
+    /// Has it be looked at whenever something happens to it, from the start on.
+    pub fn begin(self: &Arc<Self>) {
         self.head.watch(self.place.as_ref(), self.clone(), EVENTS);
         self.ring();
     }
@@ -288,7 +297,7 @@ impl Connection {
         }
     }
 
-    fn take(&self, incoming: &mut Incoming, most: usize) -> Result<Option<Record>> {
+    fn take(&self, incoming: &mut Incoming, most: usize) -> Result<Option<Record>, Errno> {
         loop {
             while let Some(piece) = incoming.pieces.front_mut() {
                 let taken = incoming.records.take(piece, most);
@@ -317,7 +326,7 @@ impl Connection {
     }
 
     /// Whether there is room for more of it. A small request always finds some.
-    fn may_take(&self, incoming: &Incoming) -> Result<bool> {
+    fn may_take(&self, incoming: &Incoming) -> Result<bool, Errno> {
         let (is_blocked, answers) = {
             let outgoing = self.outgoing.lock();
             (!outgoing.left.is_empty(), outgoing.load.bytes())
@@ -342,7 +351,7 @@ impl Connection {
     }
 
     /// Sends an answer, or keeps what of it the socket has no room for.
-    pub fn send(&self, answer: Vec<Bytes>, now: u64) -> Result<()> {
+    pub fn send(&self, answer: Vec<Bytes>, now: u64) -> Result<(), Errno> {
         let outgoing = &mut *self.outgoing.lock();
         let left = &mut outgoing.left;
         left.try_reserve(answer.len()).map_err(|_| Errno::ENOMEM)?;
@@ -351,11 +360,11 @@ impl Connection {
     }
 
     /// Sends what is left. An error means that the connection is over.
-    pub fn flush(&self, now: u64) -> Result<()> {
+    pub fn flush(&self, now: u64) -> Result<(), Errno> {
         self.flush_some(&mut self.outgoing.lock(), now)
     }
 
-    fn flush_some(&self, outgoing: &mut Outgoing, now: u64) -> Result<()> {
+    fn flush_some(&self, outgoing: &mut Outgoing, now: u64) -> Result<(), Errno> {
         while !outgoing.left.is_empty() {
             let flags = SendFlags {
                 more: outgoing.left.len() > 1,
@@ -374,6 +383,43 @@ impl Connection {
             }
         }
         self.settle(outgoing, now);
+        Ok(())
+    }
+
+    pub fn socket(&self) -> &Arc<TcpSocket> {
+        &self.socket
+    }
+
+    /// Adds what came of requests that were not carried out, as it came. There
+    /// is no answer that the socket has not.
+    pub fn leave_requests(&self, writer: &mut Writer<'_>) -> Result<(), Why> {
+        let Incoming {
+            records,
+            pieces,
+            // Is made again.
+            load: _,
+        } = &*self.incoming.lock();
+        let mut done = Ok(());
+        records.begun(|piece| {
+            if done.is_ok() {
+                done = writer.add(piece);
+            }
+        });
+        done?;
+        pieces.iter().try_for_each(|piece| writer.add(piece))
+    }
+
+    /// Has the next `count` bytes of `requests` before all that comes.
+    pub fn go_on_with(&self, requests: &mut Reader<'_>, mut count: usize) -> Result<(), Why> {
+        let incoming = &mut *self.incoming.lock();
+        incoming.load.set(count);
+        while count > 0 {
+            let len = count.min(TAKEN);
+            let room = incoming.pieces.try_reserve(1);
+            room.map_err(|_| Why::NoMemory)?;
+            incoming.pieces.push_back(buffer_of(requests, len)?);
+            count -= len;
+        }
         Ok(())
     }
 

@@ -12,7 +12,7 @@ use nfs::ops::Operation;
 use vfs::Result;
 
 use super::{nodes::Content, Nfsd};
-use crate::procfs::Lines;
+use crate::{kexec::memory::list_of, procfs::Lines};
 
 /// Operations have numbers below this. The last one that Linux has, too, is
 /// REMOVEXATTR.
@@ -75,6 +75,53 @@ impl Counts {
         if let Some(count) = self.operations.get(operation.0 as usize) {
             count.add(1);
         }
+    }
+
+    /// All but those of operations, in the order of a record.
+    fn all_counts(&self) -> [&Count; 9] {
+        let Counts {
+            connections,
+            records,
+            pings,
+            requests,
+            refused,
+            unknown,
+            stale,
+            read,
+            written,
+            operations: _,
+        } = self;
+        [
+            connections,
+            records,
+            pings,
+            requests,
+            refused,
+            unknown,
+            stale,
+            read,
+            written,
+        ]
+    }
+
+    pub fn all(&self) -> [u64; 9] {
+        self.all_counts().map(Count::get)
+    }
+
+    /// How often each operation was asked for.
+    pub fn operations(&self) -> Result<Vec<u64>> {
+        let mut all = list_of(OPERATIONS)?;
+        all.extend(self.operations.iter().map(Count::get));
+        Ok(all)
+    }
+
+    /// Goes on from those of another kernel. What that counts and this one does
+    /// not is left out.
+    pub fn go_on_from(&self, all: &[u64; 9], operations: &[u64]) {
+        let own = self.all_counts().into_iter().chain(&self.operations);
+        let left = all.iter().chain(operations);
+        own.zip(left)
+            .for_each(|(own, &left)| own.0.store(left, Ordering::Relaxed));
     }
 
     /// The lines that Linux has. What it counts and this server has not is 0:
