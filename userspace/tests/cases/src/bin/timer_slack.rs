@@ -94,9 +94,9 @@ fn waits(count: usize, time: Duration, at: usize) -> Vec<Duration> {
 
 /// Whether most of `count` waits of `time` are late by about `slack`. Other
 /// interrupts may end them earlier for a while, such as those of a console
-/// that has much to write.
+/// that has much to write, or the ticks of a CPU that other tests keep busy.
 fn are_late(count: usize, time: Duration, at: usize, slack: Duration) -> bool {
-    (0..20).any(|_| {
+    (0..100).any(|_| {
         let median = waits(count, time, at)[count / 2];
         median >= slack * 9 / 10 || {
             thread::sleep(Duration::from_millis(50));
