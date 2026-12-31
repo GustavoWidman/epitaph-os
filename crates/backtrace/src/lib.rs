@@ -22,14 +22,16 @@ pub struct Text<'a> {
     pub bytes: &'a [u8],
 }
 
-impl Text<'_> {
+impl<'a> Text<'a> {
     /// Those of `words`, from the stack pointer up, that are return
     /// addresses: the innermost call first.
-    pub fn calls<'a>(
-        &'a self,
+    pub fn calls(
+        self,
         words: impl IntoIterator<Item = u64> + 'a,
     ) -> impl Iterator<Item = u64> + 'a {
-        words.into_iter().filter(|&word| self.follows_call(word))
+        words
+            .into_iter()
+            .filter(move |&word| self.follows_call(word))
     }
 
     pub fn contains(&self, address: u64) -> bool {

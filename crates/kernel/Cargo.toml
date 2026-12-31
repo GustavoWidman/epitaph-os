@@ -76,6 +76,7 @@ fat = { path = "../fat" }
 filter = { path = "../filter" }
 fuse = { path = "../fuse" }
 gpt = { path = "../gpt" }
+names = { path = "../names" }
 net = { path = "../net" }
 nfs = { path = "../nfs" }
 nfsd = { path = "../nfsd" }
