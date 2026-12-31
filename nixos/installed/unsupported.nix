@@ -64,8 +64,8 @@ in
     lib.concatMap (fs: map
       (option: "The option ${option} of ${at fs} has no effect on Epitaph.")
       (lib.filter isLeft fs.options)) filesystems
-    ++ map (fs: "Epitaph does not grow a file system while it is mounted: autoResize of ${at fs} has no effect on it.")
-      (lib.filter (fs: has fs "x-systemd.growfs") filesystems)
+    ++ map (fs: "Epitaph grows no mounted ${fs.fsType}: x-systemd.growfs of ${at fs} has no effect on it.")
+      (lib.filter (fs: has fs "x-systemd.growfs" && !lib.elem fs.fsType [ "auto" "ext4" ]) filesystems)
     ++ lib.optional hasZfs
       "Epitaph has no ZFS: the datasets of the pools are not mounted on it."
     ++ lib.optional (config.environment.etc ? crypttab)
