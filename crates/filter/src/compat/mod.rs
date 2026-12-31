@@ -370,7 +370,7 @@ pub(crate) fn entry(
 /// The last revision there is of an extension, if there is the one asked for.
 /// As in Linux, those for any family count only when the family itself has not
 /// got that one.
-fn last_revision(name: &[u8], revision: u32, family: u8, target: bool) -> Result<u32> {
+pub(crate) fn last_revision(name: &[u8], revision: u32, family: u8, target: bool) -> Result<u32> {
     let list = match target {
         true => targets::KNOWN,
         false => matches::KNOWN,
@@ -397,6 +397,22 @@ fn last_revision(name: &[u8], revision: u32, family: u8, target: bool) -> Result
         Some(_) => Err(Errno::EPROTONOSUPPORT.into()),
         None => Err(Errno::ENOENT.into()),
     }
+}
+
+/// The names of all matches or targets of a family, each as often as it has
+/// revisions. Those for any family come first.
+pub(crate) fn names(family: u8, target: bool) -> impl Iterator<Item = &'static str> {
+    let list = match target {
+        true => targets::KNOWN,
+        false => matches::KNOWN,
+    };
+    let of = move |any: bool| {
+        let known = list.iter().filter(move |known| {
+            known.families & 1 << family != 0 && (known.families == families::ANY) == any
+        });
+        known.flat_map(|known| known.revisions.iter().map(|_| known.name))
+    };
+    of(true).chain(of(false))
 }
 
 /// Answers whether there is an extension with a revision, and which is its

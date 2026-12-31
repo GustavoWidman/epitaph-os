@@ -172,7 +172,7 @@ pub(super) enum NetText {
 }
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 33] = {
+pub(super) static NET: [NetFile; 39] = {
     use NetText::{Long, Short};
     [
         ("anycast6", Long(netdev::proc::anycast6)),
@@ -186,6 +186,12 @@ pub(super) static NET: [NetFile; 33] = {
         ("if_inet6", Long(netdev::proc::if_inet6)),
         ("igmp", Long(netdev::proc::igmp)),
         ("igmp6", Long(netdev::proc::igmp6)),
+        ("ip6_tables_matches", Short(netfilter::legacy::matches6)),
+        ("ip6_tables_names", Short(netfilter::legacy::tables6)),
+        ("ip6_tables_targets", Short(netfilter::legacy::targets6)),
+        ("ip_tables_matches", Short(netfilter::legacy::matches4)),
+        ("ip_tables_names", Short(netfilter::legacy::tables4)),
+        ("ip_tables_targets", Short(netfilter::legacy::targets4)),
         ("ipv6_route", Long(netdev::proc::ipv6_route)),
         ("mcfilter", Long(netdev::proc::mcfilter)),
         ("mcfilter6", Long(netdev::proc::mcfilter6)),
@@ -213,6 +219,12 @@ pub(super) static NET: [NetFile; 33] = {
         ("unix", Long(unix::proc_unix)),
     ]
 };
+
+/// Whether only root reads the file at `index` of [`NET`]: what the rules of the
+/// packet filter are made of.
+pub(super) fn is_of_filter(index: usize) -> bool {
+    NET[index].0.contains("_tables_")
+}
 
 /// The entry of a number that connection tracking goes by.
 macro_rules! connection_number {

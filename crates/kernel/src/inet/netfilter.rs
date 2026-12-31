@@ -69,6 +69,7 @@ use crate::{
 
 pub mod bridge;
 pub mod frame;
+pub mod legacy;
 pub mod queue;
 pub mod record;
 
