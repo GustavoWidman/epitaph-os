@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod attr;
+mod pace;
 mod read;
 pub mod record;
 mod rights;
@@ -14,7 +15,8 @@ mod ring;
 mod software;
 mod tally;
 
-pub use attr::{Attr, Clock, Flags, Size, SOFTWARE};
+pub use attr::{Attr, Clock, Flags, Size, Wakeup, SOFTWARE};
+pub use pace::Pace;
 pub use read::{Format, Value};
 pub use rights::{Level, Wants};
 pub use ring::{Ring, Room};
