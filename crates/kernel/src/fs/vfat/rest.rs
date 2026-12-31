@@ -14,7 +14,6 @@ use alloc::{
 use abi::Errno;
 use fat::Rest;
 use handover::parts::{DiskFilesystem, FatVolume, NumberedFile};
-use vfs::Inode;
 
 use super::{errno, resume, OnDisk, Volume, MOUNTED};
 use crate::{
@@ -49,7 +48,7 @@ impl CanRest for Volume {
     fn write_ahead(&self) -> Result<(), Errno> {
         let is_open = self.is_open.lock();
         match *is_open && !OnDisk::is_read_only(self) {
-            true => self.root.fsync(false),
+            true => self.save(),
             false => Ok(()),
         }
     }
@@ -60,6 +59,9 @@ impl CanRest for Volume {
             return Some("cannot free a removed file".to_string());
         }
         match state.unlinked.len() {
+            0 if self.root.shared.has_untold_loss() => {
+                Some("lost data of a file, which no fsync has told of yet".to_string())
+            }
             0 => None,
             1 => Some("a removed file is still open".to_string()),
             count => Some(format!("{count} removed files are still open")),
@@ -67,6 +69,8 @@ impl CanRest for Volume {
     }
 
     fn freeze(&self) -> Result<(), Errno> {
+        // No program is there to store any more.
+        self.root.shared.save()?;
         let mut state = self.root.shared.state.lock();
         state.fs.rest().map(drop).map_err(errno)
     }
@@ -77,6 +81,9 @@ impl CanRest for Volume {
     }
 
     fn leave(&self, _: bool) -> Result<Left, String> {
+        if !self.root.shared.unsaved.is_empty() {
+            return Err("has pages that are not on its disk".to_string());
+        }
         let known = self.root.shared.state.lock().fs.check_rest();
         let known = known.map_err(|_| "is not at rest on its disk")?;
         let part = self.part(known);

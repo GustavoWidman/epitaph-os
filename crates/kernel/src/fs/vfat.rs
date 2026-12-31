@@ -1,13 +1,19 @@
 //! Each volume serializes directory edits and FAT updates under a sleeping
-//! mutex. File data goes through the block device's write-through page cache.
+//! mutex. All of it goes through the block device's write-through page cache,
+//! and the files have [pages] of their own above that.
 //! An inode number follows its short directory slot across a rename.
 
+pub(in crate::fs) mod pages;
 pub mod rest;
 pub mod resume;
 
-use super::mounts::{self, Found, Mount, Mounts, OnDisk};
+use super::{
+    clock::Clock,
+    mounts::{self, Found, Mount, Mounts, OnDisk},
+    served::{Data, OpenFile, Served, ServedFrom, Sink, Unsaved},
+};
 use crate::{
-    block::{BlockDevice, BlockFile, Op, SECTOR_SIZE},
+    block::{pages::Lookup, BlockDevice, BlockFile, Op, SECTOR_SIZE},
     process, sched,
     sync::{Mutex, SpinLock},
     time,
@@ -21,14 +27,14 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    ops::Deref,
+    ops::{Deref, Range},
     sync::atomic::{AtomicBool, Ordering},
 };
 use fat::{CodePage, Entry, Error, File, Filesystem, ShortName};
 use vfs::{
-    AccessTimes, Cred, Dev, DirEntry, FileSystem, FileType, FileUsage, FsStats, Inode, Metadata,
-    NameLock, NewNode, NodeKind, RenameMode, Result, SetAttr, Synchrony, Tag, TimeSet, Told,
-    TrimRange, WriteAt,
+    ahead::Nearby, AccessTimes, Arrival, Cached, Cred, Dev, DirEntry, FileSystem, FileType,
+    FileUsage, FsStats, Inode, Metadata, NameLock, NewNode, NodeKind, Page, RenameMode, Result,
+    SetAttr, Synchrony, Tag, TimeSet, Told, TrimRange, Watcher, WriteAt, WriteErrors,
 };
 
 pub struct Options {
@@ -285,6 +291,12 @@ struct Shared {
     /// as walks of the mount table. It changes only under `state`.
     read_only: AtomicBool,
     synchrony: Synchrony,
+    /// The regular files in memory, by their numbers.
+    files: SpinLock<BTreeMap<u64, Weak<Node>>>,
+    clock: Clock,
+    /// Those that programs stored to through mappings.
+    unsaved: Unsaved<Node>,
+    lost: WriteErrors,
 }
 
 impl Shared {
@@ -319,8 +331,29 @@ struct Node {
     meta: SpinLock<Metadata>,
     dir: Option<u32>,
     file: Option<Arc<Mutex<File>>>,
+    /// What of a regular file is in memory.
+    data: Option<Arc<Data>>,
+    /// When a program last stored to a mapping, until the disk knows.
+    stored: SpinLock<Option<i64>>,
+    this: Weak<Node>,
     usage: FileUsage,
     tag: Tag,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let Some(data) = &self.data else { return };
+        data.forget();
+        let number = self.meta.lock().ino;
+        let mut files = self.shared.files.lock();
+        // There may be another one by now.
+        if files
+            .get(&number)
+            .is_some_and(|node| node.strong_count() == 0)
+        {
+            files.remove(&number);
+        }
+    }
 }
 
 /// Mounts the volume on `device`. The same device mounted again is the same
@@ -369,6 +402,10 @@ fn share(
         cluster: fs.stats().cluster_bytes,
         read_only: AtomicBool::new(!fs.writable()),
         synchrony: Synchrony::default(),
+        files: SpinLock::new(BTreeMap::new()),
+        clock: Clock::new(),
+        unsaved: Unsaved::new(pages::wake_writer, ServedFrom::Elsewhere),
+        lost: WriteErrors::default(),
         opts,
         state: Mutex::new(State {
             fs,
@@ -382,6 +419,9 @@ fn share(
         meta: SpinLock::new(meta),
         dir: Some(root),
         file: None,
+        data: None,
+        stored: SpinLock::new(None),
+        this: Weak::new(),
         usage: FileUsage::default(),
         tag: Tag::default(),
     });
@@ -411,8 +451,20 @@ pub(super) fn sync_all() {
     for volume in volumes {
         let is_open = volume.is_open.lock();
         if *is_open && !volume.is_read_only() {
-            let _ = volume.root.fsync(false);
+            let _ = volume.save();
         }
+    }
+}
+
+impl Volume {
+    /// Makes all that it holds durable.
+    fn save(&self) -> Result<()> {
+        let shared = &self.root.shared;
+        let saved = shared.save();
+        let mut state = shared.state.lock();
+        state.reap(false)?;
+        state.fs.sync().map_err(errno)?;
+        saved
     }
 }
 
@@ -431,6 +483,7 @@ impl OnDisk for Volume {
 
     fn shut_down(&self) {
         *self.is_open.lock() = false;
+        let _ = self.root.shared.save();
         let mut state = self.root.shared.state.lock();
         // A volume that a removed file could not be freed on stays marked as in
         // use, for fsck.
@@ -481,7 +534,10 @@ impl FileSystem for Mounted {
         })
     }
     fn sync(&self) -> Result<()> {
-        self.root.fsync(false)
+        self.save()
+    }
+    fn lost(&self) -> Option<&WriteErrors> {
+        Some(&self.root.shared.lost)
     }
     fn may_trim(&self) -> Result<()> {
         match self.device.disk.discards() {
@@ -508,6 +564,9 @@ impl FileSystem for Mounted {
         Ok(trimming.trimmed())
     }
     fn remount(&self, ro: bool) -> Result<()> {
+        if ro {
+            self.root.shared.save()?;
+        }
         let mut state = self.root.shared.state.lock();
         if ro {
             state.reap(false)?;
@@ -551,8 +610,11 @@ impl Node {
         let file = state.fs.open(entry).map_err(errno)?;
         let slot = state.slot(entry);
         let meta = Metadata::kept_by_kernel(slot.ino, kind(entry.is_dir()), 0);
-        let node = Arc::new(Node {
+        let node = Arc::new_cyclic(|this| Node {
             shared: self.shared.clone(),
+            data: (!entry.is_dir()).then(Data::new),
+            stored: SpinLock::new(None),
+            this: this.clone(),
             dir: file.directory().ok(),
             file: Some(Arc::new(Mutex::new(file))),
             usage: FileUsage::default(),
@@ -561,6 +623,10 @@ impl Node {
         });
         node.refresh(&node.file()?.lock());
         slot.node = Arc::downgrade(&node);
+        if node.data.is_some() {
+            let known = Arc::downgrade(&node);
+            self.shared.files.lock().insert(slot.ino, known);
+        }
         if node.dir.is_some() {
             node.refresh_dir(state, false)?;
         }
@@ -568,6 +634,7 @@ impl Node {
     }
     fn refresh(&self, file: &File) {
         let opts = &self.shared.opts;
+        let stored = *self.stored.lock();
         let mut meta = self.meta.lock();
         meta.uid = opts.uid;
         meta.gid = opts.gid;
@@ -577,7 +644,7 @@ impl Node {
             meta.blocks = file.allocated() as u64 * u64::from(self.shared.cluster) / 512;
         }
         meta.atime.tv_sec = file.atime();
-        meta.mtime.tv_sec = file.mtime();
+        meta.mtime.tv_sec = stored.unwrap_or(file.mtime());
         meta.ctime = meta.mtime;
     }
     fn refresh_dir(&self, state: &mut State, changed: bool) -> Result<()> {
@@ -615,6 +682,15 @@ impl Node {
             state.fs.sync().map_err(errno)?;
         }
         Ok(result)
+    }
+    /// Has the file end at `size`, with zeros where it had nothing.
+    fn resize(&self, fs: &mut Filesystem<Source>, file: &mut File, size: u64) -> fat::Result<()> {
+        let old = file.size();
+        fs.truncate(file, size, now())?;
+        *self.stored.lock() = None;
+        self.meta.lock().size = size;
+        self.resized(old, size);
+        Ok(())
     }
     fn remove(&self, name: &[u8], dir: bool) -> Result<()> {
         let mut state = self.shared.state.lock();
@@ -693,7 +769,10 @@ impl Inode for Node {
         }
         self.update(|fs, file| {
             if let Some(size) = attr.size {
-                fs.truncate(file, size, now())?;
+                self.resize(fs, file, size)?;
+            }
+            if attr.mtime.is_some() {
+                *self.stored.lock() = None;
             }
             if attr.atime.is_some() || attr.mtime.is_some() || readonly.is_some() {
                 fs.setattr(file, attr.atime.map(stamp), attr.mtime.map(stamp), readonly)?;
@@ -702,9 +781,16 @@ impl Inode for Node {
         })
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let state = self.shared.state.lock();
-        let file = self.file()?.lock();
-        state.fs.read(&file, offset, buf).map_err(errno)
+        let mut done = 0;
+        self.read_to(offset, buf.len(), &mut |piece| {
+            buf[done..done + piece.len()].copy_from_slice(piece);
+            done += piece.len();
+            Ok(piece.len())
+        })
+    }
+    fn read_to(&self, offset: u64, len: usize, sink: Sink<'_>) -> Result<usize> {
+        self.data()?;
+        self.through()?.read_cached(offset, len, sink)
     }
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
         self.update(|fs, file| {
@@ -712,7 +798,15 @@ impl Inode for Node {
                 WriteAt::Offset(n) => n,
                 WriteAt::End => file.size(),
             };
-            let n = fs.write(file, offset, buf, now())?;
+            let old = file.size();
+            let end = offset.saturating_add(buf.len() as u64);
+            let n = fs
+                .write(file, offset, buf, now())
+                .inspect_err(|_| self.wrote_some(offset..end))?;
+            if n > 0 {
+                *self.stored.lock() = None;
+                self.wrote(old, offset, &buf[..n]);
+            }
             Ok((n, offset + n as u64))
         })
     }
@@ -723,7 +817,7 @@ impl Inode for Node {
         let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
         self.update(|fs, file| {
             if end > file.size() {
-                fs.truncate(file, end, now())?;
+                self.resize(fs, file, end)?;
             }
             Ok(())
         })
@@ -731,10 +825,103 @@ impl Inode for Node {
     fn synchrony(&self) -> u32 {
         self.shared.synchrony.get()
     }
-    fn fsync_told(&self, _: bool, _: &Told) -> Result<()> {
-        let mut state = self.shared.state.lock();
-        state.reap(false)?;
-        state.fs.sync().map_err(errno)
+    fn fsync_told(&self, _: bool, told: &Told) -> Result<()> {
+        if self.data.is_some() {
+            self.arc()?.write_back()?;
+        }
+        {
+            let mut state = self.shared.state.lock();
+            state.reap(false)?;
+            state.fs.sync().map_err(errno)?;
+        }
+        self.data
+            .as_ref()
+            .map_or(Ok(()), |data| data.lost.tell(told))
+    }
+    fn lost(&self) -> Option<&WriteErrors> {
+        self.data.as_ref().map(|data| &data.lost)
+    }
+    fn with_page(&self, index: u64, _: bool, visit: &mut dyn FnMut(Option<&Page>)) -> Result<()> {
+        let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
+        data.with_page(self.size(), index, visit)
+    }
+    fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
+        let data = self.data.as_ref().ok_or(Errno::ENODEV)?;
+        data.with_pages(self.size(), range, visit);
+        Ok(())
+    }
+    fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
+        let data = self.data()?;
+        data.pages.stand_by(index);
+        if matches!(data.pages.get(index), Lookup::Ready(_)) {
+            return Ok(());
+        }
+        self.through()?.load_mapped(index, nearby)
+    }
+    fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
+        self.data()
+            .map_or(Arrival::Unknown, |data| data.arrival(offset, watcher))
+    }
+    fn will_map(&self, shared: bool) -> Result<()> {
+        self.data.as_ref().ok_or(Errno::ENODEV)?.will_map();
+        match shared {
+            true => pages::start_writer(),
+            false => Ok(()),
+        }
+    }
+    fn will_run(&self) {
+        if let Some(data) = &self.data {
+            data.runs.store(true, Ordering::Relaxed);
+        }
+    }
+    fn map_writable(&self) -> Result<()> {
+        self.data()?.map_writable();
+        Ok(())
+    }
+    fn unmap_writable(&self) {
+        if let Some(data) = &self.data {
+            data.unmap_writable();
+            self.write_back_soon();
+        }
+    }
+    fn writer_closed(&self) {
+        self.write_back_soon();
+    }
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+    fn page_writable(&self, index: u64) -> bool {
+        let data = self.data.as_ref();
+        data.is_some_and(|data| data.is_dirty(index))
+    }
+    fn page_stored(&self, index: u64) -> bool {
+        let takes = self.page_writable(index);
+        if takes {
+            self.touched();
+        }
+        takes
+    }
+    fn page_mkwrite(&self, index: u64) -> Result<()> {
+        if self.shared.read_only() {
+            return Err(Errno::EROFS);
+        }
+        let unsaved = &self.shared.unsaved;
+        unsaved.wait_for_room(|| unsaved.each(|node| _ = node.start_write_back()))?;
+        self.through()?.will_store(index)
+    }
+    fn will_need(&self, range: Range<u64>) {
+        if let (Some(_), Ok(through)) = (&self.data, self.through()) {
+            through.load_ahead(range);
+        }
+    }
+    fn wont_need(&self, range: Range<u64>) {
+        if let Some(data) = &self.data {
+            data.drop_unused(range);
+        }
+    }
+    fn cached(&self, range: Range<u64>) -> Result<Cached> {
+        let data = self.data.as_ref();
+        Ok(data.map_or_else(Cached::default, |data| data.cached(range)))
     }
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         let mut state = self.shared.state.lock();
