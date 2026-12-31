@@ -926,7 +926,8 @@ impl Shared {
 
     /// How many free blocks the calling thread has to leave: those reserved
     /// for root, unless it is privileged or the user or in the group that
-    /// may take them. The kernel's own threads may.
+    /// may take them. The kernel's own threads may, unless they act for
+    /// somebody who may not.
     fn kept_from_caller(&self) -> u64 {
         let may_take = |cred: &Arc<Cred>| {
             let gid = self.resgid.load(Ordering::Relaxed);
@@ -934,10 +935,17 @@ impl Shared {
                 || gid != 0 && cred.in_group(gid)
                 || cred.capable(Capability::SysResource)
         };
-        let is_program = self.root_blocks != 0 && sched::current().user().is_some();
-        match is_program && !process::with_cred(may_take) {
-            true => self.root_blocks,
-            false => 0,
+        if self.root_blocks == 0 {
+            return 0;
+        }
+        let task = sched::current();
+        let may = match task.user() {
+            Some(_) => process::with_cred(may_take),
+            None => task.acts_for().is_none_or(|cred| may_take(&cred)),
+        };
+        match may {
+            true => 0,
+            false => self.root_blocks,
         }
     }
 

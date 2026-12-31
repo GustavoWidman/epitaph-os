@@ -2,6 +2,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::{
     array,
     cell::UnsafeCell,
+    mem,
     sync::atomic::{
         fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
     },
@@ -10,6 +11,7 @@ use core::{
 
 use ::{
     cgroup::cpu::Standing,
+    cred::Cred,
     order::store_first,
     sched::{
         sleepers::{self, Sleeper},
@@ -197,6 +199,9 @@ pub struct Task {
     /// Files that the task still has to close, while it closes one that kept
     /// them.
     closing: IrqSpinLock<Option<VecDeque<Arc<OpenFile>>>>,
+    /// Whose rights it is about, if it is a kernel thread that does something
+    /// for somebody.
+    acts_for: IrqSpinLock<Option<Arc<Cred>>>,
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
     pub(crate) traced: crate::kcov::Traced,
     user: Option<Thread>,
@@ -320,6 +325,7 @@ impl Task {
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
+            acts_for: IrqSpinLock::new(None),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             traced: crate::kcov::Traced::new(),
             user: None,
@@ -377,6 +383,7 @@ impl Task {
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
+            acts_for: IrqSpinLock::new(None),
             #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
             traced: crate::kcov::Traced::new(),
             user: None,
@@ -665,6 +672,19 @@ impl Task {
     /// The user side of the task; `None` for a kernel thread.
     pub fn user(&self) -> Option<&Thread> {
         self.user.as_ref()
+    }
+
+    /// Has a kernel thread, which is the caller, act for somebody from here on,
+    /// or for the kernel.
+    pub fn act_for(&self, cred: Option<Arc<Cred>>) {
+        let before = mem::replace(&mut *self.acts_for.lock(), cred);
+        // The last one frees memory, which nobody does with the lock.
+        drop(before);
+    }
+
+    /// Whom a kernel thread acts for; `None` for the kernel.
+    pub fn acts_for(&self) -> Option<Arc<Cred>> {
+        self.acts_for.lock().clone()
     }
 
     /// Where an entry from user space saves the user registers.

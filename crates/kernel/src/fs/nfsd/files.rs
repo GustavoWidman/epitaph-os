@@ -33,7 +33,7 @@ use super::{
     server::{now, random, Server},
     traffic::Load,
 };
-use crate::{fs::vfs, locks::clients};
+use crate::{fs::vfs, locks::clients, sched};
 
 /// Bytes of a file that are read at a time.
 const PIECE: usize = 64 << 10;
@@ -215,6 +215,8 @@ impl Files<'_> {
             None => None,
         };
         let cred = identity::of(caller, known.as_ref(), flags, anonymous)?;
+        // A filesystem may keep something for some users.
+        sched::current().act_for(Some(cred.clone()));
         *last = Some(Identity {
             flags,
             anonymous,
@@ -452,6 +454,13 @@ impl Batch {
             start = end;
             (name, next)
         })
+    }
+}
+
+impl Drop for Files<'_> {
+    /// What the thread does next is for somebody else.
+    fn drop(&mut self) {
+        sched::current().act_for(None);
     }
 }
 
