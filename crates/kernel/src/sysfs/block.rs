@@ -8,9 +8,10 @@ use abi::{
 };
 use vfs::Result;
 
-use super::file::{says, File, Files, Read, Table};
+use super::file::{count, says, File, Files, Read, Table, Write};
 use crate::{
-    block::{BlockDevice, Disk, SECTOR_SIZE},
+    block::{zram::Zram, BlockDevice, Disk, SECTOR_SIZE},
+    fs::pseudo::size,
     mm::PAGE_SIZE,
 };
 
@@ -34,6 +35,57 @@ const MAPPER: &[File<crate::block::mapper::Mapped>] = &[
     File::text("suspended", |disk| line(disk.is_suspended().into())),
     File::text("uuid", |disk| Ok(format!("{}\n", disk.names().1))),
 ];
+
+/// What a disk in memory has in its own directory.
+const IN_MEMORY: &[File<Zram>] = &[
+    taking("compact", |disk, _| match disk.is_set_up() {
+        true => Ok(()),
+        false => Err(Errno::EINVAL),
+    }),
+    File::setting(
+        "comp_algorithm",
+        |disk| Ok(disk.algorithms()),
+        |disk, text| disk.set_algorithm(str::from_utf8(text).map_err(|_| Errno::EINVAL)?),
+    ),
+    File::setting(
+        "disksize",
+        |disk| line(disk.size()),
+        |disk, text| disk.set_size(bytes_in(text)?),
+    ),
+    File::text("initstate", |disk| line(disk.is_set_up().into())),
+    File::text("io_stat", |disk| Ok(disk.io_stat())),
+    taking("mem_limit", |disk, text| {
+        disk.set_limit(bytes_in(text)?);
+        Ok(())
+    }),
+    taking("mem_used_max", |disk, text| match count(text)? {
+        0 => {
+            disk.forget_most();
+            Ok(())
+        }
+        _ => Err(Errno::EINVAL),
+    }),
+    File::text("mm_stat", |disk| Ok(disk.mm_stat())),
+    taking("reset", |disk, text| match count(text)? {
+        0 => Err(Errno::EINVAL),
+        _ => disk.reset(),
+    }),
+];
+
+/// A file that only takes writes.
+const fn taking<T>(name: &'static str, write: Write<T>) -> File<T> {
+    File {
+        name,
+        read: Read::Never,
+        write: Some(write),
+    }
+}
+
+/// A size such as `512M`.
+fn bytes_in(text: &[u8]) -> Result<u64> {
+    let text = str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
+    Ok(size(text)?.0)
+}
 
 const OWN: &[File<BlockDevice>] = &[
     File::text("alignment_offset", |device| line(device.alignment().into())),
@@ -204,8 +256,14 @@ pub fn with_files<R>(device: &BlockDevice, then: impl FnOnce(&[&dyn Files]) -> R
         files: MAPPER,
         of: &**driver,
     });
+    let in_memory = device.disk.in_memory().map(|driver| Table {
+        directory: "",
+        files: IN_MEMORY,
+        of: &**driver,
+    });
     let extra = loop_files.as_ref().map(|files| files as &dyn Files);
     let extra = extra.or(mapper_files.as_ref().map(|files| files as &dyn Files));
+    let extra = extra.or(in_memory.as_ref().map(|files| files as &dyn Files));
     let disk = of_disk("", DISK);
     let names = of_disk("", named);
     let queue = of_disk("queue", QUEUE);

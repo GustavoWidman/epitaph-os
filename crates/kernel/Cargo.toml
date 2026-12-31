@@ -95,6 +95,7 @@ usb = { path = "../usb" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
 wireguard = { path = "../wireguard" }
+zram = { path = "../zram" }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 spcr = { path = "../spcr" }

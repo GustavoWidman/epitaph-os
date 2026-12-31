@@ -26,7 +26,7 @@ struct Options {
 }
 
 /// Linux memparse takes a numeric prefix and an optional binary suffix.
-fn size(value: &str) -> Result<(u64, &str)> {
+pub(crate) fn size(value: &str) -> Result<(u64, &str)> {
     if !value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return Err(Errno::EINVAL);
     }

@@ -18,7 +18,7 @@ pub mod nfs;
 pub mod nsfs;
 pub mod overlays;
 pub mod places;
-mod pseudo;
+pub(crate) mod pseudo;
 pub mod rest;
 pub mod resume;
 pub(crate) mod root;

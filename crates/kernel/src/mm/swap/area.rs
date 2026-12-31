@@ -423,8 +423,9 @@ pub fn is_left_on(device: &BlockDevice, header: u32) -> Result<(), String> {
 /// blocks are larger than a page, or for one that is a loop device or made
 /// of one, whether the area is the device or a file on it: the driver of a
 /// loop device reads and writes a file through pages it allocates, which
-/// memory that runs short cannot wait for. `BLKROSET` does not stop one that is
-/// on, and so `is_known`.
+/// memory that runs short cannot wait for. A disk in memory allocates for what
+/// is written as well. `BLKROSET` does not stop one that is on, and so
+/// `is_known`.
 fn check(device: &BlockDevice, is_known: bool) -> Result<(), Errno> {
     let takes_writes = match is_known {
         true => device.takes_writes(),
@@ -433,10 +434,12 @@ fn check(device: &BlockDevice, is_known: bool) -> Result<(), Errno> {
     if !takes_writes {
         return Err(Errno::EPERM);
     }
-    device.disk.visit(&mut |disk| match disk.loop_device() {
-        Some(_) => Err(Errno::EINVAL),
-        None => Ok(()),
-    })?;
+    device.disk.visit(
+        &mut |disk| match disk.loop_device().is_some() || disk.in_memory().is_some() {
+            true => Err(Errno::EINVAL),
+            false => Ok(()),
+        },
+    )?;
     if u64::from(device.disk.logical()) > PAGE_SIZE as u64 {
         return Err(Errno::EINVAL);
     }

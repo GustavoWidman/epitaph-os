@@ -628,4 +628,4 @@ Set `users.users.alice.linger = true;` to start Alice's manager at boot and keep
 
 ## What does not work
 
-Of systemd's own generators only those for `/etc/fstab`, the gettys and the command line are there: none finds partitions by their GPT type, and none reads `/etc/crypttab` or its like. There is no zram, no KVM for virtual machines and no NFS server.
+Of systemd's own generators only those for `/etc/fstab`, the gettys and the command line are there: none finds partitions by their GPT type, and none reads `/etc/crypttab` or its like. That for zram has nothing to do, as the kernel takes no swap on a disk in memory. There is no KVM for virtual machines and no NFS server.

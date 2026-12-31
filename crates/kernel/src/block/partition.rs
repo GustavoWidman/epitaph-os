@@ -58,7 +58,7 @@ impl Partition {
 impl BlockDevice {
     /// Adds or removes a single partition, as parted does before a rescan. A
     /// disk of the device mapper has none: a program makes one of those for each
-    /// of its partitions.
+    /// of its partitions. A disk in memory has none either.
     pub(super) fn edit_partition(
         &self,
         part: &abi::BlkpgPartition,
@@ -83,7 +83,7 @@ impl BlockDevice {
                 || part.start.checked_add(part.length).is_none()
                 || start + len > self.bytes()
                 || !(start | len).is_multiple_of(u64::from(self.disk.logical()))
-                || self.disk.mapped().is_some())
+                || self.disk.has_no_partitions())
         {
             return Err(Errno::EINVAL);
         }
@@ -134,7 +134,7 @@ impl BlockDevice {
     /// An open partition keeps its number and extent until its last close.
     /// `EINVAL` for a disk that has none.
     pub(super) fn rescan(&self, users: &file::Users) -> Result<(), Errno> {
-        if !self.is_whole() || self.disk.mapped().is_some() {
+        if !self.is_whole() || self.disk.has_no_partitions() {
             return Err(Errno::EINVAL);
         }
         if !users.partitions.is_empty() {
