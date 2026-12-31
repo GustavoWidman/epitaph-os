@@ -408,12 +408,12 @@ impl<H: Host> Work<'_, H> {
         self.has_session = true;
         let ticket = match started {
             Started::New(ticket) => ticket,
-            Started::Again(body, slots) => {
-                self.answer.sequence(turn, slots);
+            Started::Again(body, standing) => {
+                self.answer.sequence(turn, standing);
                 return Ok(Some(body));
             }
         };
-        self.answer.sequence(turn, ticket.slots);
+        self.answer.sequence(turn, ticket.standing);
         let most = |len: u32| usize::try_from(len).unwrap_or(usize::MAX);
         self.answer
             .limit(most(ticket.most_reply), Status::REP_TOO_BIG);

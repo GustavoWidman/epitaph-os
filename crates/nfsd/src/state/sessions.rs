@@ -104,8 +104,16 @@ pub struct Ticket {
     pub most_reply: u32,
     /// The same if it is kept.
     pub most_kept: u32,
-    /// How many slots there are.
+    pub standing: Standing,
+}
+
+/// What a client hears with each request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// How many slots it may use.
     pub slots: u32,
+    /// What it lost: see [`lost`](nfs::answer::lost).
+    pub lost: u32,
 }
 
 /// What becomes of a request.
@@ -113,8 +121,8 @@ pub struct Ticket {
 pub enum Started {
     New(Ticket),
     /// It has been carried out before, with this answer. `None` if the client
-    /// did not say that it might want it. Then there are so many slots.
-    Again(Option<Vec<u8>>, u32),
+    /// did not say that it might want it.
+    Again(Option<Vec<u8>>, Standing),
 }
 
 impl<F: Clone> State<F> {
@@ -310,6 +318,9 @@ impl<F: Clone> State<F> {
         session.check(shape)?;
         let key = session.client;
         let slots = session.fore.slots;
+        let lost = self.lost_by(key);
+        let standing = Standing { slots, lost };
+        let session = self.sessions.get_mut(place).ok_or(Status::BADSESSION)?;
         let slot = session.slot_mut(turn.slot).ok_or(Status::BADSLOT)?;
         if slot.is_again(turn.sequence)? {
             if slot.request != request {
@@ -317,7 +328,7 @@ impl<F: Clone> State<F> {
             }
             let kept = slot.kept.as_deref().map(crate::table::copied);
             self.renew(key, now);
-            return Ok(Started::Again(kept.transpose()?, slots));
+            return Ok(Started::Again(kept.transpose()?, standing));
         }
         // The answer to a request of nothing else takes no room worth a word.
         let is_kept = is_kept || shape.operations == 1;
@@ -344,7 +355,7 @@ impl<F: Clone> State<F> {
             is_kept,
             most_reply,
             most_kept,
-            slots,
+            standing,
         }))
     }
 

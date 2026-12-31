@@ -64,6 +64,8 @@ pub(super) struct Client {
     pub(super) opens: u32,
     /// Its owners of locks and the runs of bytes that they have, together.
     pub(super) locks: u32,
+    /// What was taken from it that it has not said it knows of.
+    pub(super) revoked: u32,
     /// It has said that it takes nothing back from before a restart, and is on the
     /// list of those who may after the next one.
     pub(super) has_reclaimed: bool,
@@ -237,6 +239,7 @@ impl<F: Clone> State<F> {
             sessions: with_room(limits::SESSIONS)?,
             opens: 0,
             locks: 0,
+            revoked: 0,
             has_reclaimed: false,
             may_be_listed: false,
             creation: random,
@@ -371,6 +374,7 @@ impl<F: Clone> State<F> {
         }
         self.drop_sessions_of(key);
         self.drop_opens_of(key);
+        self.forget_revoked_of(key);
         self.names.remove(hash, key.place);
         let client = self.clients.remove(key.place)?;
         self.used = self.used.saturating_sub(client.used);

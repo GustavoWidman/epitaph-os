@@ -16,7 +16,7 @@ use nfs::{
 
 use crate::{
     serve::Written,
-    state::{Holder, NewClient, OpenedSession},
+    state::{Holder, NewClient, OpenedSession, Standing},
     Outcome, Status,
 };
 
@@ -313,15 +313,14 @@ impl Answer {
         statuses.for_each(|status| self.writer.u32(status.0));
     }
 
-    /// `slots` is how many the client may use.
-    pub fn sequence(&mut self, turn: &Turn, slots: u32) {
+    pub fn sequence(&mut self, turn: &Turn, standing: Standing) {
         self.writer.fixed(&turn.session);
         self.writer.u32(turn.sequence);
         self.writer.u32(turn.slot);
-        let highest = slots.saturating_sub(1);
+        let highest = standing.slots.saturating_sub(1);
         self.writer.u32(highest);
         self.writer.u32(highest);
-        self.writer.u32(0);
+        self.writer.u32(standing.lost);
     }
 
     /// `name` tells this server from all others, and two addresses with the
