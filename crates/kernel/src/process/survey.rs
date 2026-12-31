@@ -70,7 +70,7 @@ use crate::{
 /// path or namespace of theirs. [`report`] has all of these lines too.
 ///
 /// It also looks at the packet filter, which takes as long as loading that did.
-/// [`report`] finds that done, unless somebody changes a rule meanwhile.
+/// [`filter`] finds that done, unless somebody changes a rule meanwhile.
 pub fn before_rest() -> Result<String, Errno> {
     let mut all = String::new();
     let mut last = 0;
@@ -147,6 +147,31 @@ fn look_at_servers(lines: &mut Lines<'_>) {
 /// for itself gets its line with the first one. While programs run, what they
 /// close may stay open until this has looked at it.
 pub fn report() -> Result<String, Errno> {
+    look(true)
+}
+
+/// All lines of [`report`] but those of [`filter`].
+pub fn report_without_filter() -> Result<String, Errno> {
+    look(false)
+}
+
+/// What keeps the packet filter from going on, as a part of [`report`]. The look
+/// makes a filter, which goes deep in the stack. So the way to the next kernel
+/// asks for this alone, with nothing of [`report`] on the stack, and this is never
+/// inlined.
+#[inline(never)]
+pub fn filter() -> Result<String, Errno> {
+    let mut all = String::new();
+    if let Some(process) = super::next_after(0).map_err(|_| Errno::EAGAIN)? {
+        look_at_filter(&mut Lines {
+            all: &mut all,
+            about: About::Thread(&process, process.pid()),
+        });
+    }
+    Ok(all)
+}
+
+fn look(at_filter: bool) -> Result<String, Errno> {
     let mut all = String::new();
     let mut last = 0;
     let mut has_machine = false;
@@ -173,7 +198,7 @@ pub fn report() -> Result<String, Errno> {
                 look_at_mounts(&namespaces.mounts, &mut seen, &mut lines);
                 look_at_ipc(&namespaces.ipc, &mut seen, &mut lines);
                 if !mem::replace(&mut has_machine, true) {
-                    look_at_machine(&namespaces, &mut seen, &mut lines);
+                    look_at_machine(&namespaces, at_filter, &mut seen, &mut lines);
                 }
             }
             reschedule_if_needed();
@@ -479,7 +504,12 @@ fn look_at_places(thread: &Thread, namespaces: &Namespaces, lines: &mut Lines<'_
     }
 }
 
-fn look_at_machine(namespaces: &Namespaces, seen: &mut Seen, lines: &mut Lines<'_>) {
+fn look_at_machine(
+    namespaces: &Namespaces,
+    at_filter: bool,
+    seen: &mut Seen,
+    lines: &mut Lines<'_>,
+) {
     if let Some(file) = translator() {
         let top = namespaces.mounts.root();
         if let Some(why) = why_no_file(&file, &top, None) {
@@ -488,6 +518,9 @@ fn look_at_machine(namespaces: &Namespaces, seen: &mut Seen, lines: &mut Lines<'
         look_at_kept(&file, seen, lines);
     }
     look_at_network(lines);
+    if at_filter {
+        look_at_filter(lines);
+    }
     match bpf::record::maps_too_large() {
         Ok(maps) => maps
             .iter()
@@ -557,7 +590,6 @@ fn look_at_network(lines: &mut Lines<'_>) {
             Err(_) => lines.add(OfNet(net, "there are connections that come and go")),
         }
     });
-    look_at_filter(lines);
 }
 
 fn each_net(lines: &mut Lines<'_>, look: impl Fn(&Net, &mut Lines<'_>)) {
