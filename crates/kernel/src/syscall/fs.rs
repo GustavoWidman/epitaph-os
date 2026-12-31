@@ -1,6 +1,7 @@
 //! Descriptors, file I/O and names.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{
     resolve::{self, RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT},
@@ -616,6 +617,10 @@ fn sealable(file: &OpenFile) -> Result<&Arc<dyn vfs::Inode>> {
 /// The longest memfd name, without the `memfd:` prefix.
 const MEMFD_NAME_MAX: usize = 249;
 
+/// `/proc/sys/vm/memfd_noexec`: 1 has a memfd whose maker does not say whether
+/// it may be run be one that may not, and 2 refuses any that may.
+pub static MEMFD_NOEXEC: AtomicU32 = AtomicU32::new(0);
+
 /// `memfd_create`: an anonymous regular file in memory, which can be
 /// mapped shared and, with `MFD_ALLOW_SEALING`, sealed.
 pub fn memfd_create(name: u64, flags: u32) -> Result {
@@ -623,10 +628,17 @@ pub fn memfd_create(name: u64, flags: u32) -> Result {
         | MemfdFlags::MFD_ALLOW_SEALING
         | MemfdFlags::MFD_NOEXEC_SEAL
         | MemfdFlags::MFD_EXEC;
-    let flags = MemfdFlags(flags);
-    if flags.0 & !known.0 != 0 || flags.contains(MemfdFlags::MFD_EXEC | MemfdFlags::MFD_NOEXEC_SEAL)
-    {
+    let mut flags = MemfdFlags(flags);
+    let either = MemfdFlags::MFD_EXEC | MemfdFlags::MFD_NOEXEC_SEAL;
+    if flags.0 & !known.0 != 0 || flags.contains(either) {
         return Err(Errno::EINVAL);
+    }
+    let policy = MEMFD_NOEXEC.load(Ordering::Relaxed);
+    if policy > 0 && !flags.intersects(either) {
+        flags |= MemfdFlags::MFD_NOEXEC_SEAL;
+    }
+    if policy > 1 && !flags.contains(MemfdFlags::MFD_NOEXEC_SEAL) {
+        return Err(Errno::EACCES);
     }
     let name = match uaccess::read_c_string(name, MEMFD_NAME_MAX + 1) {
         Err(Errno::ENAMETOOLONG) => return Err(Errno::EINVAL),

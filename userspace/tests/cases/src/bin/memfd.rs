@@ -80,6 +80,7 @@ fn main() {
     sealed(fd);
     sealed_program();
     unsealable();
+    policy();
 }
 
 fn file_like(fd: i32) {
@@ -191,6 +192,40 @@ fn sealed_program() {
     let writing = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
     if seals(fd) != F_SEAL_EXEC | writing {
         fail(format!("F_SEAL_EXEC made the seals {:#x}", seals(fd)));
+    }
+}
+
+/// `vm.memfd_noexec` says what one is that says nothing of running it, and
+/// whether one that may be run is refused.
+fn policy() {
+    const SETTING: &str = "/proc/sys/vm/memfd_noexec";
+    const MFD_NOEXEC_SEAL: u32 = 8;
+    const MFD_EXEC: u32 = 0x10;
+    const F_SEAL_EXEC: i32 = 0x20;
+    let is_kept_from_running = |flags| {
+        // SAFETY: the name ends in a NUL.
+        let fd = unsafe { memfd_create(c"policy".as_ptr().cast(), flags) };
+        match fd {
+            -1 => Err(sys::errno()),
+            fd => Ok(seals(fd) & F_SEAL_EXEC != 0),
+        }
+    };
+    let expected = [
+        ("1", [Ok(true), Ok(false), Ok(true)]),
+        ("2", [Ok(true), Err(EACCES), Ok(true)]),
+        ("0", [Ok(false), Ok(false), Ok(true)]),
+    ];
+    for (value, expected) in expected {
+        if let Err(err) = std::fs::write(SETTING, value) {
+            fail(format!("{SETTING}: {err}"));
+        }
+        let got = [0, MFD_EXEC, MFD_NOEXEC_SEAL].map(is_kept_from_running);
+        if got != expected {
+            fail(format!("with {value} there are {got:?}"));
+        }
+    }
+    if std::fs::write(SETTING, "3").is_ok() {
+        fail(format!("{SETTING} is 3"));
     }
 }
 

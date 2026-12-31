@@ -54,7 +54,7 @@ use crate::{
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
-    syscall::{bpf, keys},
+    syscall::{bpf, fs::MEMFD_NOEXEC, keys},
     sysrq,
     terminal::vt::keyboard,
     time::{self, user_hz_ticks},
@@ -1239,6 +1239,13 @@ static SYS_VM: Table = Table {
             Entry::Control(
                 || line(mm::user::MAP_COUNT.load(Ordering::Relaxed) as u64),
                 set_map_count,
+            ),
+        ),
+        (
+            "memfd_noexec",
+            Entry::Control(
+                || limit(&MEMFD_NOEXEC),
+                |text| set_policy(&MEMFD_NOEXEC, 0..=2, text),
             ),
         ),
         ("mmap_min_addr", Entry::File(|| line(mm::user::MMAP_MIN))),
