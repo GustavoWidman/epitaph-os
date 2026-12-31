@@ -1150,6 +1150,10 @@ fn is_same(holding: &Holding, record: &Record) -> TestResult {
             "other marks of frames",
         ),
         (again.io_rings == record.io_rings, "other rings"),
+        (
+            again.packet_rings == record.packet_rings,
+            "other rings of packet sockets",
+        ),
         (again.epolls == record.epolls, "other epolls"),
         (again.interests == record.interests, "other files in epolls"),
         (again.spaces == record.spaces, "another address space"),

@@ -22,6 +22,7 @@ use super::{
     process::{add as add_file, Order},
 };
 use crate::{
+    mm::PAGE_SIZE,
     namespace::NetNs,
     netdev::{
         netlink::{NetlinkSocket, Protocol},
@@ -36,9 +37,11 @@ use crate::{
 const PROTOCOL: u16 = 0x9301;
 const USER: u32 = 5;
 const PACKET_ADD_MEMBERSHIP: u32 = 1;
+const PACKET_RX_RING: u32 = 5;
 const PACKET_STATISTICS: u32 = 6;
 const PACKET_AUXDATA: u32 = 8;
 const PACKET_VERSION: u32 = 10;
+const PACKET_RESERVE: u32 = 12;
 const PACKET_VNET_HDR: u32 = 15;
 const PACKET_IGNORE_OUTGOING: u32 = 23;
 const SO_TIMESTAMP: u32 = 29;
@@ -48,6 +51,9 @@ const HEADER: usize = 14;
 const KEPT: u32 = 100;
 /// How many wait, the last of which the filter cuts.
 const FRAMES: usize = 150;
+/// The ring of the sender, `struct tpacket_req3`: two blocks of a page.
+const REQUEST: [u32; 7] = [PAGE_SIZE as u32, 2, 2048, 4, 60, 8, 0];
+const RESERVE: u32 = 32;
 /// A kind of membership that asks an interface for nothing.
 const NO_KIND: u16 = 9;
 /// The priority of the frames. Each has its length as its mark.
@@ -108,6 +114,15 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
     let bound = sender.bind(&address);
     bound.map_err(|_| "a packet socket is not bound")?;
     set_options(&*sender, &OF_SENDER)?;
+    let request = REQUEST.map(u32::to_ne_bytes).concat();
+    for (name, value) in [
+        (PACKET_VERSION, &2u32.to_ne_bytes()[..]),
+        (PACKET_RESERVE, &RESERVE.to_ne_bytes()),
+        (PACKET_RX_RING, &request),
+    ] {
+        let set = sender.set_option(SOL_PACKET, name, value);
+        set.map_err(|_| "a packet socket without a ring")?;
+    }
     set_options(&*receiver, &[(SocketOption::SO_RXQ_OVFL, 1)])?;
     // It loses one, which the statistics tell once.
     let make_room = |room| {
@@ -365,6 +380,24 @@ pub fn are_in(record: &Record) -> TestResult {
         (receiver.protocol, receiver.interface) == (PROTOCOL, 0),
         "a packet socket at another place",
     )?;
+    let [own] = &record.packet_rings[..] else {
+        return Err("other rings of packet sockets");
+    };
+    let ring = own.ring.as_ref().ok_or("no ring")?;
+    let request = [
+        ring.block_size,
+        ring.blocks,
+        ring.frame_size,
+        ring.frames,
+        ring.timeout,
+        ring.private,
+        ring.features,
+    ];
+    check(
+        (own.socket, own.reserve, request) == (sender.number, RESERVE, REQUEST)
+            && (ring.memory.pages, ring.next, &ring.open) == (2, 0, &None),
+        "another ring of a packet socket",
+    )?;
     check(
         sender.interface == LOOPBACK && sender.is_running && sender.user == USER,
         "another sender of frames",
@@ -405,6 +438,10 @@ pub fn put_in_order(record: &mut Record) {
             netlink.put(&mut holder.number);
         }
     }
+    for own in &mut record.packet_rings {
+        sockets.put(&mut own.socket);
+    }
+    record.packet_rings.sort_by_key(|own| own.socket);
     record.frames.sort_by_key(|some| some.socket.number);
     record.notices.sort_by_key(|some| some.socket.number);
     record.frame_marks.sort_by_key(|some| some.socket.number);

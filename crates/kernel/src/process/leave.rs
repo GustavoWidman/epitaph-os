@@ -55,6 +55,7 @@ use crate::{
     },
     mm::{swap::record::Leaving as InSwap, user},
     namespace::{self, UtsNs},
+    netdev::packet,
     pci::recorded as pci_functions,
     pidfd::Target,
     random,
@@ -519,9 +520,9 @@ struct Around<'a> {
 }
 
 /// Adds what the memory of `spaces` shows, with the requests of `io_submit` in
-/// it and the rings of `io_uring`, and after that no other `places`. What it
-/// finds is on the heap, and this is never inlined, as the files of `add` need
-/// the stack.
+/// it and the rings of `io_uring` and of packet sockets, and after that no other
+/// `places`. What it finds is on the heap, and this is never inlined, as the
+/// files of `add` need the stack.
 #[inline(never)]
 fn show<'a>(
     spaces: &[Arc<Mm>],
@@ -536,6 +537,7 @@ fn show<'a>(
     let shown = Shown::by(spaces, known, &mut places, record, &mut kept)?;
     aio::record::leave(spaces, files, |ring| shown.objects.ring(ring), record)?;
     uring::record::leave(files, |memory| shown.objects.ring(memory), record)?;
+    packet::record::leave_rings(files, |memory| shown.objects.ring(memory), record)?;
     let in_swap = InSwap::of(&mut places, record)?;
     let held = places.finish(mounts, record, namespaces)?;
     boxed(Around {

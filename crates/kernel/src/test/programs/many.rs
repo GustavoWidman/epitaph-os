@@ -280,7 +280,8 @@ pub fn many_devices_go_on() -> TestResult {
             paths.map_err(|_| "no addresses and routes")
         })?;
         let sockets = record.packet_sockets.iter().map(|left| {
-            let socket = packet::PacketSocket::arrived(left, net.clone(), &record);
+            let no_ring = |_: &_| Err(Why::Value("a ring"));
+            let socket = packet::PacketSocket::arrived(left, net.clone(), &record, no_ring);
             Ok((left.number, socket?))
         });
         let sockets = sockets.collect::<Result<Vec<_>, Why>>();

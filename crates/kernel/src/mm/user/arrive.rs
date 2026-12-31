@@ -190,7 +190,7 @@ impl Objects {
         }
     }
 
-    /// The pages of an `io_uring` in `memory`, which are all there.
+    /// The pages of an `io_uring` or of a packet socket in `memory`, which are all there.
     pub fn pages_of(&self, memory: &RingMemory) -> Result<Arc<KernelPages>, Errno> {
         let RingMemory {
             object,

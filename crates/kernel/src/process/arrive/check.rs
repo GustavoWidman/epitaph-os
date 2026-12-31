@@ -14,9 +14,9 @@ use handover::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
         GroupFile, Handles, Interests, Interface, IoRing, KernelFilesystem, Kind, LoopDisk,
         Machine, MappedDisk, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace,
-        NativeQueue, NetlinkSocket, Object, PacketSocket, Pipe, Process, RawSocket, SemaphoreWait,
-        SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread, TunDevice,
-        UdpSocket, UnixSocket, WireguardDevice,
+        NativeQueue, NetlinkSocket, Object, PacketRing, PacketSocket, Pipe, Process, RawSocket,
+        SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread,
+        TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -33,7 +33,7 @@ use crate::{
     namespace::uts,
     native::queue::record as native,
     netdev::{
-        bridge, known, netlink,
+        bridge, known, netlink, packet,
         socket::{Extra, Settings},
         tun, wireguard,
     },
@@ -166,6 +166,9 @@ fn check_sockets(record: &Record) -> Result<(), Error> {
     each(&record.packet_sockets, PacketSocket::NAME, |left| {
         Settings::arrived(&left.options, None)?;
         error_again(left.error).map(drop)
+    })?;
+    each(&record.packet_rings, PacketRing::NAME, |left| {
+        packet::record::check_ring(left, record)
     })?;
     each(
         &record.netlink_sockets,

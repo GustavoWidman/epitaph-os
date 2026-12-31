@@ -9,7 +9,10 @@ use core::time::Duration;
 
 use abi::Errno;
 use handover::{
-    parts::{self, FrameMark, FrameMarks, Frames, Holder, PacketMember, WaitingFrame},
+    parts::{
+        self, FrameMark, FrameMarks, Frames, Holder, PacketMember, PacketRing, RingMemory,
+        WaitingFrame,
+    },
     sort_by_key,
     waiting::{Reader, Writer},
     Record, Why,
@@ -18,8 +21,12 @@ use net::{
     vnet,
     wire::ethernet::{Mac, Tag},
 };
+use vfs::OpenFile;
 
-use super::{ring::Version, Frame, Hook, Member, PacketSocket, State};
+use super::{
+    ring::{Ring, Version},
+    Frame, Hook, Member, PacketSocket, State,
+};
 use crate::{
     inet::{
         errors::record::{error_again, number_of},
@@ -30,6 +37,7 @@ use crate::{
         memory::{gather, list_of, push},
         programs::refused,
     },
+    mm::user::{Area, KernelPages, MemoryObject},
     namespace::NetNs,
     netdev::{
         links,
@@ -37,7 +45,8 @@ use crate::{
         socket::{Extra, Settings},
     },
     poll::Head,
-    sched::reschedule_if_needed,
+    process::leave::shared::Shared,
+    sched::{reschedule_if_needed, timer},
     stamp::Last,
     sync::{IrqSpinLock, Mutex},
     time::nanos,
@@ -51,16 +60,6 @@ const NO_MARKS: FrameMark = FrameMark {
 };
 
 impl PacketSocket {
-    /// What the record has no place for in the socket.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        let state = self.state.lock();
-        if state.ring.is_some() {
-            return Some("has a ring");
-        }
-        let is_for_one = (state.reserve, state.times, state.freezes) != (0, 0, 0);
-        is_for_one.then_some("has options for a ring")
-    }
-
     /// Adds the socket to `record`, with its frames. It is in the namespace
     /// with the number `net`.
     pub fn record(&self, number: u32, net: u32, record: &mut Record) -> Result<(), Errno> {
@@ -118,17 +117,15 @@ impl PacketSocket {
             lost,
             auxdata,
             version,
-            reserve,
-            times,
-            ring,
-            freezes,
+            // See `leave_rings`.
+            reserve: _,
+            times: _,
+            ring: _,
+            freezes: _,
             vnet,
             settings,
             error,
         } = &*state;
-        if ring.is_some() || (*reserve, *times, *freezes) != (0, 0, 0) {
-            return Err(refused(&"a packet socket with a ring"));
-        }
         let socket = parts::PacketSocket {
             number,
             net,
@@ -159,12 +156,38 @@ impl PacketSocket {
         push(&mut record.packet_sockets, socket)
     }
 
-    /// The socket `left` in `net`, with its frames out of `record`. No frame
-    /// gets to it yet, which [`enter`] sees to.
+    /// What it has for a ring, if it has some. `number` is its own, and
+    /// `object` has that of the ring's memory.
+    fn ring_recorded(
+        &self,
+        number: u32,
+        object: impl Fn(&dyn MemoryObject) -> Option<u32>,
+    ) -> Result<Option<PacketRing>, Errno> {
+        let state = self.state.lock();
+        if state.ring.is_none() && (state.reserve, state.times, state.freezes) == (0, 0, 0) {
+            return Ok(None);
+        }
+        let ring = state.ring.as_ref().map(|ring| {
+            let memory = object(&**ring.area().pages()).ok_or(Errno::EAGAIN)?;
+            Ok::<_, Errno>(ring.recorded(memory))
+        });
+        Ok(Some(PacketRing {
+            socket: number,
+            reserve: state.reserve,
+            times: state.times,
+            freezes: state.freezes,
+            ring: ring.transpose()?,
+        }))
+    }
+
+    /// The socket `left` in `net`, with its frames out of `record` and its ring
+    /// in the memory that `pages` finds. No frame gets to it yet, which
+    /// [`enter`] sees to.
     pub fn arrived(
         left: &parts::PacketSocket,
         net: NetNs,
         record: &Record,
+        pages: impl Fn(&RingMemory) -> Result<Arc<KernelPages>, Why>,
     ) -> Result<Arc<Self>, Why> {
         let parts::PacketSocket {
             number,
@@ -194,6 +217,12 @@ impl PacketSocket {
         let frames = frames_again(&holder, record)?;
         let mut asked = list_of(members.len()).map_err(|_| Why::NoMemory)?;
         asked.extend(members.iter().map(Member::arrived));
+        let own = record.packet_ring_of(*number);
+        let reserve = own.map_or(0, |own| own.reserve);
+        let ring = own.and_then(|own| own.ring.as_ref()).map(|ring| {
+            let area = Area::arrived(pages(&ring.memory)?);
+            Ring::arrived(ring, *version, reserve, area)
+        });
         let head = Arc::new(Head::new());
         Ok(Arc::new(Self {
             net,
@@ -208,10 +237,10 @@ impl PacketSocket {
                 lost: further.map_or(*dropped, |further| further.lost),
                 auxdata: *tells_more,
                 version: Version::of(*version as i32).ok_or(Why::Value("no such layout"))?,
-                reserve: 0,
-                times: 0,
-                ring: None,
-                freezes: 0,
+                reserve,
+                times: own.map_or(0, |own| own.times),
+                ring: ring.transpose()?,
+                freezes: own.map_or(0, |own| own.freezes),
                 vnet: *virtio_header as usize,
                 settings: Settings::arrived(options, further)?,
                 error: error_again(*error)?,
@@ -223,6 +252,45 @@ impl PacketSocket {
             head,
         }))
     }
+}
+
+/// The object that `file` has the memory of its ring in, if it is a packet socket
+/// with one.
+pub fn memory_of(file: &OpenFile) -> Option<Arc<dyn MemoryObject>> {
+    let socket = file.ops_as::<PacketSocket>()?;
+    let state = socket.state.lock();
+    Some(state.ring.as_ref()?.area().pages().clone())
+}
+
+/// Adds the rings of the packet sockets among `files` to `record`. `object` has
+/// the number of what one has its memory in.
+pub fn leave_rings(
+    files: &Shared<OpenFile>,
+    object: impl Fn(&dyn MemoryObject) -> Option<u32>,
+    record: &mut Record,
+) -> Result<(), Errno> {
+    // In the order that their files know.
+    let sockets = files.all().filter_map(|(_, file)| file.ops_as());
+    let sockets: Shared<PacketSocket> = Shared::of(sockets)?;
+    for (number, socket) in sockets.all() {
+        if let Some(own) = socket.ring_recorded(number, &object)? {
+            push(&mut record.packet_rings, own)?;
+        }
+        reschedule_if_needed();
+    }
+    Ok(())
+}
+
+/// Whether this kernel can go on with the ring that is in `own`, a part of
+/// `record`.
+pub fn check_ring(own: &PacketRing, record: &Record) -> Result<(), Why> {
+    let Some(ring) = &own.ring else {
+        return Ok(());
+    };
+    let sockets = &record.packet_sockets;
+    let at = sockets.binary_search_by_key(&own.socket, |socket| socket.number);
+    let at = at.map_err(|_| Why::Value("no such socket"))?;
+    Ring::check(ring, sockets[at].version, own.reserve).map(drop)
 }
 
 fn record_frames(
@@ -446,8 +514,14 @@ fn enter_net(record: &Record, sockets: &OfNet<'_>) -> Result<(), Why> {
 }
 
 /// Has the interfaces receive what the `sockets` of `record` asked them for. They
-/// are there but down. One that is gone receives nothing any more.
+/// are there but down. One that is gone receives nothing any more. The blocks of
+/// rings that have frames go to their programs after a while, as they do else.
 pub fn go_on(record: &Record, sockets: &Numbered) -> Result<(), Why> {
+    for (_, socket) in sockets {
+        if let Some(ring) = &mut socket.state.lock().ring {
+            ring.go_on(|due| timer::arm(due, socket.clone()));
+        }
+    }
     each_net(record, sockets, |own| {
         for some in own.chunks(links::arrive_together(own.len())) {
             let net = &some[0].1 .1.net;
