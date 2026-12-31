@@ -22,6 +22,7 @@ pub mod identity;
 pub mod idmapped_mounts;
 pub mod ip_bpf;
 pub mod ipc;
+pub mod kept_locks;
 pub mod kernel_log;
 pub mod keys;
 pub mod landlock;
