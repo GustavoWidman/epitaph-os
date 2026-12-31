@@ -16,6 +16,10 @@
 //! owner's entry first and counts second: a fault that saw the old entry and
 //! the old count writes its entry before the count, and what comes with the
 //! count takes it away again.
+//!
+//! The count also tells a CPU whether its TLB is still right. One that enters
+//! the guest while entries go may find some that are about to, so once they
+//! are gone there is another count, and only then is each CPU asked to leave.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
@@ -128,6 +132,7 @@ impl Memory {
         };
         if let Change::Gone(old) | Change::Logged(old) = change {
             self.tables.clear(old.guest..old.guest + old.size);
+            self.tables.changes.fetch_add(1, Ordering::Release);
             // Has them leave the guest, and look at the count before they go
             // back.
             tlb::barrier(Scope::User(&self.owner), Also::Nothing);
@@ -383,18 +388,16 @@ impl Tables {
         // Whoever moves a slot in between clears it, and what a fault writes
         // from here on is what the owner has now.
         let mut from = 0;
-        loop {
-            let next = {
-                let slots = self.slots.lock();
-                let mut guests = slots.guests_of(owner.start, owner.end - owner.start);
-                guests.find(|(guest, _)| *guest >= from)
-            };
-            let Some((guest, size)) = next else {
-                return;
-            };
+        let next = |from| {
+            let slots = self.slots.lock();
+            let mut guests = slots.guests_of(owner.start, owner.end - owner.start);
+            guests.find(|(guest, _)| *guest >= from)
+        };
+        while let Some((guest, size)) = next(from) {
             from = guest + size;
             self.clear(guest..from);
         }
+        self.changes.fetch_add(1, Ordering::Release);
     }
 
     /// Whether the guest used the page at `owner` since the last call.
