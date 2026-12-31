@@ -152,7 +152,7 @@ struct Locks {
     is_busy: bool,
     /// They came into doubt after that was sent.
     is_doubted_since: bool,
-    /// From where on those have yet to be found that are had back, or that
+    /// From where on those have yet to be found that are had back, or else that
     /// stay when others are undone.
     from: u64,
     is_searching: bool,
@@ -344,6 +344,17 @@ impl Locks {
 
     fn begin_search(&mut self, from: u64) {
         (self.from, self.found) = (from, None);
+    }
+
+    /// What is locked has changed, and some of what is behind `start` is to be
+    /// let go. While locks are had back, that comes later: those between the
+    /// last one that is there and `start` are still to come.
+    fn search_anew(&mut self, start: u64) {
+        let from = match self.health {
+            Health::Reclaim => self.from,
+            _ => start,
+        };
+        self.begin_search(from);
     }
 
     fn lose(&mut self) {
@@ -562,7 +573,7 @@ impl Table {
             }
             if let Some(undo) = locks.undo {
                 // It may be locked again.
-                locks.begin_search(undo.start);
+                locks.search_anew(undo.start);
             }
         });
     }
@@ -776,7 +787,7 @@ impl Locks {
         }
         self.undo = Some(between(start, until));
         self.is_searching = false;
-        self.begin_search(start);
+        self.search_anew(start);
     }
 
     /// Returns whether something was found out that the server said before.

@@ -2802,6 +2802,42 @@ fn locks_are_had_back_after_a_restart() {
     machine.check_locks();
 }
 
+/// An owner lets go of one while the client has yet to have them back, which
+/// takes nothing from the others.
+#[test]
+fn locks_before_one_that_was_let_go_are_had_back() {
+    // How many requests get to the server before that.
+    for served in 0..8 {
+        let mut machine = Machine::ready(4);
+        let open = machine.open(1, b'a', share::BOTH);
+        let name = machine.add_owner(open, b'a');
+        for start in [0, 2, 4, 6] {
+            assert_eq!(machine.lock(name, start, start + 1, true), GRANTED);
+        }
+        machine.server.restart();
+        machine.cut();
+        machine.poll();
+        for _ in 0..served {
+            if machine.requests.is_empty() {
+                // It waits for a moment before it connects.
+                machine.now = machine.client.next_time().unwrap();
+                machine.poll();
+            }
+            machine.serve();
+            machine.hear();
+            machine.poll();
+        }
+        machine.unlock(name, 4, 5);
+        machine.pass(machine.now + 10 * SECOND);
+        assert_eq!(
+            machine.server.locked(name, b'a'),
+            Some([2, 0, 2, 0, 0, 0, 2, 0]),
+            "after {served} requests"
+        );
+        machine.check_locks();
+    }
+}
+
 /// Others may have changed the file since.
 #[test]
 fn a_lock_that_was_lost_is_not_taken_again() {
@@ -3316,6 +3352,9 @@ fn a_loss_is_noticed_at_once() {
 /// which.
 #[test]
 fn whatever_happens_both_sides_agree_in_the_end() {
+    // A lock is let go after the server restarted twice, before the client has
+    // its locks back.
+    live_through(1_798_714_499_613);
     try_all(live_through);
 }
 
