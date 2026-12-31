@@ -57,6 +57,24 @@
     ];
   };
 
+  # server::nfs_server restarts it, and Linux's lets nobody open a file for as
+  # long as grace-time says then.
+  services.nfs = {
+    server = {
+      enable = true;
+      createMountPoints = true;
+      exports = "/srv/shared 127.0.0.1(ro,no_subtree_check)";
+    };
+    settings.nfsd = {
+      lease-time = 10;
+      grace-time = 10;
+    };
+  };
+
+  # rpc.mountd ends if it wants its list before exportfs has written the first
+  # one, which the units have it do later.
+  systemd.services.nfs-mountd.preStart = "touch /var/lib/nfs/etab";
+
   services.prometheus = {
     enable = true;
     checkConfig = false;
