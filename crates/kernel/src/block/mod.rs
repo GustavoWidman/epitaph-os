@@ -1157,7 +1157,8 @@ impl<'a> Batch<'a> {
     /// Hands every request to the driver and returns the completion that
     /// signals when all are done. An empty batch is done at once.
     pub fn submit(mut self) -> Arc<Completion> {
-        self.send(None)
+        self.send(None);
+        self.done.clone()
     }
 
     /// Sends a direct transfer and retains its buffer until the disk has
@@ -1165,13 +1166,35 @@ impl<'a> Batch<'a> {
     pub fn submit_buffer(mut self, buffer: Bounce) -> (Arc<Completion>, Submitted) {
         if self.device.disk.loop_device().is_some() {
             let shared = Arc::new(Mutex::new(buffer));
-            (self.send(Some(shared.clone())), Submitted::Shared(shared))
+            self.send(Some(shared.clone()));
+            (self.done.clone(), Submitted::Shared(shared))
         } else {
             (self.submit(), Submitted::Dma(buffer))
         }
     }
 
-    fn send(&mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
+    /// Hands every request to the driver.
+    ///
+    /// This is on the stack once for each mapped disk that a request goes
+    /// through, so what comes before and after the driver is not inlined.
+    fn send(&mut self, buffer: Option<Arc<Mutex<Bounce>>>) {
+        let requests = self.begin();
+        if !requests.is_empty() {
+            match &self.device.disk.driver {
+                Backend::Hardware(driver) => driver.submit(requests),
+                Backend::File(driver) => {
+                    driver.submit(requests, core::mem::take(&mut self.pieces), buffer)
+                }
+                Backend::Mapped(driver) => driver.submit(requests),
+                Backend::Memory(driver) => driver.submit(requests),
+            }
+        }
+        self.finish();
+    }
+
+    /// Counts the requests as sent, and takes them out of the batch.
+    #[inline(never)]
+    fn begin(&mut self) -> Vec<Request> {
         let mut requests = core::mem::take(&mut self.requests);
         let mut read = 0;
         for request in &mut requests {
@@ -1183,19 +1206,14 @@ impl<'a> Batch<'a> {
         if read != 0 && !self.below {
             crate::process::count_disk_read(read * SECTOR_SIZE);
         }
-        if !requests.is_empty() {
-            match &self.device.disk.driver {
-                Backend::Hardware(driver) => driver.submit(requests),
-                Backend::File(driver) => {
-                    driver.submit(requests, core::mem::take(&mut self.pieces), buffer)
-                }
-                Backend::Mapped(driver) => driver.submit(requests),
-                Backend::Memory(driver) => driver.submit(requests),
-            }
-        }
+        requests
+    }
+
+    /// Lets go of the completion once all requests are with the driver.
+    #[inline(never)]
+    fn finish(&mut self) {
         self.submitted = true;
         self.done.complete(true);
-        self.done.clone()
     }
 }
 

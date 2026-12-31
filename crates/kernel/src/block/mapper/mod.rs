@@ -38,8 +38,8 @@ pub use control::Control;
 use table::{Table, Work};
 
 use super::{
-    loop_device::ATTACH, stack, stats::Ticket, Backend, BlockDevice, Disk, Features, Limits, Media,
-    Request, SECTOR_SIZE,
+    loop_device::ATTACH, stack, stats::Ticket, Backend, Batch, BlockDevice, Disk, Features, Limits,
+    Media, Request, SECTOR_SIZE,
 };
 use crate::{
     device::{self, Device, What},
@@ -143,19 +143,52 @@ struct Parent {
     _flight: Arc<Flight>,
 }
 
-impl Parent {
-    /// The next of `requests`, if there is one. The caller ends it once, after
-    /// it has made all of it.
+/// Requests on their way to the devices below.
+struct Sending {
+    requests: vec::IntoIter<Request>,
+    flight: Arc<Flight>,
+    /// The request that is being made into others, and how many of its steps
+    /// are done.
+    parent: Option<Arc<Parent>>,
+    done: u64,
+}
+
+impl Sending {
+    /// The next requests to a device below, which the caller sends.
     #[inline(never)]
-    fn next(requests: &mut vec::IntoIter<Request>, flight: &Arc<Flight>) -> Option<Arc<Parent>> {
-        let (work, done) = requests.next()?.split();
-        Some(Arc::new(Parent {
+    fn next(&mut self) -> Option<Batch<'_>> {
+        loop {
+            let parent = match self.parent.take() {
+                Some(parent) => parent,
+                None => {
+                    self.done = 0;
+                    Parent::new(self.requests.next()?, &self.flight)
+                }
+            };
+            if self.done >= self.flight.table.steps(&parent.work) {
+                parent.end(true);
+                continue;
+            }
+            let parent = self.parent.insert(parent);
+            if let Some(batch) = self.flight.table.step(&mut self.done, parent) {
+                return Some(batch);
+            }
+        }
+    }
+}
+
+impl Parent {
+    /// `request`, which the caller ends once, after it has made all of it.
+    #[inline(never)]
+    fn new(request: Request, flight: &Arc<Flight>) -> Arc<Parent> {
+        let (work, done) = request.split();
+        Arc::new(Parent {
             left: AtomicUsize::new(1),
             failed: AtomicBool::new(false),
             work,
             done,
             _flight: flight.clone(),
-        }))
+        })
     }
 
     /// Has the request wait for one more [`Parent::end`].
@@ -253,12 +286,27 @@ impl Mapped {
     }
 
     /// Sends `requests` on, or keeps them while the disk is suspended.
+    ///
+    /// Sending a batch may come back here for the disk below. So this only
+    /// calls what makes the next batch, which is off the stack by then.
     pub(super) fn submit(self: &Arc<Self>, requests: Vec<Request>) {
+        let Some(mut sending) = self.begin(requests) else {
+            return;
+        };
+        while let Some(batch) = &mut sending.next() {
+            batch.send(None);
+        }
+    }
+
+    /// Counts `requests` as in flight, unless the disk keeps them for later or
+    /// has no table to serve them with.
+    #[inline(never)]
+    fn begin(self: &Arc<Self>, requests: Vec<Request>) -> Option<Sending> {
         let table = {
             let mut flow = self.flow.lock();
             if flow.suspended {
                 flow.waiting.extend(requests);
-                return;
+                return None;
             }
             if flow.table.is_some() {
                 self.inflight.fetch_add(1, Ordering::Relaxed);
@@ -267,24 +315,18 @@ impl Mapped {
         };
         let Some(table) = table else {
             fail(requests);
-            return;
+            return None;
         };
         let flight = Arc::new(Flight {
             table,
             _count: Count(self.clone()),
         });
-        // Sending a batch may come back here for the disk below, so there is
-        // little on the stack while it does.
-        let mut requests = requests.into_iter();
-        while let Some(parent) = Parent::next(&mut requests, &flight) {
-            let mut done = 0;
-            while done < flight.table.steps(&parent.work) {
-                if let Some(batch) = &mut flight.table.step(&mut done, &parent) {
-                    batch.send(None);
-                }
-            }
-            parent.end(true);
-        }
+        Some(Sending {
+            requests: requests.into_iter(),
+            flight,
+            parent: None,
+            done: 0,
+        })
     }
 
     /// Keeps requests back from here on and waits for those in flight. A

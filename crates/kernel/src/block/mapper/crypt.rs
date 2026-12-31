@@ -348,20 +348,8 @@ impl Crypt {
             parent.end(false);
             return (memory.len as u64 / SECTOR, None);
         }
-        let pages = self.pool.take(1, memory.len.div_ceil(PAGE_SIZE));
-        let len = memory.len.min(pages.len() * PAGE_SIZE);
-        let source = Memory { len, ..memory };
-        let writing = Arc::new(Writing {
-            pages,
-            crypt: self.clone(),
-            at,
-            source: source.pieces().collect(),
-            len,
-            pieces: Pieces::new(len.div_ceil(PIECE)),
-            place: Place::new(),
-            fua,
-            parent: parent.clone(),
-        });
+        let writing = self.writing(at, memory, fua, parent);
+        let len = writing.len;
         if len >= SHARED_WRITE && self.shares_writes() {
             let helpers = writing.pieces.count().min(workers::cpus()) - 1;
             workers::ask(&writing, helpers);
@@ -374,8 +362,35 @@ impl Crypt {
         (len as u64 / SECTOR, batch)
     }
 
+    /// As much of a write of `memory` as there are pages for. Off the stack
+    /// before the encryption, which needs a lot of it.
+    #[inline(never)]
+    fn writing(
+        self: &Arc<Self>,
+        at: u64,
+        memory: Memory<'_>,
+        fua: bool,
+        parent: &Arc<Parent>,
+    ) -> Arc<Writing> {
+        let pages = self.pool.take(1, memory.len.div_ceil(PAGE_SIZE));
+        let len = memory.len.min(pages.len() * PAGE_SIZE);
+        let source = Memory { len, ..memory };
+        Arc::new(Writing {
+            pages,
+            crypt: self.clone(),
+            at,
+            source: source.pieces().collect(),
+            len,
+            pieces: Pieces::new(len.div_ceil(PIECE)),
+            place: Place::new(),
+            fua,
+            parent: parent.clone(),
+        })
+    }
+
     /// The requests that write out what `writing` encrypted, if that is all of
     /// it.
+    #[inline(never)]
     fn encrypted(&self, writing: Arc<Writing>) -> Option<Batch<'_>> {
         if writing.parent.has_failed() {
             writing.parent.end(false);
