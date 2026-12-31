@@ -18,7 +18,7 @@ use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, FileOps, OpenFile, OwnedInode};
 
 use super::{
-    between_steps, event,
+    between_steps, event, filter,
     inet::{self, Source},
     link,
     rw::CallVectors,
@@ -810,6 +810,9 @@ fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Resu
     if level != SocketOption::SOL_SOCKET.0 {
         return Err(Errno::EOPNOTSUPP);
     }
+    if let Some(done) = filter::option(name, || socket.filter(), room) {
+        return done;
+    }
     if SocketOption(name) == SocketOption::SO_PEERNAME {
         let mut bytes = [0u8; ADDRESS_ROOM];
         let length = address_bytes(&socket.peer_address()?, &mut bytes);
@@ -880,6 +883,9 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         }
         uaccess::read(value)
     };
+    if filter::set_option(name, value, length, |change| socket.change_filter(change))? {
+        return Ok(0);
+    }
     match SocketOption(name) {
         SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
             if !process::capable(Capability::NetAdmin) =>

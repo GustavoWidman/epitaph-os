@@ -16,6 +16,7 @@ use vfs::{FdTable, FileOps};
 use super::process::{add as add_file, Order};
 use crate::{
     inet::{
+        filter::Attached,
         icmp::RawSocket,
         multicast::{Change, Filter},
         udp::{RecvFlags, UdpSocket},
@@ -80,7 +81,7 @@ pub fn add(files: &FdTable) -> TestResult {
         k,
     });
     let program = Program::for_packets(&program).map_err(|_| "no filter")?;
-    let program = Arc::new(program);
+    let program = Arc::new(Attached::Classic(program));
     let set = receiver.change_filter(&mut |filter| {
         filter.set(Some(program.clone()))?;
         filter.lock(true)

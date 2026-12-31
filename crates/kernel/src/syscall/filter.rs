@@ -1,5 +1,5 @@
 //! Classic BPF programs in the memory of the calling process, and the
-//! socket options that attach them.
+//! socket options that attach these and loaded ones.
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -7,16 +7,22 @@ use abi::Errno;
 use bpf::{Instruction, Program, Refused, MAX_INSTRUCTIONS};
 
 use super::{
+    bpf as loaded,
     inet::{int, read_int},
     net::OptionRoom,
     Result,
 };
-use crate::{inet::filter::Filter, mm::asked, uaccess};
+use crate::{
+    inet::filter::{Attached, Filter},
+    mm::asked,
+    uaccess,
+};
 
 /// To write, and to read the filter that was attached.
 const SO_ATTACH_FILTER: u32 = 26;
 const SO_DETACH_FILTER: u32 = 27;
 const SO_LOCK_FILTER: u32 = 44;
+const SO_ATTACH_BPF: u32 = 50;
 
 /// A `struct sock_fprog`: where a program's instructions are.
 pub struct Listing {
@@ -60,10 +66,13 @@ pub fn option(name: u32, filter: impl FnOnce() -> Filter, room: OptionRoom) -> O
 }
 
 /// Writes the program of `filter`. Here the lengths are in instructions, and
-/// who has no room for any only asks how many there are.
+/// who has no room for any only asks how many there are. `EACCES` for one
+/// that has no such instructions.
 fn tell(filter: &Filter, room: OptionRoom) -> Result {
-    let Some(program) = filter.program() else {
-        return room.write(&[], 0);
+    let program = match filter.program() {
+        Some(Attached::Classic(program)) => program,
+        Some(Attached::Extended(_)) => return Err(Errno::EACCES),
+        None => return room.write(&[], 0),
     };
     let most = room.bytes()?;
     if most == 0 {
@@ -77,6 +86,27 @@ fn tell(filter: &Filter, room: OptionRoom) -> Result {
         program.instructions().map(Instruction::encode),
     )?;
     room.write(bytes.as_flattened(), program.len())
+}
+
+/// `EPERM` if the filter is to stay.
+fn free(filter: &mut Filter) -> Result<()> {
+    match filter.locked() {
+        true => Err(Errno::EPERM),
+        false => Ok(()),
+    }
+}
+
+/// Puts `program` in place of what a socket has, whose filter `change` changes.
+fn put(
+    program: Option<Arc<Attached>>,
+    change: impl Fn(&mut dyn FnMut(&mut Filter) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    // The last one goes when the socket is no longer locked.
+    let mut last = None;
+    change(&mut |filter| {
+        last = filter.set(program.clone())?;
+        Ok(())
+    })
 }
 
 /// Sets the `SOL_SOCKET` option `name` on a socket whose filter `change`
@@ -93,21 +123,26 @@ pub fn set_option(
                 return Err(Errno::EINVAL);
             }
             let listing = Listing::read(value)?;
-            change(&mut |filter| match filter.locked() {
-                true => Err(Errno::EPERM),
-                false => Ok(()),
-            })?;
+            change(&mut free)?;
             let instructions = listing.instructions()?;
             let program = Program::for_packets(&instructions).map_err(|why| match why {
                 Refused::NoRoom => Errno::ENOMEM,
                 _ => Errno::EINVAL,
             })?;
-            let program = Arc::new(program);
-            change(&mut |filter| filter.set(Some(program.clone())))?;
+            put(Some(Arc::new(Attached::Classic(program))), change)?;
+        }
+        SO_ATTACH_BPF => {
+            if length != 4 {
+                return Err(Errno::EINVAL);
+            }
+            let fd = uaccess::read(value)?;
+            change(&mut free)?;
+            let program = Attached::extended(loaded::program(fd)?)?;
+            put(Some(Arc::new(program)), change)?;
         }
         SO_DETACH_FILTER => {
             read_int(value, length)?;
-            change(&mut |filter| filter.set(None))?;
+            put(None, change)?;
         }
         SO_LOCK_FILTER => {
             let locked = read_int(value, length)? != 0;

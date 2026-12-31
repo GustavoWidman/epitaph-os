@@ -484,6 +484,10 @@ fn with_memory(
         with_credentials(cred, &mut mounters, &mut namespaces, record)
     })?;
     autofs::record::leave(&mut record, |pipe| files.number_of(pipe))?;
+    // The sockets were not recorded in the order of these.
+    let key = |socket: &parts::Holder| (socket.kind, socket.number);
+    sort_by_key(&mut record.socket_filters, |own| key(&own.socket));
+    sort_by_key(&mut record.socket_programs, |own| key(&own.socket));
     tcp::record::check(&record)?;
     let pages = (&mut kept, &mut in_swap);
     memory(&spaces, shown, &mut namespaces, &mut record, pages)?;

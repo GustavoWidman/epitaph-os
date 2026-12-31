@@ -36,7 +36,7 @@ use core::{
     ffi::CStr,
     fmt::Write,
     ptr,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -49,7 +49,10 @@ use vfs::{FileOps, Gather, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
     fs::nameless::socket_inode,
-    inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
+    inet::{
+        buffers::{RECEIVE_BUFFER, SEND_BUFFER},
+        filter::Filter,
+    },
     mm::shared_size,
     namespace::{Net, NetNs},
     netdev::{
@@ -475,6 +478,8 @@ struct State {
     /// hear of the next message that is taken.
     shut_out: BTreeMap<u64, Weak<Socket>>,
     settings: Settings,
+    /// What it takes of messages, but not of a stream.
+    filter: Filter,
     /// No more to read: `SHUT_RD`, or the peer's `SHUT_WR` or close.
     read_shut: bool,
     /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
@@ -675,6 +680,8 @@ pub struct Socket {
     /// messages and the peer show it.
     address: Once<Address>,
     state: IrqSpinLock<State>,
+    /// Whether the state has a filter with a program, for senders.
+    is_filtered: AtomicBool,
     /// What the datagrams it sent that nobody has read take of their queues.
     outstanding: Arc<AtomicUsize>,
     head: Arc<Head>,
@@ -821,6 +828,7 @@ impl Socket {
             net,
             domain,
             address: Once::new(),
+            is_filtered: AtomicBool::new(false),
             outstanding: Arc::new(AtomicUsize::new(0)),
             state: IrqSpinLock::new(State {
                 role: Role::Unconnected,
@@ -829,6 +837,7 @@ impl Socket {
                 queued: 0,
                 shut_out: BTreeMap::new(),
                 settings: Settings::default(),
+                filter: Filter::default(),
                 read_shut: false,
                 write_shut: false,
                 peer: None,
@@ -1343,7 +1352,7 @@ impl Socket {
     fn send_message(
         &self,
         to: Option<Arc<Socket>>,
-        data: Bytes,
+        mut data: Bytes,
         ancillary: Ancillary,
         nonblocking: bool,
     ) -> Result<usize, Errno> {
@@ -1373,6 +1382,14 @@ impl Socket {
         let length = data.len();
         if length > limit.saturating_sub(32) {
             return Err(Errno::EMSGSIZE);
+        }
+        if target.is_filtered.load(Ordering::Relaxed) {
+            let keep = target.filter().keep(&data[..]);
+            if keep == 0 {
+                // The sender does not hear of it.
+                return Ok(length);
+            }
+            data.truncate(keep);
         }
         let mut message = Self::message(data, ancillary, self.address());
         let charge = message.cost();
@@ -1648,6 +1665,21 @@ impl Socket {
 
     pub fn settings(&self) -> Settings {
         self.state.lock().settings
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.state.lock().filter.clone()
+    }
+
+    pub fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        let changed = change(&mut state.filter);
+        let is_filtered = state.filter.is_set();
+        self.is_filtered.store(is_filtered, Ordering::Relaxed);
+        changed
     }
 
     pub fn set(&self, change: impl FnOnce(&mut Settings)) {

@@ -126,8 +126,6 @@ swapoff01 swapoff02 swapon01 swapon02 swapon03 swapon04
 statx05 statx09
 # MCAST_JOIN_GROUP on a TCP socket returns EPROTO.
 accept02
-# SO_ATTACH_BPF returns ENOPROTOOPT.
-bpf_prog01 bpf_prog02
 # No hugetlbfs or usable huge page size.
 cachestat03 futex_wake04 memfd_create03 memfd_create04
 # Opening /proc/sys/net/ipv4/conf/lo/tag returns ENOENT.
