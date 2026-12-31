@@ -1,7 +1,7 @@
 //! Brings the devices to rest before the machine goes off, restarts or starts
 //! another kernel. A device that no longer answers must not keep the machine
-//! from that, so all of them together have a limit for each of two steps: the
-//! disks empty their caches, then the drivers stop their hardware.
+//! from that, so there is a limit for each of two steps: the disks empty their
+//! caches, then the drivers stop their hardware.
 //!
 //! A disk that is silent in the first step is not shut down in the second, and
 //! no device that a disk is on is reset then. A hypervisor may finish what a
@@ -31,13 +31,15 @@ use crate::{
 const FLUSH_LIMIT: Duration = Duration::from_secs(30);
 /// How long the drivers have to stop their hardware, unless a disk needs more:
 /// up to 61 seconds for an NVMe controller that says so, and at a power off 5
-/// for each SATA disk of a controller, which has 32 ports at most. With the
-/// flushes a restart takes 91 seconds at the longest and a power off 190.
+/// for each SATA disk of a controller, which has 32 ports at most. All of them
+/// have it together, so with the flushes a restart takes 91 seconds at the
+/// longest and a power off 190. For another kernel each has it alone: a reset
+/// would end all programs, so devices that do stop may take longer together,
+/// and the first that does not ends it.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
-/// A step that takes longer is in the log, with what its disks had to do: few
-/// such ones use up the limit of all.
+/// A step that takes longer is in the log, with what its disks had to do.
 const LONG: Duration = Duration::from_millis(100);
-/// One that takes longer is named if there was not enough time.
+/// One that takes longer is named where the log says what the time went to.
 const SHORT: Duration = Duration::from_millis(10);
 
 type Outcome = Result<(), &'static str>;
@@ -46,23 +48,24 @@ type Outcome = Result<(), &'static str>;
 /// if one may still reach memory.
 ///
 /// For another kernel the devices stop one by one, the last one found first,
-/// and every PCI function is kept from memory, also one that has no driver or
-/// was left on by the firmware. A bridge comes after those behind it, and may
-/// stay as it is: it only passes on what they send. A disk that does not
-/// answer may still write to memory, so then the devices stop as for a restart.
+/// and none after one that fails, as the machine is reset then. Every PCI
+/// function is kept from memory, also one that has no driver or was left on by
+/// the firmware. A bridge comes after those behind it, and may stay as it is:
+/// it only passes on what they send. A disk that does not answer may still
+/// write to memory, so then the devices stop as for a restart.
 pub fn shut_down(how: Shutdown) -> Outcome {
     let Flushed { answered, silent } = block::flush_all(flush_limit());
-    let deadline = time::now() + stop_limit(&answered, how);
     let devices = super::all();
     if how == Shutdown::NextKernel && silent.is_empty() {
         let steps = disk_steps(&answered, how).chain(device_steps(&devices, false, how));
-        let stopped = in_turn(steps, deadline);
+        let stopped = in_turn(steps);
         return stopped.and(keep_from_memory(&devices));
     }
     let how = match how {
         Shutdown::NextKernel => Shutdown::Restart,
         how => how,
     };
+    let deadline = time::now() + stop_limit(&answered, how);
     let steps = disk_steps(&answered, how).chain(device_steps(&devices, !silent.is_empty(), how));
     let stopped = at_once(steps, deadline);
     match silent.is_empty() {
@@ -91,6 +94,8 @@ fn stop_limit(disks: &[Arc<BlockDevice>], how: Shutdown) -> Duration {
 pub(crate) struct Step {
     pub(crate) who: String,
     pub(crate) disks: Vec<Arc<BlockDevice>>,
+    /// How long it has if it is taken [alone](in_turn).
+    pub(crate) limit: Duration,
     pub(crate) work: Box<dyn FnOnce() -> Outcome + Send>,
 }
 
@@ -105,9 +110,11 @@ pub(crate) fn disk_steps(
             driver.shut_down(how);
             Ok(())
         };
+        let disks = alloc::vec![disk.clone()];
         Some(Step {
             who: format!("disk {}", disk.name),
-            disks: alloc::vec![disk.clone()],
+            limit: stop_limit(&disks, how),
+            disks,
             work: Box::new(work),
         })
     })
@@ -136,9 +143,11 @@ fn device_steps(
             return None;
         }
         let (stop, function) = (driver.stop, function.clone());
+        let disks = disks_on(&function, devices);
         Some(Step {
             who: format!("{} {}", driver.name, function.address),
-            disks: disks_on(&function, devices),
+            limit: stop_limit(&disks, how),
+            disks,
             work: Box::new(move || stop_function(stop, &function, how)),
         })
     })
@@ -188,27 +197,27 @@ fn keep_from_memory(devices: &[Arc<Device>]) -> Outcome {
     result
 }
 
-/// Takes one of `steps` after the other. None starts after `deadline`. If that
-/// comes, the log says what the time went to.
-pub(crate) fn in_turn(steps: impl Iterator<Item = Step>, deadline: Instant) -> Outcome {
+/// Takes one of `steps` after the other, each within its own limit, and none
+/// after one that fails. The log says what the time went to then, and also if
+/// all together took longer than [`STOP_LIMIT`]: programs stand still meanwhile.
+pub(crate) fn in_turn(steps: impl Iterator<Item = Step>) -> Outcome {
     let mut spent = Spent::new();
-    let mut result = Ok(());
     for step in steps {
-        if time::now() >= deadline {
-            log!(Error, "Epitaph {}: no time is left to stop it", step.who);
-            spent.tell();
-            return Err("the devices do not stop in time");
-        }
         let begun = time::now();
+        let deadline = begun + step.limit;
         let step = start(step);
         let (who, end) = (step.who.clone(), step.end.clone());
-        result = result.and(step.wait_until(deadline));
+        let stopped = step.wait_until(deadline);
         spent.add(&who, begun, &end);
+        if stopped.is_err() {
+            spent.tell(Level::Error);
+            return stopped;
+        }
     }
-    if time::now() >= deadline {
-        spent.tell();
+    if spent.all() > STOP_LIMIT {
+        spent.tell(Level::Info);
     }
-    result
+    Ok(())
 }
 
 /// What the time went to in which devices stopped one by one.
@@ -248,14 +257,20 @@ impl Spent {
         self.by += &format!("{who} {held} ms ({worked}), ");
     }
 
-    fn tell(&self) {
-        let all = time::now().saturating_duration_since(self.begun);
+    fn all(&self) -> Duration {
+        time::now().saturating_duration_since(self.begun)
+    }
+
+    fn tell(&self, level: Level) {
+        let all = self.all();
         let rest = all.saturating_sub(self.known).as_millis();
         let stolen = stolen().saturating_sub(self.stolen).as_millis();
         let (all, by) = (all.as_millis(), &self.by);
-        log!(
-            Error,
-            "Epitaph devices took {all} ms: {by}all else {rest} ms; the host took {stolen} ms of the CPUs"
+        say(
+            level,
+            format_args!(
+                "Epitaph devices took {all} ms: {by}all else {rest} ms; the host took {stolen} ms of the CPUs"
+            ),
         );
     }
 }
@@ -287,7 +302,9 @@ struct End {
 }
 
 fn start(step: Step) -> Started {
-    let Step { who, disks, work } = step;
+    let Step {
+        who, disks, work, ..
+    } = step;
     let requests = disks.iter().filter_map(|disk| {
         let count: u64 = disk.stats().inflight().iter().sum();
         (count > 0).then(|| format!(", requests of {} under way: {count}", disk.name))
@@ -327,16 +344,7 @@ impl Started {
         };
         if took >= LONG {
             let took = took.as_millis();
-            // Where little of the log is shown, what kept the others from
-            // stopping still is.
-            let level = match time::now() < deadline {
-                true => Level::Info,
-                false => Level::Error,
-            };
-            say(
-                level,
-                format_args!("Epitaph {who}: took {took} ms to stop{under_way}"),
-            );
+            log!(Info, "Epitaph {who}: took {took} ms to stop{under_way}");
         }
         outcome.map_err(|why| {
             log!(Error, "Epitaph {who}: {why}");
