@@ -137,12 +137,16 @@ fn checksummed() -> (Vec<u8>, Vec<usize>) {
 }
 
 /// `image` does not mount for the damage in block `block` of the journal,
-/// and stays as it is.
+/// and stays as it is. A commit block is `Corrupt`, as for jbd2.
 #[track_caller]
 fn assert_refused(image: Vec<u8>, block: usize) {
+    let err = match block {
+        LAST_COMMIT => Error::Corrupt("journal commit block"),
+        _ => Error::Checksum("journal block"),
+    };
     let dev = Mem::new(image.clone());
     let mounted = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).map(drop);
-    assert_eq!(mounted, Err(Error::Checksum("journal block")));
+    assert_eq!(mounted, Err(err));
     assert!(dev.bytes() == image, "the mount changed the image");
     let fs = Filesystem::open(dev, Options { read_only: true }).unwrap();
     assert_eq!(fs.damaged_journal_block(), Ok(Some(block as u32)));

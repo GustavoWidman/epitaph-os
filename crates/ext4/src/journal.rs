@@ -312,6 +312,8 @@ struct Found {
 enum Refusal {
     /// This log block of a committed transaction has a wrong checksum.
     Damaged(u32),
+    /// The commit block does, which jbd2 has another error for.
+    DamagedCommit(u32),
     Failed(Error),
 }
 
@@ -325,6 +327,7 @@ impl Refusal {
     fn error(self) -> Error {
         match self {
             Self::Damaged(_) => Error::Checksum("journal block"),
+            Self::DamagedCommit(_) => Error::Corrupt("journal commit block"),
             Self::Failed(err) => err,
         }
     }
@@ -536,7 +539,10 @@ impl<S: BlockSource> Filesystem<S> {
                         if time < last_time || damaged.is_none() && is_async {
                             break;
                         }
-                        return Err(Refusal::Damaged(damaged.unwrap_or(block)));
+                        return Err(match damaged {
+                            Some(block) => Refusal::Damaged(block),
+                            None => Refusal::DamagedCommit(block),
+                        });
                     }
                     last_time = time;
                     for target in current_revokes.drain(..) {
@@ -649,14 +655,14 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// The block of the journal whose wrong checksum has
-    /// [`Filesystem::mount`] fail with `Checksum`, if that is why, counted
-    /// from the start of the journal.
+    /// [`Filesystem::mount`] fail with `Checksum`, or with `Corrupt` for a
+    /// commit block, if that is why, counted from the start of the journal.
     pub fn damaged_journal_block(&self) -> Result<Option<u32>, Error> {
         let Some(journal) = self.open_journal()? else {
             return Ok(None);
         };
         match self.read_log(&journal) {
-            Err(Refusal::Damaged(block)) => Ok(Some(block)),
+            Err(Refusal::Damaged(block) | Refusal::DamagedCommit(block)) => Ok(Some(block)),
             Err(Refusal::Failed(err)) => Err(err),
             Ok(_) => Ok(None),
         }

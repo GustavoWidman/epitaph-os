@@ -2527,7 +2527,7 @@ fn mount_to_write(
 /// not in the frame of the caller.
 #[inline(never)]
 fn tell_damage(device: &Arc<BlockDevice>, err: Error) -> Errno {
-    let damaged = matches!(err, Error::Checksum(_))
+    let damaged = matches!(err, Error::Checksum(_) | Error::Corrupt(_))
         .then(|| Filesystem::open(source_of(device), Options { read_only: true }).ok())
         .flatten()
         .and_then(|fs| fs.damaged_journal_block().ok().flatten());
