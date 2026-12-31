@@ -10,4 +10,11 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod control;
+pub mod cpuid;
 pub mod slots;
+
+/// A guest or its owner asked for what it may not have: `#GP` for the one,
+/// `EINVAL` for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
