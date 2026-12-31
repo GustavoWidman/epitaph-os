@@ -18,14 +18,8 @@ use nfsd::{
 };
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result};
 
-use crate::{
-    fs::served::WRITABLE,
-    poll::Head,
-    random,
-    sched::WaitQueue,
-    sync::Mutex,
-    time::{self, Instant},
-};
+use super::patience::Patience;
+use crate::{fs::served::WRITABLE, poll::Head, random, sched::WaitQueue, sync::Mutex, time};
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 /// How long somebody still counts as there who had the channel open. It may
@@ -112,10 +106,15 @@ impl<T: Topic> Channel<T> {
     }
 
     /// Looks something up for a client at `from`, and asks the program if it is
-    /// not known. The client is told to come again if there is no answer by
-    /// `until`, and finds it then. `None` if there is no such thing, or nobody
-    /// who could be asked.
-    pub fn look_up(&self, key: &T::Key, from: Place, until: Instant) -> Outcome<Option<T::Value>> {
+    /// not known. The client is told to come again if there is no answer before
+    /// the end of its `patience`, and finds it then. `None` if there is no such
+    /// thing, or nobody who could be asked.
+    pub fn look_up(
+        &self,
+        key: &T::Key,
+        from: Place,
+        patience: &Patience,
+    ) -> Outcome<Option<T::Value>> {
         if !self.had_listener() {
             return Ok(None);
         }
@@ -127,8 +126,11 @@ impl<T: Topic> Channel<T> {
                 Found::Asked if !self.has_listener() => return Ok(None),
                 Found::Asked => {}
             }
+            let _seat = patience.sit()?;
             let is_news = || (self.told.load(Ordering::Acquire) != told).then_some(());
-            let news = self.waits.wait_until_deadline(Some(until), is_news);
+            let news = self
+                .waits
+                .wait_until_deadline(Some(patience.until), is_news);
             news.ok_or(Status::DELAY)?;
         }
     }

@@ -14,8 +14,11 @@ use nfsd::{
 };
 use vfs::{FileType, Path, Result};
 
-use super::channel::{errno, Channel, Files, Topic};
-use crate::{fs::vfs, log, syscall::with_caller, time::Instant};
+use super::{
+    channel::{errno, Channel, Files, Topic},
+    patience::Patience,
+};
+use crate::{fs::vfs, log, syscall::with_caller};
 
 /// The filesystems that can be exported: their files have handles that hold.
 const EXPORTABLE: [&str; 3] = ["cairn", "ext4", "tmpfs"];
@@ -288,8 +291,7 @@ pub struct Caches {
 pub struct Asker {
     pub place: Place,
     pub domain: Arc<Domain>,
-    /// When there has to be an answer.
-    pub until: Instant,
+    pub patience: Patience,
 }
 
 impl Caches {
@@ -318,19 +320,19 @@ impl Caches {
     }
 
     /// The clients that somebody at `address` belongs to. `None` if to none.
-    pub fn domain(&self, address: &Address, until: Instant) -> Outcome<Option<Arc<Domain>>> {
-        self.domains.look_up(address, address.place(), until)
+    pub fn domain(&self, address: &Address, patience: &Patience) -> Outcome<Option<Arc<Domain>>> {
+        self.domains.look_up(address, address.place(), patience)
     }
 
     /// The groups of a user, if the program knows them better than the client.
-    pub fn groups(&self, uid: u32, from: Place, until: Instant) -> Outcome<Option<Arc<[u32]>>> {
-        self.groups.look_up(&uid, from, until)
+    pub fn groups(&self, uid: u32, asker: &Asker) -> Outcome<Option<Arc<[u32]>>> {
+        self.groups.look_up(&uid, asker.place, &asker.patience)
     }
 
     /// How exactly this file is exported to somebody. `None` if it is not.
     pub fn export(&self, asker: &Asker, path: &Path) -> Outcome<Option<Arc<Exported>>> {
         let key = ExportKey::new(&asker.domain, path)?;
-        self.exports.look_up(&key, asker.place, asker.until)
+        self.exports.look_up(&key, asker.place, &asker.patience)
     }
 
     /// The export with this name in handles.
@@ -339,7 +341,7 @@ impl Caches {
             domain: Domain::clone(&asker.domain),
             fsid: *name,
         };
-        match self.paths.look_up(&key, asker.place, asker.until)? {
+        match self.paths.look_up(&key, asker.place, &asker.patience)? {
             Some(path) => self.export(asker, &path),
             None => Ok(None),
         }

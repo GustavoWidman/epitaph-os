@@ -34,6 +34,7 @@ use super::{
     connection::{prepare, Arrived, Connection, Row},
     files::Files,
     losses::Losses,
+    patience::{Patience, Seats},
     traffic::{Bell, Load, Traffic},
     Nfsd,
 };
@@ -116,6 +117,7 @@ pub struct Server {
     pub traffic: Arc<Traffic>,
     listeners: Mutex<Vec<Arc<Listener>>>,
     keeper: Arc<Bell>,
+    seats: Arc<Seats>,
     /// How many workers there are, and how many there should be.
     running: AtomicUsize,
     wanted: AtomicUsize,
@@ -160,6 +162,7 @@ impl Server {
             traffic: Arc::new(Traffic::new(limits.traffic, keeper.clone())),
             listeners: Mutex::new(listeners),
             keeper,
+            seats: Arc::default(),
             running: AtomicUsize::new(0),
             wanted: AtomicUsize::new(0),
             threads: AtomicUsize::new(0),
@@ -230,6 +233,7 @@ impl Server {
     /// Has it have as many workers.
     pub fn resize(self: &Arc<Self>, workers: usize) -> Result<()> {
         self.wanted.store(workers, Ordering::Release);
+        self.seats.resize(workers);
         self.row.workers.wake_all();
         while self.running.load(Ordering::Acquire) < workers {
             self.running.fetch_add(1, Ordering::AcqRel);
@@ -388,8 +392,8 @@ impl Server {
         id: ConnectionId,
         call: Call<'_>,
     ) -> Option<Vec<buffer::Bytes>> {
-        let until = time::now() + PATIENCE;
-        let files = Files::new(self, connection, call.caller, until);
+        let patience = Patience::new(time::now() + PATIENCE, &self.seats);
+        let files = Files::new(self, connection, call.caller, patience);
         if files.is_unknown() {
             let refusal = Refusal::Auth(denied::BAD_CREDENTIAL);
             return answer::short(call.xid, Some(refusal)).ok();

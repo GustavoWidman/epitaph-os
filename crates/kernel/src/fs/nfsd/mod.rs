@@ -22,6 +22,7 @@ mod files;
 mod identity;
 mod losses;
 pub(super) mod nodes;
+mod patience;
 pub mod rpc;
 mod server;
 mod traffic;

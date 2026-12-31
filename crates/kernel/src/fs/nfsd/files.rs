@@ -29,10 +29,11 @@ use super::{
     caches::{Asker, Exported},
     connection::Connection,
     identity,
+    patience::Patience,
     server::{now, random, Server},
     traffic::Load,
 };
-use crate::{fs::vfs, locks::clients, time::Instant};
+use crate::{fs::vfs, locks::clients};
 
 /// Bytes of a file that are read at a time.
 const PIECE: usize = 64 << 10;
@@ -122,7 +123,6 @@ pub struct Files<'a> {
     pub server: &'a Server,
     connection: &'a Connection,
     caller: Option<Caller>,
-    until: Instant,
     asker: Outcome<Option<Asker>>,
     /// The last one that was needed. Most requests stay in one export.
     identity: RefCell<Option<Identity>>,
@@ -135,20 +135,19 @@ impl Files<'_> {
         server: &'a Server,
         connection: &'a Connection,
         caller: Option<Caller>,
-        until: Instant,
+        patience: Patience,
     ) -> Files<'a> {
-        let domain = server.nfsd.caches.domain(&connection.address, until);
+        let domain = server.nfsd.caches.domain(&connection.address, &patience);
         let place = connection.address.place();
         Files {
             server,
             connection,
             caller,
-            until,
             asker: domain.map(|domain| {
                 domain.map(|domain| Asker {
                     place,
                     domain,
-                    until,
+                    patience,
                 })
             }),
             identity: RefCell::new(None),
@@ -208,8 +207,8 @@ impl Files<'_> {
         let caller = self.caller.as_ref();
         let known = match caller.filter(|_| flags & flag::SQUASHES_ALL == 0) {
             Some(caller) => {
-                let (caches, place) = (&self.server.nfsd.caches, self.asker()?.place);
-                caches.groups(caller.uid, place, self.until)?
+                let caches = &self.server.nfsd.caches;
+                caches.groups(caller.uid, self.asker()?)?
             }
             None => None,
         };
