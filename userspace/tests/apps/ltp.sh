@@ -230,8 +230,6 @@ fanotify25
 madvise07
 # A locked hole of a file takes no page, so it counts as nonresident.
 mincore04
-# perf_event_open is unavailable.
-perf_event_open01
 # SCHED_DEADLINE returns EINVAL.
 sched_getattr01 sched_setattr01
 # userfaultfd returns ENOSYS.
