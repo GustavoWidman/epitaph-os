@@ -5,7 +5,7 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     array,
-    fmt::Write,
+    fmt::{self, Write},
     ops::RangeInclusive,
     sync::atomic::{AtomicI32, AtomicU32, Ordering},
 };
@@ -13,7 +13,7 @@ use core::{
 use ::cgroup::memory::Kind;
 use ::swap::Swappiness;
 use abi::Timespec;
-use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
+use cred::{Capability, Cred, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
 use vfs::notify::{GROUP_LIMITS, LIMITS};
 
@@ -26,7 +26,7 @@ use super::{
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
-    aio, block,
+    aio, block, calls,
     cgroup::{self, memory},
     epoll, fatal,
     fs::{
@@ -80,13 +80,14 @@ pub(super) static ROOT: Table = Table {
             Entry::Lines(|out| keys::ALL.users(&process::user_ns(), out)),
         ),
         ("interrupts", Entry::Lines(crate::irq::count::interrupts)),
+        ("kallsyms", Entry::Long(kallsyms)),
         ("keys", Entry::Lines(keys::table)),
         (
             "kmsg",
             Entry::Own(syslog::check_opener, || Arc::new(syslog::File)),
         ),
         ("loadavg", Entry::File(loadavg)),
-        ("locks", Entry::Long(locks::table)),
+        ("locks", Entry::Long(|_, piece| locks::table(piece))),
         ("meminfo", Entry::Lines(meminfo)),
         ("partitions", Entry::Lines(partitions)),
         ("pressure", Entry::Dir(&PRESSURE)),
@@ -139,9 +140,9 @@ pub(super) static SYS: Table = Table {
 static SYSVIPC: Table = Table {
     id: 15,
     entries: &[
-        ("msg", Entry::Long(ipc::msg)),
-        ("sem", Entry::Long(ipc::sem)),
-        ("shm", Entry::Long(ipc::shm)),
+        ("msg", Entry::Long(|_, piece| ipc::msg(piece))),
+        ("sem", Entry::Long(|_, piece| ipc::sem(piece))),
+        ("shm", Entry::Long(|_, piece| ipc::shm(piece))),
     ],
 };
 
@@ -902,14 +903,49 @@ static SYS_FS_MQUEUE: Table = Table {
     ],
 };
 
-/// Who sees addresses of the kernel's. `/proc/<pid>/stack`, the only file that
-/// has any, is for `CAP_SYS_ADMIN` alone, so that only 2, nobody, changes
-/// something.
+/// Who sees addresses of the kernel's: with 2 nobody, with 1 who has
+/// `CAP_SYSLOG`, and with 0 also who may watch what the kernel does.
 static KPTR_RESTRICT: AtomicU32 = AtomicU32::new(0);
 
 /// Whether files show 0 for each address of the kernel's.
 pub(super) fn hides_addresses() -> bool {
     KPTR_RESTRICT.load(Ordering::Relaxed) == 2
+}
+
+/// `/proc/kallsyms`: the kernel's functions, by their addresses if `opener` may
+/// know them, and around them the names by which programs find where its code
+/// starts and ends.
+fn kallsyms(opener: &Cred, piece: &mut Piece) {
+    let is_shown = match KPTR_RESTRICT.load(Ordering::Relaxed) {
+        0 => opener.capable(Capability::Syslog) || perf::PARANOID.load(Ordering::Relaxed) <= 1,
+        1 => opener.capable(Capability::Syslog),
+        _ => false,
+    };
+    let line = |lines: &mut Lines, address: u64, name: fmt::Arguments<'_>| {
+        let address = if is_shown { address } else { 0 };
+        lines.push(&format!("{address:016x} T {name}\n"));
+    };
+    let text = calls::text();
+    let first = piece.from() as usize;
+    if piece.takes(0) {
+        for name in ["_text", "_stext"] {
+            line(&mut piece.lines, text.base, format_args!("{name}"));
+        }
+    }
+    let functions = calls::names().into_iter();
+    let functions = functions.flat_map(|names| names.from(first.saturating_sub(1)));
+    for (number, function) in (first.max(1) as u64..).zip(functions) {
+        if !piece.takes(number) {
+            return;
+        }
+        let name = format_args!("{}", function.name);
+        line(&mut piece.lines, function.address, name);
+    }
+    // Behind them all, whatever number the last one has.
+    if piece.takes(u64::from(u32::MAX)) {
+        let end = text.base + text.bytes.len() as u64;
+        line(&mut piece.lines, end, format_args!("_etext"));
+    }
 }
 
 static SYS_KERNEL: Table = Table {
