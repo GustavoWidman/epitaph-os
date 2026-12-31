@@ -264,14 +264,18 @@ fn run(program: &str, args: &[&str], paths: &[impl AsRef<Path>]) -> Result<Vec<u
 
 /// Fetches `paths` into the local store, naming them `what` in an error.
 /// Nothing is built: `--max-jobs 0` makes a path missing from the binary
-/// cache an error.
+/// cache an error. A second try goes on where the first one ended, as a cache
+/// may let a connection run into its time limit.
 pub(crate) fn realize(paths: &[String], what: &str) -> Result<(), String> {
-    run_command(
-        Command::new("nix")
-            .args(["build", "--max-jobs", "0", "--no-link"])
-            .args(paths),
-        &format!("fetch {what}"),
-    )
+    let fetch = || {
+        run_command(
+            Command::new("nix")
+                .args(["build", "--max-jobs", "0", "--no-link"])
+                .args(paths),
+            &format!("fetch {what}"),
+        )
+    };
+    fetch().or_else(|_| fetch())
 }
 
 #[cfg(test)]
