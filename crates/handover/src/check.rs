@@ -272,7 +272,8 @@ impl Record {
             && self.socket_attributes.is_empty()
             && self.further_options.is_empty()
             && self.frame_marks.is_empty()
-            && self.packet_filter.is_empty();
+            && self.packet_filter.is_empty()
+            && self.legacy_tables.is_empty();
         if !has_none {
             return Err(Why::Value("something of a program").of("record"));
         }
