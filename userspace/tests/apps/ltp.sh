@@ -182,6 +182,8 @@ sysctl04 sysfs01 sysfs02 sysfs03 sysfs04 sysfs05 ustat01 ustat02
 # No supported filesystem or mount option.
 file_attr02 file_attr03 getxattr04 ioctl08 ioctl_ficlone01 ioctl_ficlone03
 ioctl_ficlonerange01 ioctl_ficlonerange02 openat04
+# LTP finds no ext2, which it needs.
+fanotify23
 # No swap.
 madvise06 madvise09 process_madvise01
 # Time namespace offset out of range, which depends on the uptime.
@@ -202,8 +204,6 @@ fanotify20
 # Epitaph on aarch64.
 # No /proc/kpageflags.
 msync04
-# The cache pressure sysctl is missing.
-fanotify10 fanotify23
 # swapon refuses loop disks and files on them.
 swapoff01 swapoff02 swapon01 swapon02 swapon03 swapon04
 # Epitaph refuses the ext4 features these enable.
