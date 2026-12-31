@@ -13,13 +13,14 @@
 mod clients;
 mod opens;
 mod sessions;
+mod shared;
 
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use self::{clients::Client, opens::Open, sessions::Session};
+use self::{clients::Client, opens::Open, sessions::Session, shared::Shared};
 pub use self::{
-    clients::{About, ClientKey, NewClient, Peer, Who},
+    clients::{About, ClientKey, NewClient, Peer, Who, EXPIRED},
     opens::{is_special, AboutOpen, CLOSED},
     sessions::{OpenedSession, Shape, Started, Ticket},
 };
@@ -47,8 +48,9 @@ pub struct State<F> {
     opens: Table<Open<F>>,
     /// Opens by client, owner and file.
     owners: Index,
-    /// Opens by file.
-    files: Index,
+    shared: Table<Shared>,
+    /// Those by handle.
+    handles: Index,
     /// The first of the opens that are gone and whose files the caller has not
     /// taken yet.
     gone: Option<u32>,
@@ -73,7 +75,8 @@ impl<F: Clone> State<F> {
             sessions: Table::new(),
             opens: Table::new(),
             owners: Index::new(),
-            files: Index::new(),
+            shared: Table::new(),
+            handles: Index::new(),
             gone: None,
             used: 0,
         }

@@ -45,6 +45,9 @@ impl ClientKey {
     }
 }
 
+/// Clients that [`State::expire`] forgets at once.
+pub const EXPIRED: usize = 64;
+
 #[derive(Debug)]
 pub(super) struct Client {
     key: ClientKey,
@@ -56,7 +59,8 @@ pub(super) struct Client {
     pub(super) renewed: u64,
     /// Its requests that are being carried out.
     pub(super) busy: u32,
-    pub(super) sessions: usize,
+    /// Places of its sessions.
+    pub(super) sessions: Vec<u32>,
     pub(super) opens: u32,
     /// It has said that it takes nothing back from before a restart.
     has_reclaimed: bool,
@@ -106,7 +110,7 @@ impl Client {
     }
 
     fn has_state(&self) -> bool {
-        self.sessions > 0 || self.opens > 0
+        !self.sessions.is_empty() || self.opens > 0
     }
 }
 
@@ -212,7 +216,9 @@ impl<F: Clone> State<F> {
         self.make_room_for_stranger(peer)?;
         let hash = self.secret.hash(&name.as_slice());
         self.names.reserve()?;
-        let bytes = bytes_of::<Client>(1).saturating_add(name.len());
+        let bytes = bytes_of::<Client>(1)
+            .saturating_add(bytes_of::<u32>(limits::SESSIONS))
+            .saturating_add(name.len());
         let client = Client {
             key: ClientKey { place: 0, random },
             name,
@@ -221,7 +227,7 @@ impl<F: Clone> State<F> {
             is_confirmed: false,
             renewed: now,
             busy: 0,
-            sessions: 0,
+            sessions: with_room(limits::SESSIONS)?,
             opens: 0,
             has_reclaimed: false,
             creation: random,
@@ -380,19 +386,22 @@ impl<F: Clone> State<F> {
     }
 
     /// Forgets clients that have been silent for a lease and have nothing open.
-    /// Those that do keep it until somebody wants it.
-    pub fn expire(&mut self, now: u64) {
+    /// Those that do keep it until somebody wants it. Returns whether there may
+    /// be more: only [`EXPIRED`] go at once, so that others get at the state in
+    /// between.
+    pub fn expire(&mut self, now: u64) -> bool {
         let mut from = 0;
-        loop {
+        for _ in 0..EXPIRED {
             let gone = self.clients.iter_from(from).find(|(_, client)| {
                 client.opens == 0 && client.busy == 0 && self.has_lapsed(now, client)
             });
             let Some(key) = gone.map(|(_, client)| client.key) else {
-                return;
+                return false;
             };
             self.drop_client(key);
             from = key.place;
         }
+        true
     }
 
     pub fn clients(&self, now: u64) -> impl Iterator<Item = About<'_>> {

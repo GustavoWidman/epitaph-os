@@ -8,11 +8,15 @@ use nfs::{
     ops::share,
 };
 
-use super::{bytes_of, clients::ClientKey, State};
+use super::{bytes_of, clients::ClientKey, shared::Link, State};
 use crate::{limits, table::copied, Outcome, Status};
 
 /// What a file takes that is open, besides what is known of it here.
 const FILE: usize = 1024;
+
+/// Clients whose lease is over that go at once for one that wants what they
+/// have. If there are more, it has to ask again.
+const DROPPED: usize = 8;
 
 /// After a CLOSE there is no state, and nothing may use this one.
 pub const CLOSED: StateId = StateId {
@@ -35,19 +39,20 @@ pub(super) struct Open<F> {
     handle: Handle,
     pub(super) file: F,
     /// See [`share`].
-    access: u32,
+    pub(super) access: u32,
     /// What others may not do.
-    deny: u32,
+    pub(super) deny: u32,
+    pub(super) link: Link,
     sequence: u32,
     pub(super) next_gone: Option<u32>,
 }
 
 /// What there is to say of an open.
 #[derive(Clone, Copy, Debug)]
-pub struct AboutOpen<'a> {
+pub struct AboutOpen<'a, F> {
     pub state: StateId,
     pub owner: &'a [u8],
-    pub handle: &'a Handle,
+    pub file: &'a F,
     pub access: u32,
     pub deny: u32,
 }
@@ -102,13 +107,6 @@ impl<F: Clone> State<F> {
         }
     }
 
-    fn opens_of_file<'a>(&'a self, handle: &'a Handle) -> impl Iterator<Item = &'a Open<F>> {
-        let places = self.files.find(self.secret.hash(handle));
-        places
-            .filter_map(|place| self.opens.get(place))
-            .filter(move |open| open.handle == *handle)
-    }
-
     fn owner_hash(&self, client: ClientKey, owner: &[u8], handle: &Handle) -> u64 {
         self.secret.hash(&(client, owner, handle))
     }
@@ -123,24 +121,19 @@ impl<F: Clone> State<F> {
     }
 
     /// Whether nobody denies this `access` to a file, and nobody has what is to
-    /// be denied, besides the open at `except`. A client whose lease is over
-    /// has to go if it is in the way.
+    /// be denied, besides the open at `own`. A client whose lease is over has
+    /// to go if it is in the way.
     fn check_share(
         &mut self,
         now: u64,
         handle: &Handle,
         access: u32,
         deny: u32,
-        except: Option<(ClientKey, &[u8])>,
+        own: Option<u32>,
     ) -> Outcome<()> {
-        loop {
-            let conflict = self.opens_of_file(handle).find(|open| {
-                let is_own = except.is_some_and(|(client, owner)| {
-                    open.client == Some(client) && open.owner == owner
-                });
-                !is_own && (open.deny & access != 0 || open.access & deny != 0)
-            });
-            let Some(open) = conflict else {
+        for _ in 0..DROPPED {
+            let against = self.find_against(handle, access, deny, own);
+            let Some(open) = against.and_then(|place| self.opens.get(place)) else {
                 return Ok(());
             };
             let holder = open.client.and_then(|key| Some((key, self.client(key)?)));
@@ -151,6 +144,7 @@ impl<F: Clone> State<F> {
                 _ => return Err(Status::SHARE_DENIED),
             }
         }
+        Err(Status::DELAY)
     }
 
     /// Gives a client an open of a file (OPEN), or adds to the one that the
@@ -168,13 +162,16 @@ impl<F: Clone> State<F> {
         file: F,
     ) -> Outcome<StateId> {
         self.check_reclaimed(client)?;
-        self.check_share(now, handle, access, deny, Some((client, owner)))?;
-        if let Some(place) = self.find_owner(client, owner, handle) {
+        let own = self.find_owner(client, owner, handle);
+        self.check_share(now, handle, access, deny, own)?;
+        if let Some(place) = own {
+            let file = self.unlink(place);
             let open = self.opens.get_mut(place).ok_or(Status::SERVERFAULT)?;
             open.access |= access;
             open.deny |= deny;
             open.sequence = open.sequence.wrapping_add(1).max(1);
             let (serial, sequence) = (open.serial, open.sequence);
+            self.link(place, file);
             return Ok(self.state_id(place, serial, sequence));
         }
         let count = self.client(client).ok_or(Status::STALE_CLIENTID)?.opens;
@@ -199,23 +196,26 @@ impl<F: Clone> State<F> {
         deny: u32,
         file: F,
     ) -> Outcome<StateId> {
+        let name = copied(owner)?;
         self.owners.reserve()?;
-        self.files.reserve()?;
+        self.opens.reserve()?;
+        let shared = self.share(handle)?;
         let serial = self.next_serial();
         let place = self.opens.insert(Open {
             serial,
             client: Some(client),
-            owner: copied(owner)?,
+            owner: name,
             handle: *handle,
             file,
             access,
             deny,
+            link: Link::default(),
             sequence: 1,
             next_gone: None,
         })?;
         self.owners
             .insert(self.owner_hash(client, owner, handle), place)?;
-        self.files.insert(self.secret.hash(handle), place)?;
+        self.link(place, shared);
         if let Some(one) = self.client_mut(client) {
             one.opens = one.opens.saturating_add(1);
         }
@@ -244,7 +244,10 @@ impl<F: Clone> State<F> {
     /// Whether somebody without an open may do this to a file.
     pub fn check_unopened(&mut self, now: u64, handle: &Handle, access: u32) -> Outcome<()> {
         let checked = self.check_share(now, handle, access & share::BOTH, 0, None);
-        checked.map_err(|_| Status::LOCKED)
+        checked.map_err(|status| match status {
+            Status::SHARE_DENIED => Status::LOCKED,
+            status => status,
+        })
     }
 
     /// Ends an open (CLOSE).
@@ -272,7 +275,8 @@ impl<F: Clone> State<F> {
         let (owner, handle) = (core::mem::take(&mut open.owner), open.handle);
         let hash = self.owner_hash(client, &owner, &handle);
         self.owners.remove(hash, place);
-        self.files.remove(self.secret.hash(&handle), place);
+        let shared = self.unlink(place);
+        self.unshare(shared);
         if let Some(one) = self.client_mut(client) {
             one.opens = one.opens.saturating_sub(1);
         }
@@ -307,13 +311,13 @@ impl<F: Clone> State<F> {
     }
 
     /// The opens of a client.
-    pub fn opens(&self, client: ClientKey) -> impl Iterator<Item = AboutOpen<'_>> {
+    pub fn opens(&self, client: ClientKey) -> impl Iterator<Item = AboutOpen<'_, F>> {
         let opens = self.opens.iter();
         let own = opens.filter(move |(_, open)| open.client == Some(client));
         own.map(|(place, open)| AboutOpen {
             state: self.state_id(place, open.serial, open.sequence),
             owner: &open.owner,
-            handle: &open.handle,
+            file: &open.file,
             access: open.access,
             deny: open.deny,
         })

@@ -171,7 +171,7 @@ impl<F: Clone> State<F> {
         self.confirm(now, key)?;
         let client = self.client_mut(key).ok_or(Status::STALE_CLIENTID)?;
         client.renewed = now;
-        if client.sessions >= limits::SESSIONS {
+        if client.sessions.len() >= limits::SESSIONS {
             self.drop_idlest_session(key)?;
         }
         fore.slots = self.take_slots(now, key, &fore)?;
@@ -229,7 +229,7 @@ impl<F: Clone> State<F> {
             session.id = id;
         }
         if let Some(client) = self.client_mut(key) {
-            client.sessions = client.sessions.saturating_add(1);
+            client.sessions.push(place);
         }
         let mut back = new.back;
         back.slots = back.slots.min(BACK_SLOTS);
@@ -244,7 +244,9 @@ impl<F: Clone> State<F> {
 
     /// Has the session go that a client has not used for the longest time.
     fn drop_idlest_session(&mut self, key: ClientKey) -> Outcome<()> {
-        let sessions = self.sessions.iter().filter(|(_, one)| one.client == key);
+        let client = self.client(key).ok_or(Status::STALE_CLIENTID)?;
+        let places = client.sessions.iter();
+        let sessions = places.filter_map(|&place| Some((place, self.sessions.get(place)?)));
         let idle = sessions.filter(|(_, one)| !one.slots.iter().any(|slot| slot.is_busy));
         let idlest = idle.min_by_key(|(_, one)| one.used);
         let place = idlest.map(|(place, _)| place).ok_or(Status::DELAY)?;
@@ -260,19 +262,12 @@ impl<F: Clone> State<F> {
         let bytes = kept.fold(session.bytes, usize::saturating_add);
         self.give(session.client.place, bytes);
         if let Some(client) = self.client_mut(session.client) {
-            client.sessions = client.sessions.saturating_sub(1);
+            client.sessions.retain(|&one| one != place);
         }
     }
 
     pub(super) fn drop_sessions_of(&mut self, key: ClientKey) {
-        while self.client(key).is_some_and(|client| client.sessions > 0) {
-            let own = self
-                .sessions
-                .iter()
-                .find(|(_, session)| session.client == key);
-            let Some(place) = own.map(|(place, _)| place) else {
-                return;
-            };
+        while let Some(&place) = self.client(key).and_then(|client| client.sessions.last()) {
             self.drop_session(place);
         }
     }
@@ -450,17 +445,11 @@ impl<F: Clone> State<F> {
         Some((session.program, bound.map(|bound| bound.id)))
     }
 
-    /// A connection is gone.
+    /// A connection is gone that belonged to a session.
     pub fn disconnected(&mut self, connection: ConnectionId) {
         for (_, session) in self.sessions.iter_mut() {
             session.connections.retain(|bound| bound.id != connection);
         }
-    }
-
-    /// Whether a connection is that of a client with a session.
-    pub fn is_bound(&self, connection: ConnectionId) -> bool {
-        let mut bound = self.sessions.iter().flat_map(|(_, one)| &one.connections);
-        bound.any(|bound| bound.id == connection)
     }
 }
 

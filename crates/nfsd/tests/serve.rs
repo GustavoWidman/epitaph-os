@@ -2,18 +2,24 @@
 
 mod common;
 
+use buffer::Bytes;
 use common::{
-    answer, body, by_hand, connection, limits, results, Client, Files, Noise, CHANNEL, ROOT, SECOND,
+    answer, body, by_hand, connection, limits, results, Client, Files, Noise, CHANNEL, IDENTITY,
+    ROOT, SECOND,
 };
 use nfs::{
     attr::{Attribute, Attributes, Bitmap, Filesystem, Kind, Owner},
     handle::{Handle, StateId},
-    ops::{Channel, Claim, Listing, Open, Operation},
+    ops::{Channel, Claim, Compound, Listing, Open, Operation, Request},
     rpc::{self, Credential, Message, Refusal, Target},
     status::Status,
     xdr::{Reader, Writer},
 };
-use nfsd::limits::Limits;
+use nfsd::{
+    call::{self, Record},
+    limits::Limits,
+    serve::serve,
+};
 
 fn tree() -> Files {
     let files = Files::new(limits());
@@ -973,17 +979,50 @@ fn answers_are_no_longer_than_they_may_be() {
     assert_eq!(status, Status::REP_TOO_BIG_TO_CACHE);
 }
 
-/// Two connections of one client, which has a session on each.
+/// Two connections of one session.
 #[test]
 fn a_connection_ends_and_the_session_goes_on() {
     let files = tree();
     let mut client = Client::new(&files, "client", 1);
     let first = client.on;
-    assert!(files.state.borrow().is_bound(first));
+    let calls_back = || {
+        let state = files.state.borrow();
+        let (_, connections) = state.callback(&client.session).unwrap();
+        connections.collect::<Vec<_>>()
+    };
+    assert_eq!(calls_back(), [first]);
+    files.state.borrow_mut().disconnected(first);
+    assert_eq!(calls_back(), []);
     client.on = connection();
     let status = client.status(|compound| compound.put_root());
     assert_eq!(status, Status::OK);
-    files.state.borrow_mut().disconnected(first);
-    let state = files.state.borrow();
-    assert!(!state.is_bound(first) && state.is_bound(client.on));
+}
+
+/// Only what belongs to a session keeps a connection from being a stranger's.
+#[test]
+fn a_connection_is_known_by_its_requests() {
+    let files = tree();
+    let mut client = Client::stranger(&files, "client", 1);
+    let has_session = |client: &Client, request: &Request| {
+        let pieces = [Bytes::copy_from(&body(request))];
+        let Ok(Record::Call(call)) = call::read(Reader::new(&pieces)) else {
+            panic!("not a call");
+        };
+        serve(&files, &client.peer, client.on, call).has_session
+    };
+    let mut compound = Compound::alone(Credential::Sys(IDENTITY), 2);
+    compound.destroy_client(5);
+    let mut stranger = compound.finish().unwrap();
+    stranger.address(1, None);
+    assert!(!has_session(&client, &stranger));
+    client.introduce().unwrap();
+    client.create_session(&CHANNEL).unwrap();
+    assert!(!has_session(&client, &stranger));
+    let mut request = client.request(0, |compound| compound.put_root());
+    assert!(has_session(&client, &request));
+    // The same once more, and one of a session that is not there.
+    assert!(has_session(&client, &request));
+    client.session[15] ^= 1;
+    request = client.request(0, |compound| compound.put_root());
+    assert!(!has_session(&client, &request));
 }

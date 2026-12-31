@@ -98,15 +98,18 @@ pub trait Host {
 /// Bytes that tell a request from others.
 const FINGERPRINT: usize = 256;
 
-/// Carries out a request, and returns the record to send. `None` if there was
-/// no memory for one: the connection has to end then, so that the client asks
-/// again.
-pub fn serve<H: Host>(
-    host: &H,
-    peer: &Peer,
-    connection: ConnectionId,
-    call: Call<'_>,
-) -> Option<Vec<Bytes>> {
+/// What a request came to.
+pub struct Served {
+    /// The record to send. `None` if there was no memory for one: the connection
+    /// has to end then, so that the client asks again.
+    pub reply: Option<Vec<Bytes>>,
+    /// Its connection belongs to a session. When it ends, the state wants to
+    /// [hear](State::disconnected) of it.
+    pub has_session: bool,
+}
+
+/// Carries out a request.
+pub fn serve<H: Host>(host: &H, peer: &Peer, connection: ConnectionId, call: Call<'_>) -> Served {
     let limits = host.with_state(|state| *state.limits());
     let answer = Answer::new(call.xid, call.request.tag, limits.message());
     let mut work = Work {
@@ -116,16 +119,21 @@ pub fn serve<H: Host>(
         limits,
         answer,
         ticket: None,
+        has_session: false,
         current: None,
         saved: None,
     };
     let again = work.carry_out(&call);
+    let has_session = work.has_session;
     let done = work.finish(call.xid, again);
     // Whatever this ended is closed when nobody waits for the state.
     while let Some(file) = host.with_state(State::take_gone) {
         drop(file);
     }
-    done.ok()
+    Served {
+        reply: done.ok(),
+        has_session,
+    }
 }
 
 /// A file that operations work on, and the state that one of them left.
@@ -152,6 +160,8 @@ struct Work<'a, H: Host> {
     answer: Answer,
     /// The place of the request in its session.
     ticket: Option<Ticket>,
+    /// See [`Served`].
+    has_session: bool,
     current: Option<Chosen<H::File>>,
     saved: Option<Chosen<H::File>>,
 }
@@ -241,6 +251,7 @@ impl<H: Host> Work<'_, H> {
         let started = self
             .host
             .with_state(|state| state.start(now, self.connection, turn, is_kept, &shape))?;
+        self.has_session = true;
         let ticket = match started {
             Started::New(ticket) => ticket,
             Started::Again(body, slots) => {
@@ -277,6 +288,7 @@ impl<H: Host> Work<'_, H> {
                     .host
                     .with_state(|state| state.bind(connection, &id, directions));
                 let (fore, back) = bound?;
+                self.has_session = true;
                 self.answer.bound(&id, fore, back);
                 Ok(())
             }
@@ -448,6 +460,7 @@ impl<H: Host> Work<'_, H> {
         let session = self.host.with_state(|state| {
             state.create_session(now, self.peer, self.connection, &new, random)
         })?;
+        self.has_session = true;
         self.answer.session(&session);
         Ok(())
     }
