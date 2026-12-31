@@ -7,26 +7,29 @@ use std::{
 
 use buffer::Bytes;
 use nfs::{
-    attr::{Attributes, Bitmap, Changes, Filesystem, Fsid as Id, Kind, Owner, Time},
+    attr::{Attributes, Bitmap, Changes, Filesystem, Fsid as Id, Kind, NewTime, Owner, Time},
     handle::Handle,
-    ops::New,
+    ops::{New, Stable, Verifier},
     rpc::AUTH_SYS,
+    xdr::View,
 };
 use nfsd::{
     answer::{Details, Entry},
     handle::{compose, parse, File, Fsid},
     limits::Limits,
-    serve::Host,
+    serve::{Host, Written},
     state::{Random, State},
     Outcome, Status,
 };
 
 pub const ROOT: usize = 0;
+pub const VERIFIER: Verifier = [9; 8];
 
 pub struct Node {
     pub kind: Kind,
     pub data: Vec<u8>,
     pub mode: u32,
+    pub times: [Time; 2],
     pub owner: u32,
     pub change: u64,
 }
@@ -43,6 +46,7 @@ struct Named {
 #[derive(Clone)]
 pub struct Opened {
     pub node: usize,
+    access: u32,
     _count: Rc<()>,
 }
 
@@ -55,6 +59,8 @@ pub struct Files {
     pub now: Cell<u64>,
     random: Cell<u64>,
     count: Rc<()>,
+    /// Nobody may change a file who has it not open to write.
+    pub is_read_only: Cell<bool>,
     /// What the next look at a file comes to.
     pub failure: Cell<Option<Status>>,
 }
@@ -68,6 +74,7 @@ impl Files {
             now: Cell::new(1_000_000_000_000),
             random: Cell::new(0x1234_5678_9abc_def1),
             count: Rc::new(()),
+            is_read_only: Cell::new(false),
             failure: Cell::new(None),
         }
     }
@@ -123,6 +130,10 @@ fn node(kind: Kind, data: &[u8]) -> Node {
         kind,
         data: data.into(),
         mode: 0o755,
+        times: [Time {
+            seconds: 5,
+            nanoseconds: 6,
+        }; 2],
         owner: 1000,
         change: 100,
     }
@@ -228,10 +239,6 @@ impl Host for Files {
         }
         let nodes = self.nodes.borrow();
         let node = &nodes[*file];
-        let time = Time {
-            seconds: 5,
-            nanoseconds: 6,
-        };
         Ok(Details {
             file: Attributes {
                 has: self.supported(),
@@ -245,7 +252,8 @@ impl Host for Files {
                 links: self.names(|one| one.node == *file).len() as u32,
                 owner: Owner::Number(node.owner),
                 group: Owner::Number(0),
-                modified: time,
+                accessed: node.times[0],
+                modified: node.times[1],
                 ..Attributes::NONE
             },
             filesystem: Filesystem {
@@ -267,16 +275,15 @@ impl Host for Files {
     }
 
     fn open(&self, file: &usize, access: u32) -> Outcome<Opened> {
-        match access & 2 {
-            0 => Ok(Opened {
-                node: *file,
-                _count: self.count.clone(),
-            }),
-            _ => Err(Status::ROFS),
-        }
+        Ok(Opened {
+            node: *file,
+            access,
+            _count: self.count.clone(),
+        })
     }
 
     fn read(&self, file: &Opened, offset: u64, count: u32) -> Outcome<(Vec<Bytes>, bool)> {
+        assert_ne!(file.access & 1, 0);
         let nodes = self.nodes.borrow();
         let data = &nodes[file.node].data;
         let start = (offset as usize).min(data.len());
@@ -308,6 +315,54 @@ impl Host for Files {
             }
         }
         Ok(true)
+    }
+
+    fn make(
+        &self,
+        directory: &usize,
+        name: &[u8],
+        changes: &Changes,
+        access: u32,
+    ) -> Outcome<(usize, Opened, Bitmap)> {
+        if self.place(*directory, name).is_ok() {
+            return Err(Status::EXIST);
+        }
+        self.nodes.borrow_mut().push(node(Kind::Regular, b""));
+        let node = self.nodes.borrow().len() - 1;
+        self.set(&node, None, changes)?;
+        self.name(*directory, name, node);
+        Ok((node, self.open(&node, access)?, changes.bitmap()))
+    }
+
+    fn write(
+        &self,
+        _: &usize,
+        file: &Opened,
+        offset: u64,
+        data: View<'_>,
+        stable: Stable,
+    ) -> Outcome<Written> {
+        assert_ne!(file.access & 2, 0);
+        let bytes = data.to_vec().unwrap();
+        let end = offset as usize + bytes.len();
+        if end > 1 << 20 {
+            return Err(Status::NOSPC);
+        }
+        let node = &mut self.nodes.borrow_mut()[file.node];
+        if end > node.data.len() {
+            node.data.resize(end, 0);
+        }
+        node.data[offset as usize..end].copy_from_slice(&bytes);
+        node.change += 1;
+        Ok(Written {
+            count: bytes.len() as u32,
+            stable,
+            verifier: VERIFIER,
+        })
+    }
+
+    fn commit(&self, _file: &usize, _offset: u64, _count: u32) -> Outcome<Verifier> {
+        Ok(VERIFIER)
     }
 
     fn create(
@@ -364,7 +419,11 @@ impl Host for Files {
         Ok(())
     }
 
-    fn set(&self, file: &usize, _open: Option<&Opened>, changes: &Changes) -> Outcome<()> {
+    fn set(&self, file: &usize, open: Option<&Opened>, changes: &Changes) -> Outcome<()> {
+        assert!(open.is_none_or(|open| open.access & 2 != 0));
+        if open.is_none() && self.is_read_only.get() {
+            return Err(Status::ACCESS);
+        }
         let mut nodes = self.nodes.borrow_mut();
         let node = &mut nodes[*file];
         if let Some(size) = changes.size {
@@ -375,6 +434,15 @@ impl Host for Files {
         }
         node.mode = changes.mode.unwrap_or(node.mode);
         node.owner = changes.owner.unwrap_or(node.owner);
+        for (time, new) in node
+            .times
+            .iter_mut()
+            .zip([changes.accessed, changes.modified])
+        {
+            if let Some(NewTime::At(new)) = new {
+                *time = new;
+            }
+        }
         node.change += 1;
         Ok(())
     }

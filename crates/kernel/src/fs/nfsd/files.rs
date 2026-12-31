@@ -9,15 +9,16 @@ use cred::Cred;
 use nfs::{
     attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Fsid, Kind, Owner, Time},
     handle::Handle,
-    ops::{access, share, New},
+    ops::{access, share, New, Stable, Verifier},
     rpc::{Caller, AUTH_NONE, AUTH_SYS},
+    xdr::View,
 };
 use nfsd::{
     answer::{Details, Entry},
     error::status,
     export::flag,
     handle::{self, File as Name, Fsid as ExportName},
-    serve::Host,
+    serve::{Host, Written},
     state::{Random, State},
     Outcome, Status,
 };
@@ -647,6 +648,31 @@ impl Host for Files<'_> {
                 return Ok(true);
             }
         }
+    }
+
+    fn make(
+        &self,
+        _: &File,
+        _: &[u8],
+        _: &Changes,
+        _: u32,
+    ) -> Outcome<(File, Arc<OpenFile>, Bitmap)> {
+        Err(Status::ROFS)
+    }
+
+    fn write(
+        &self,
+        _: &File,
+        _: &Arc<OpenFile>,
+        _: u64,
+        _: View<'_>,
+        _: Stable,
+    ) -> Outcome<Written> {
+        Err(Status::ROFS)
+    }
+
+    fn commit(&self, _: &File, _: u64, _: u32) -> Outcome<Verifier> {
+        Err(Status::ROFS)
     }
 
     fn create(&self, _: &File, _: &[u8], _: New<'_>, _: &Changes) -> Outcome<(File, Bitmap)> {

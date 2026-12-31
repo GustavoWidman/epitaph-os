@@ -26,9 +26,8 @@ pub(super) struct Link {
     next: Option<u32>,
 }
 
-fn kind(access: u32, deny: u32) -> usize {
-    let kind = access & share::BOTH | (deny & share::BOTH) << 2;
-    usize::try_from(kind).unwrap_or(0)
+pub(super) fn kind(access: u32, deny: u32) -> u32 {
+    access & share::BOTH | (deny & share::BOTH) << 2
 }
 
 /// Whether an open of this kind can't be beside one that has this `access` and
@@ -90,9 +89,9 @@ impl<F: Clone> State<F> {
         let Some(open) = self.opens.get_mut(place) else {
             return;
         };
+        let kind = usize::try_from(kind(open.access, open.deny)).unwrap_or(0);
         let shared = self.shared.get_mut(file);
-        let Some(first) = shared.and_then(|one| one.first.get_mut(kind(open.access, open.deny)))
-        else {
+        let Some(first) = shared.and_then(|one| one.first.get_mut(kind)) else {
             return;
         };
         let next = first.replace(place);
@@ -123,6 +122,7 @@ impl<F: Clone> State<F> {
             }
             None => {
                 let shared = self.shared.get_mut(link.file);
+                let kind = usize::try_from(kind).unwrap_or(0);
                 if let Some(first) = shared.and_then(|one| one.first.get_mut(kind)) {
                     *first = link.next;
                 }

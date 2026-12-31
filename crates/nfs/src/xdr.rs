@@ -81,7 +81,7 @@ impl<'a> View<'a> {
     }
 
     /// Splits off the first `count` bytes, of which there are as many.
-    fn split_front(&mut self, count: usize) -> View<'a> {
+    pub fn split_front(&mut self, count: usize) -> View<'a> {
         let front = View {
             len: count,
             ..*self

@@ -132,12 +132,12 @@ impl<F: Clone> State<F> {
         }
     }
 
-    /// Takes the file of an open that is gone. Closing it may take a while, so
-    /// the caller does it when nobody waits for this.
-    pub fn take_gone(&mut self) -> Option<F> {
+    /// Takes the files of an open that is gone. Closing them may take a while,
+    /// so the caller does it when nobody waits for this.
+    pub fn take_gone(&mut self) -> Option<[Option<F>; 2]> {
         let open = self.opens.remove(self.gone?)?;
         self.gone = open.next_gone;
-        Some(open.file)
+        Some(open.files)
     }
 }
 

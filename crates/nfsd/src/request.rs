@@ -5,7 +5,7 @@
 use nfs::{
     attr::{Attribute, Bitmap, Changes},
     handle::{Handle, StateId},
-    ops::{share, Channel, Listing, Operation, SessionId, Turn, Verifier},
+    ops::{share, Channel, Listing, Operation, SessionId, Stable, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
     xdr::{Reader, View},
     Error,
@@ -174,7 +174,21 @@ pub struct Opening<'a> {
     /// What others may not do.
     pub deny: u32,
     pub owner: View<'a>,
+    /// Makes the file. The claim is a name then.
+    pub making: Option<Making>,
     pub claim: Claim<'a>,
+}
+
+/// How a file is made.
+#[derive(Clone, Copy, Debug)]
+pub enum Making {
+    /// One that is there is opened. Of the changes it gets a size of 0 alone.
+    IfMissing(Changes),
+    /// Fails if it is there.
+    New(Changes),
+    /// Fails if it is there, unless it was made with this verifier. The changes
+    /// have no times.
+    Exclusive(Verifier, Changes),
 }
 
 /// Which file is opened, and by what right.
@@ -270,6 +284,23 @@ pub enum Arguments<'a> {
         state: StateId,
         changes: Changes,
     },
+    /// Has what was written be safe. A count of 0 is all from the offset on.
+    Commit {
+        offset: u64,
+        count: u32,
+    },
+    /// Leaves an open with less than it had.
+    Downgrade {
+        state: StateId,
+        access: u32,
+        deny: u32,
+    },
+    Write {
+        state: StateId,
+        offset: u64,
+        stable: Stable,
+        data: View<'a>,
+    },
     CallBackBy(u32),
     BindConnection(SessionId, Directions),
     Introduce(Introduction<'a>),
@@ -307,6 +338,10 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
             reader.u32()?;
             Arguments::Close(StateId::read(reader)?)
         }
+        Operation::COMMIT => Arguments::Commit {
+            offset: reader.u64()?,
+            count: reader.u32()?,
+        },
         Operation::CREATE => return read_creation(reader),
         Operation::GETATTR => Arguments::GetAttributes(Bitmap::read(reader)?),
         Operation::GETFH => Arguments::GetHandle,
@@ -316,6 +351,20 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
         Operation::VERIFY => read_comparison(reader, true)?,
         Operation::NVERIFY => read_comparison(reader, false)?,
         Operation::OPEN => return read_opening(reader),
+        Operation::OPEN_DOWNGRADE => {
+            let state = StateId::read(reader)?;
+            // A number that sessions have taken the place of.
+            reader.u32()?;
+            let (access, deny) = (reader.u32()?, reader.u32()?);
+            if access == 0 || access > share::BOTH || deny > share::BOTH {
+                return Ok(Err(Status::INVAL));
+            }
+            Arguments::Downgrade {
+                state,
+                access,
+                deny,
+            }
+        }
         Operation::PUTFH => Arguments::PutHandle(Handle::read(reader)?),
         // There is no public file but the root.
         Operation::PUTPUBFH | Operation::PUTROOTFH => Arguments::PutRoot,
@@ -387,8 +436,12 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
         Operation::RECLAIM_COMPLETE => Arguments::ReclaimComplete {
             one_filesystem: reader.bool()?,
         },
-        // What files have in them can't be changed.
-        Operation::WRITE => Arguments::Refused(Status::ROFS),
+        Operation::WRITE => Arguments::Write {
+            state: StateId::read(reader)?,
+            offset: reader.u64()?,
+            stable: Stable::read(reader)?,
+            data: reader.opaque(usize::MAX)?,
+        },
         _ => Arguments::Refused(Status::NOTSUPP),
     }))
 }
@@ -447,11 +500,14 @@ fn read_opening<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
     if access & !(share::BOTH | WISHES) != 0 || access & share::BOTH == 0 || deny > share::BOTH {
         return Ok(Err(Status::INVAL));
     }
-    match reader.u32()? {
-        0 => {}
-        1 => return Ok(Ok(Arguments::Refused(Status::ROFS))),
+    let making = match reader.u32()? {
+        0 => None,
+        1 => match read_making(reader)? {
+            Ok(making) => Some(making),
+            Err(status) => return Ok(Err(status)),
+        },
         _ => return Err(Error::Garbled),
-    }
+    };
     let claim = match reader.u32()? {
         0 => match read_name(reader)? {
             Ok(name) => Claim::Name(name),
@@ -475,12 +531,34 @@ fn read_opening<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
         3 | 6 => return Ok(Ok(Arguments::Refused(Status::NOTSUPP))),
         _ => return Err(Error::Garbled),
     };
+    if making.is_some() && !matches!(claim, Claim::Name(_)) {
+        return Ok(Err(Status::INVAL));
+    }
     Ok(Ok(Arguments::Open(Opening {
         access,
         deny,
         owner,
+        making,
         claim,
     })))
+}
+
+fn read_making(reader: &mut Reader<'_>) -> Read<Making> {
+    Ok(match reader.u32()? {
+        0 => Changes::read(reader)?.map(Making::IfMissing),
+        1 => Changes::read(reader)?.map(Making::New),
+        2 => Ok(Making::Exclusive(reader.fixed()?, Changes::default())),
+        3 => {
+            let verifier = reader.fixed()?;
+            let changes = Changes::read(reader)?;
+            // The times are where the verifier is kept.
+            changes.and_then(|changes| match (changes.accessed, changes.modified) {
+                (None, None) => Ok(Making::Exclusive(verifier, changes)),
+                _ => Err(Status::INVAL),
+            })
+        }
+        _ => return Err(Error::Garbled),
+    })
 }
 
 fn read_binding<'a>(reader: &mut Reader<'a>) -> Result<Arguments<'a>, Error> {

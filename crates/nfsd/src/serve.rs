@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use buffer::Bytes;
 use nfs::{
-    attr::{Attribute, Bitmap, Changes, Kind},
+    attr::{Attribute, Bitmap, Changes, Kind, NewTime, Time},
     handle::{Handle, StateId},
-    ops::{access, share, Listing, New, Operation, Turn, Verifier},
+    ops::{access, share, Listing, New, Operation, Stable, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
@@ -18,8 +18,8 @@ use crate::{
     connections::ConnectionId,
     limits::Limits,
     request::{
-        check_comparison, Arguments, Claim, Introduction, Name, NewFile, NewSession, Opening,
-        Request, NAME_MAX,
+        check_comparison, Arguments, Claim, Introduction, Making, Name, NewFile, NewSession,
+        Opening, Request, NAME_MAX,
     },
     state::{is_special, Peer, Random, Shape, Started, State, Ticket, CLOSED},
     Outcome, Status,
@@ -92,6 +92,32 @@ pub trait Host {
         add: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Outcome<bool>;
 
+    /// Makes a regular file and opens it, whatever its mode says of that.
+    /// Returns which of the `changes` it has. [`Status::EXIST`] if there is
+    /// anything with this name. If it fails otherwise there is no such file.
+    fn make(
+        &self,
+        directory: &Self::File,
+        name: &[u8],
+        changes: &Changes,
+        access: u32,
+    ) -> Outcome<(Self::File, Self::Open, Bitmap)>;
+
+    /// Puts `data` in a file, or the first bytes of it, which are then at least
+    /// as safe as `stable` says.
+    fn write(
+        &self,
+        file: &Self::File,
+        open: &Self::Open,
+        offset: u64,
+        data: View<'_>,
+        stable: Stable,
+    ) -> Outcome<Written>;
+
+    /// Has all be safe that was written there. A `count` of 0 is all from the
+    /// offset on. Returns the verifier of what is safe: see [`Written`].
+    fn commit(&self, file: &Self::File, offset: u64, count: u32) -> Outcome<Verifier>;
+
     /// Makes a file that is not a regular one. Returns it, and which of the
     /// `changes` it has. If it fails there is no such file.
     fn create(
@@ -118,6 +144,19 @@ pub trait Host {
     /// Whether the file may be reached with this kind of credential.
     fn takes(&self, file: &Self::File, flavor: u32) -> bool;
 }
+
+/// What a write came to.
+pub struct Written {
+    pub count: u32,
+    pub stable: Stable,
+    /// As it was before the write. Once something was lost that somebody wrote
+    /// and that was not yet safe, there is another one, so that a client that
+    /// gets this again from a COMMIT knows that nothing was.
+    pub verifier: Verifier,
+}
+
+/// Those that can only be set.
+const TIMES_SET: Bitmap = Bitmap::of(&[Attribute::TIME_ACCESS_SET, Attribute::TIME_MODIFY_SET]);
 
 /// Bytes that tell a request from others.
 const FINGERPRINT: usize = 256;
@@ -174,6 +213,18 @@ impl<F: Clone> Clone for Chosen<F> {
             ..*self
         }
     }
+}
+
+/// A file that OPEN is about.
+struct Found<H: Host> {
+    file: H::File,
+    /// It has been opened already, as it was made for this.
+    open: Option<H::Open>,
+    /// The change of its directory.
+    change: [u64; 2],
+    set: Bitmap,
+    /// It was there, and is to be empty.
+    is_cut: bool,
 }
 
 struct Work<'a, H: Host> {
@@ -435,12 +486,24 @@ impl<H: Host> Work<'_, H> {
         Ok(self.host.details(directory, change)?.file.change)
     }
 
-    /// Says how a directory has changed. That is done, so nothing here fails.
-    fn changed(&mut self, directory: &H::File, before: u64) {
+    /// How a directory has changed. That is done, so nothing here fails.
+    fn change_since(&self, directory: &H::File, before: u64) -> [u64; 2] {
         let after = self.change_of(directory);
         // Another one than before has the client look for itself.
-        let after = after.unwrap_or(before.wrapping_add(1));
-        self.answer.changed([before, after]);
+        [before, after.unwrap_or(before.wrapping_add(1))]
+    }
+
+    fn changed(&mut self, directory: &H::File, before: u64) {
+        let change = self.change_since(directory, before);
+        self.answer.changed(change);
+    }
+
+    /// Says which state there is, which operations behind this one may mean.
+    fn leave(&mut self, state: StateId) {
+        self.answer.state(state);
+        if let Some(current) = &mut self.current {
+            current.state = Some(state);
+        }
     }
 
     fn operate_on_file(&mut self, arguments: Arguments<'_>, ticket: &Ticket) -> Outcome<()> {
@@ -503,6 +566,34 @@ impl<H: Host> Work<'_, H> {
                 offset,
                 count,
             } => self.read(&chosen, ticket, state, offset, count),
+            Arguments::Downgrade {
+                state,
+                access,
+                deny,
+            } => {
+                let state = self.resolve(state)?;
+                let (state, unused) = self.host.with_state(|known| {
+                    known.downgrade(ticket.client, &state, &chosen.handle, access, deny)
+                })?;
+                drop(unused);
+                self.leave(state);
+                Ok(())
+            }
+            Arguments::Write {
+                state,
+                offset,
+                stable,
+                data,
+            } => self.write(&chosen, ticket, state, (offset, data), stable),
+            Arguments::Commit { offset, count } => {
+                self.check_regular(&chosen.file)?;
+                if offset.checked_add(count.into()).is_none() {
+                    return Err(Status::INVAL);
+                }
+                let verifier = self.host.commit(&chosen.file, offset, count)?;
+                self.answer.committed(&verifier);
+                Ok(())
+            }
             Arguments::Create { new, name, changes } => self.create(new, &name, changes),
             Arguments::Link(name) => self.link(&name),
             Arguments::Remove(name) => {
@@ -548,8 +639,7 @@ impl<H: Host> Work<'_, H> {
     }
 
     fn get_attributes(&mut self, file: &H::File, wanted: Bitmap) -> Outcome<()> {
-        let sets = Bitmap::of(&[Attribute::TIME_ACCESS_SET, Attribute::TIME_MODIFY_SET]);
-        if !wanted.and(sets).is_empty() {
+        if !wanted.and(TIMES_SET).is_empty() {
             return Err(Status::INVAL);
         }
         let wanted = wanted.and(self.host.supported());
@@ -664,23 +754,33 @@ impl<H: Host> Work<'_, H> {
                 if i64::try_from(size).is_err() {
                     return Err(Status::FBIG);
                 }
-                let state = self.resolve(state)?;
-                let handle = &chosen.handle;
-                match is_special(&state) {
-                    true => {
-                        let now = host.now();
-                        host.with_state(|known| known.check_unopened(now, handle, share::WRITE))?;
-                        None
-                    }
-                    false => Some(host.with_state(|known| {
-                        known.file(ticket.client, &state, handle, share::WRITE)
-                    })?),
-                }
+                self.opened(chosen, ticket, state, share::WRITE)?
             }
         };
         host.set(&chosen.file, open.as_ref(), changes)?;
         self.answer.set(changes.bitmap());
         Ok(())
+    }
+
+    /// The file of an open that allows this. `None` without a state, if no open
+    /// is against it.
+    fn opened(
+        &self,
+        chosen: &Chosen<H::File>,
+        ticket: &Ticket,
+        state: StateId,
+        access: u32,
+    ) -> Outcome<Option<H::Open>> {
+        let state = self.resolve(state)?;
+        let handle = &chosen.handle;
+        let now = self.host.now();
+        self.host.with_state(|known| match is_special(&state) {
+            true => {
+                known.check_unopened(now, handle, access)?;
+                Ok(None)
+            }
+            false => known.file(ticket.client, &state, handle, access).map(Some),
+        })
     }
 
     fn check_regular(&self, file: &H::File) -> Outcome<()> {
@@ -712,8 +812,7 @@ impl<H: Host> Work<'_, H> {
 
     fn list(&mut self, listing: &Listing) -> Outcome<()> {
         let directory = self.directory()?;
-        let sets = Bitmap::of(&[Attribute::TIME_ACCESS_SET, Attribute::TIME_MODIFY_SET]);
-        if !listing.attributes.and(sets).is_empty() {
+        if !listing.attributes.and(TIMES_SET).is_empty() {
             return Err(Status::INVAL);
         }
         // 1 and 2 are for those that are never listed.
@@ -751,34 +850,184 @@ impl<H: Host> Work<'_, H> {
         if !matches!(opening.claim, Claim::Previous) {
             host.with_state(|state| state.check_reclaimed(client))?;
         }
-        let (file, change) = match opening.claim {
+        let access = opening.access & share::BOTH;
+        let owner = opening.owner.to_vec().map_err(|_| Status::DELAY)?;
+        let found = match opening.claim {
             Claim::Name(name) => {
-                let directory = self.directory()?;
-                let change = self.change_of(&directory)?;
-                (self.look_up(&name)?, change)
+                if opening.making.is_some() {
+                    let now = host.now();
+                    host.with_state(|state| state.check_open(now, client, &owner))?;
+                }
+                self.find_or_make(&name, opening.making.as_ref(), access)?
             }
-            Claim::Current => (self.chosen()?.file.clone(), 0),
+            Claim::Current => Found {
+                file: self.chosen()?.file.clone(),
+                open: None,
+                change: [0; 2],
+                set: Bitmap::default(),
+                is_cut: false,
+            },
             // Nothing is known from before a restart.
             Claim::Previous => return Err(Status::NO_GRACE),
             Claim::Delegation(_) => return Err(Status::BAD_STATEID),
         };
-        self.check_regular(&file)?;
-        let handle = host.handle(&file)?;
-        let access = opening.access & share::BOTH;
-        let owner = opening.owner.to_vec().map_err(|_| Status::DELAY)?;
-        let open = host.open(&file, access)?;
+        self.check_regular(&found.file)?;
+        let handle = host.handle(&found.file)?;
+        let open = match found.open {
+            Some(open) => open,
+            None => host.open(&found.file, access)?,
+        };
         let now = host.now();
         // If the state has no use for it, it is closed here and not in there.
         let state = host.with_state(|state| {
             let open = open.clone();
             state.open(now, client, &owner, &handle, access, opening.deny, open)
         })?;
-        self.answer.opened(state, change);
+        if found.is_cut {
+            // Now that nobody has it open who does not want that.
+            if let Err(status) = self.cut(&found.file, &handle, &open, access) {
+                if state.sequence == 1 {
+                    let closed = host.with_state(|known| known.close(client, &state, &handle));
+                    closed?;
+                }
+                return Err(status);
+            }
+        }
+        self.answer.opened(state, found.change, found.set);
         self.current = Some(Chosen {
-            file,
+            file: found.file,
             handle,
             state: Some(state),
         });
+        Ok(())
+    }
+
+    /// Leaves nothing in a file that was opened for this `access`.
+    fn cut(&self, file: &H::File, handle: &Handle, open: &H::Open, access: u32) -> Outcome<()> {
+        let empty = Changes {
+            size: Some(0),
+            ..Changes::default()
+        };
+        if access & share::WRITE != 0 {
+            return self.host.set(file, Some(open), &empty);
+        }
+        let now = self.host.now();
+        self.host
+            .with_state(|known| known.check_unopened(now, handle, share::WRITE))?;
+        self.host.set(file, None, &empty)
+    }
+
+    /// Finds the file that a client opens by its name, or makes it.
+    fn find_or_make(
+        &self,
+        name: &Name<'_>,
+        making: Option<&Making>,
+        access: u32,
+    ) -> Outcome<Found<H>> {
+        let host = self.host;
+        let directory = self.directory()?;
+        let mut place = [0; NAME_MAX];
+        let name = name.copy_to(&mut place);
+        let before = self.change_of(&directory)?;
+        let mut is_cut = false;
+        if let Some(making) = making {
+            let changes = match *making {
+                Making::IfMissing(changes) | Making::New(changes) => changes,
+                Making::Exclusive(verifier, changes) => {
+                    let [accessed, modified] = times_of(verifier).map(NewTime::At);
+                    Changes {
+                        accessed: Some(accessed),
+                        modified: Some(modified),
+                        ..changes
+                    }
+                }
+            };
+            match host.make(&directory, name, &changes, access) {
+                Ok((file, open, mut set)) => {
+                    if let Making::Exclusive(..) = making {
+                        // The client gives it other times when it hears of these.
+                        set = set
+                            .without(TIMES_SET)
+                            .with(Attribute::TIME_ACCESS)
+                            .with(Attribute::TIME_MODIFY);
+                    }
+                    return Ok(Found {
+                        file,
+                        open: Some(open),
+                        change: self.change_since(&directory, before),
+                        set,
+                        is_cut: false,
+                    });
+                }
+                Err(Status::EXIST) => {}
+                Err(status) => return Err(status),
+            }
+            is_cut = changes.size == Some(0);
+        }
+        let file = host.look_up(&directory, name)?;
+        let mut set = Bitmap::default();
+        match making {
+            None => {}
+            Some(Making::New(_)) => return Err(Status::EXIST),
+            Some(Making::Exclusive(verifier, _)) => {
+                if !self.is_made_with(&file, *verifier)? {
+                    return Err(Status::EXIST);
+                }
+                is_cut = false;
+                set = Bitmap::of(&[Attribute::TIME_ACCESS, Attribute::TIME_MODIFY]);
+            }
+            Some(Making::IfMissing(_)) if is_cut => set = Bitmap::of(&[Attribute::SIZE]),
+            Some(Making::IfMissing(_)) => {}
+        }
+        Ok(Found {
+            file,
+            open: None,
+            change: [before; 2],
+            set,
+            is_cut,
+        })
+    }
+
+    /// Whether a file is as it was when it was made with this verifier: the
+    /// client has not heard of that and asks again.
+    fn is_made_with(&self, file: &H::File, verifier: Verifier) -> Outcome<bool> {
+        if self.host.kind(file) != Kind::Regular {
+            return Ok(false);
+        }
+        let wanted = Bitmap::of(&[
+            Attribute::SIZE,
+            Attribute::TIME_ACCESS,
+            Attribute::TIME_MODIFY,
+        ]);
+        let found = self.host.details(file, wanted)?.file;
+        let times = [found.accessed, found.modified];
+        Ok(found.size == 0 && times == times_of(verifier))
+    }
+
+    fn write(
+        &mut self,
+        chosen: &Chosen<H::File>,
+        ticket: &Ticket,
+        state: StateId,
+        (offset, data): (u64, View<'_>),
+        stable: Stable,
+    ) -> Outcome<()> {
+        self.check_regular(&chosen.file)?;
+        let len = u32::try_from(data.len()).map_err(|_| Status::INVAL)?;
+        if len > self.limits.data {
+            return Err(Status::INVAL);
+        }
+        let end = offset.checked_add(len.into());
+        if end.is_none_or(|end| i64::try_from(end).is_err()) {
+            return Err(Status::FBIG);
+        }
+        let host = self.host;
+        let file = match self.opened(chosen, ticket, state, share::WRITE)? {
+            Some(file) => file,
+            None => host.open(&chosen.file, share::WRITE)?,
+        };
+        let written = host.write(&chosen.file, &file, offset, data, stable)?;
+        self.answer.written(&written);
         Ok(())
     }
 
@@ -802,15 +1051,10 @@ impl<H: Host> Work<'_, H> {
         count: u32,
     ) -> Outcome<()> {
         self.check_regular(&chosen.file)?;
-        let state = self.resolve(state)?;
         let host = self.host;
-        let handle = &chosen.handle;
-        let file = if is_special(&state) {
-            let now = host.now();
-            host.with_state(|known| known.check_unopened(now, handle, share::READ))?;
-            host.open(&chosen.file, share::READ)?
-        } else {
-            host.with_state(|known| known.file(ticket.client, &state, handle, share::READ))?
+        let file = match self.opened(chosen, ticket, state, share::READ)? {
+            Some(file) => file,
+            None => host.open(&chosen.file, share::READ)?,
         };
         // Whether it is the end, the length, and what fills the last unit.
         const AROUND: usize = 11;
@@ -828,15 +1072,30 @@ impl<H: Host> Work<'_, H> {
     }
 }
 
-/// Whether something is different after an operation, for others as well.
+/// Where a file keeps the verifier that it was made with, until its maker gives
+/// it others: its times, as Linux has it. Every filesystem can keep these.
+fn times_of(verifier: Verifier) -> [Time; 2] {
+    let (halves, _) = verifier.as_chunks::<4>();
+    let mut times = [Time::default(); 2];
+    for (time, half) in times.iter_mut().zip(halves) {
+        time.seconds = i64::from(u32::from_be_bytes(*half) & 0x7fff_ffff);
+    }
+    times
+}
+
+/// Whether something is different after an operation.
 fn is_change(operation: Operation) -> bool {
     matches!(
         operation,
-        Operation::CREATE
+        Operation::CLOSE
+            | Operation::CREATE
             | Operation::LINK
+            | Operation::OPEN
+            | Operation::OPEN_DOWNGRADE
             | Operation::REMOVE
             | Operation::RENAME
             | Operation::SETATTR
+            | Operation::WRITE
     )
 }
 

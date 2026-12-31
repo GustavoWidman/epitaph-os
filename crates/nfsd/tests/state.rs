@@ -384,6 +384,40 @@ fn an_open_denies_what_it_says() {
     );
 }
 
+/// An open that has less from here on lets go of the file that it does not
+/// need, and of nothing that it has.
+#[test]
+fn an_open_is_left_with_less() {
+    let state = &mut state(limits());
+    let handle = Handle::new(b"file").unwrap();
+    let (one, _) = client(state, NOW, &peer(1), "a").unwrap();
+    let (two, _) = client(state, NOW, &peer(2), "b").unwrap();
+    let (reads, writes) = (Rc::new(1), Rc::new(2));
+    let first = state
+        .open(NOW, one, b"x", &handle, 1, 0, reads.clone())
+        .unwrap();
+    let both = state
+        .open(NOW, one, b"x", &handle, 2, 1, writes.clone())
+        .unwrap();
+    assert_eq!(both, first.next());
+    assert_eq!(state.file(one, &both, &handle, 1), Ok(reads.clone()));
+    assert_eq!(state.file(one, &both, &handle, 2), Ok(writes.clone()));
+    let denied = state.open(NOW, two, b"x", &handle, 1, 0, Rc::new(0));
+    assert_eq!(denied, Err(Status::SHARE_DENIED));
+    // Nobody opened it to write without denying others to read.
+    for (access, deny) in [(2, 0), (3, 0), (1, 1), (1, 2)] {
+        let result = state.downgrade(one, &both, &handle, access, deny);
+        assert_eq!(result, Err(Status::INVAL), "{access} {deny}");
+    }
+    let (less, unused) = state.downgrade(one, &both, &handle, 1, 0).unwrap();
+    assert_eq!((less, unused), (both.next(), [None, Some(writes.clone())]));
+    assert_eq!(state.file(one, &less, &handle, 2), Err(Status::OPENMODE));
+    assert_eq!(state.file(one, &both, &handle, 1), Err(Status::OLD_STATEID));
+    assert!(state
+        .open(NOW, two, b"x", &handle, 1, 0, Rc::new(0))
+        .is_ok());
+}
+
 /// States of another client, another file or another start of the server.
 #[test]
 fn a_state_is_that_of_one_client_and_file() {
@@ -583,8 +617,8 @@ fn a_client_cannot_take_all_memory() {
 }
 
 /// An open as simple as it can be: the sequence of the state, what it allows
-/// and what it denies, and the state.
-type Model = BTreeMap<(usize, u8, u8), (u32, u32, StateId)>;
+/// and what it denies, the state, and what each OPEN asked for.
+type Model = BTreeMap<(usize, u8, u8), (u32, u32, StateId, Vec<(u32, u32)>)>;
 
 /// Random calls, beside a map that says what has to come out.
 #[test]
@@ -625,14 +659,34 @@ fn opens_are_those_of_a_simple_model() {
                     continue;
                 }
                 let opened = opened.unwrap();
-                let known = model.entry(place).or_insert((0, 0, opened));
+                let known = model.entry(place).or_insert((0, 0, opened, vec![]));
                 if known.0 != 0 {
                     assert_eq!(opened, known.2.next());
                 }
-                *known = (known.0 | access, known.1 | deny, opened);
+                (known.0, known.1, known.2) = (known.0 | access, known.1 | deny, opened);
+                known.3.push((access, deny));
             }
-            5..8 => {
-                let Some((_, _, id)) = model.remove(&place) else {
+            5 => {
+                let Some(known) = model.get_mut(&place) else {
+                    continue;
+                };
+                let (access, deny) = (1 + noise.below(3) as u32, noise.below(4) as u32);
+                let mut kinds = known.3.clone();
+                kinds.retain(|one| one.0 & !access == 0 && one.1 & !deny == 0);
+                let all = kinds
+                    .iter()
+                    .fold((0, 0), |all, one| (all.0 | one.0, all.1 | one.1));
+                let reduced = state.downgrade(key, &known.2, &handle, access, deny);
+                if all != (access, deny) {
+                    assert_eq!(reduced, Err(Status::INVAL));
+                    continue;
+                }
+                let (id, _) = reduced.unwrap();
+                assert_eq!(id, known.2.next());
+                *known = (access, deny, id, kinds);
+            }
+            6..8 => {
+                let Some((_, _, id, _)) = model.remove(&place) else {
                     continue;
                 };
                 state.close(key, &id, &handle).unwrap();
@@ -654,7 +708,7 @@ fn opens_are_those_of_a_simple_model() {
             }
             _ => {
                 let access = 1 + noise.below(3) as u32;
-                let Some((has, _, id)) = model.get(&place) else {
+                let Some((has, _, id, _)) = model.get(&place) else {
                     continue;
                 };
                 let wanted = has & access == access;
@@ -662,7 +716,9 @@ fn opens_are_those_of_a_simple_model() {
             }
         }
         while state.take_gone().is_some() {}
-        assert_eq!(Rc::strong_count(&counter) - 1, model.len());
+        // Each has the file once to read and once to write.
+        let files: u32 = model.values().map(|one| one.0.count_ones()).sum();
+        assert_eq!(Rc::strong_count(&counter) - 1, files as usize);
         // Leases do not end here, whatever the time.
         assert_eq!(state.clients(now).count(), CLIENTS);
     }
@@ -671,7 +727,7 @@ fn opens_are_those_of_a_simple_model() {
         .map(|(key, _)| state.opens(*key).count())
         .sum();
     assert_eq!(count, model.len());
-    for ((at, _, file), (_, _, id)) in &model {
+    for ((at, _, file), (_, _, id, _)) in &model {
         let handle = Handle::new(&[*file; 20]).unwrap();
         assert!(state.file(clients[*at].0, id, &handle, 0).is_ok());
     }

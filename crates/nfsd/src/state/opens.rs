@@ -8,11 +8,17 @@ use nfs::{
     ops::share,
 };
 
-use super::{bytes_of, clients::ClientKey, shared::Link, State};
+use super::{
+    bytes_of,
+    clients::ClientKey,
+    shared::{kind, Link},
+    State,
+};
 use crate::{limits, table::copied, Outcome, Status};
 
-/// What a file takes that is open, besides what is known of it here.
-const FILE: usize = 1024;
+/// What a file takes that is open to read and to write, besides what is known
+/// of it here.
+const FILE: usize = 2048;
 
 /// Clients whose lease is over that go at once for one that wants what they
 /// have. If there are more, it has to ask again.
@@ -37,11 +43,16 @@ pub(super) struct Open<F> {
     client: Option<ClientKey>,
     owner: Vec<u8>,
     handle: Handle,
-    pub(super) file: F,
+    /// The file as it was opened to read, and to write. They may be the same.
+    /// Each stays as long as the open allows this.
+    pub(super) files: [Option<F>; 2],
     /// See [`share`].
     pub(super) access: u32,
     /// What others may not do.
     pub(super) deny: u32,
+    /// A bit for each [`kind`] that an OPEN asked for. Together they make up
+    /// `access` and `deny`.
+    kinds: u32,
     pub(super) link: Link,
     sequence: u32,
     pub(super) next_gone: Option<u32>,
@@ -55,6 +66,47 @@ pub struct AboutOpen<'a, F> {
     pub file: &'a F,
     pub access: u32,
     pub deny: u32,
+}
+
+fn bit(kind: u32) -> u32 {
+    1_u32.checked_shl(kind).unwrap_or(0)
+}
+
+impl<F: Clone> Open<F> {
+    /// Allows more, for which `file` was opened.
+    fn add(&mut self, access: u32, deny: u32, file: &F) {
+        let modes = [share::READ, share::WRITE];
+        for (place, mode) in self.files.iter_mut().zip(modes) {
+            if access & mode != 0 && place.is_none() {
+                *place = Some(file.clone());
+            }
+        }
+        self.access |= access;
+        self.deny |= deny;
+        self.kinds |= bit(kind(access, deny));
+    }
+
+    /// Allows only this from here on, which has to be what some of the OPENs
+    /// asked for together (RFC 8881, section 18.18.3). Returns the files that
+    /// are of no use then.
+    fn reduce(&mut self, access: u32, deny: u32) -> Outcome<[Option<F>; 2]> {
+        let wanted = kind(access, deny);
+        let within = (0..16).filter(|&kind| self.kinds & bit(kind) != 0 && kind & !wanted == 0);
+        let (kinds, all) =
+            within.fold((0, 0), |(kinds, all), kind| (kinds | bit(kind), all | kind));
+        if all != wanted {
+            return Err(Status::INVAL);
+        }
+        (self.access, self.deny, self.kinds) = (access, deny, kinds);
+        let mut unused = [None, None];
+        let modes = [share::READ, share::WRITE];
+        for ((place, unused), mode) in self.files.iter_mut().zip(&mut unused).zip(modes) {
+            if access & mode == 0 {
+                *unused = place.take();
+            }
+        }
+        Ok(unused)
+    }
 }
 
 /// Whether a state stands for none.
@@ -147,9 +199,23 @@ impl<F: Clone> State<F> {
         Err(Status::DELAY)
     }
 
+    /// Whether a client may have one more open, as far as that can be said
+    /// before there is a file. One that is made only then is not made in vain.
+    pub fn check_open(&mut self, now: u64, client: ClientKey, owner: &[u8]) -> Outcome<()> {
+        self.check_reclaimed(client)?;
+        let count = self.client(client).ok_or(Status::STALE_CLIENTID)?.opens;
+        if count >= limits::OPENS {
+            return Err(Status::DELAY);
+        }
+        let bytes = open_bytes::<F>(owner);
+        self.take_or_clear(now, client.place, bytes)?;
+        self.give(client.place, bytes);
+        Ok(())
+    }
+
     /// Gives a client an open of a file (OPEN), or adds to the one that the
-    /// owner has. The caller has opened it already as `file`, and
-    /// keeps it until this is over, as closing it may take a while.
+    /// owner has. The caller has opened it already for this `access` as `file`,
+    /// and keeps it until this is over, as closing it may take a while.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
@@ -165,14 +231,12 @@ impl<F: Clone> State<F> {
         let own = self.find_owner(client, owner, handle);
         self.check_share(now, handle, access, deny, own)?;
         if let Some(place) = own {
-            let file = self.unlink(place);
-            let open = self.opens.get_mut(place).ok_or(Status::SERVERFAULT)?;
-            open.access |= access;
-            open.deny |= deny;
-            open.sequence = open.sequence.wrapping_add(1).max(1);
-            let (serial, sequence) = (open.serial, open.sequence);
-            self.link(place, file);
-            return Ok(self.state_id(place, serial, sequence));
+            let shared = self.unlink(place);
+            if let Some(open) = self.opens.get_mut(place) {
+                open.add(access, deny, &file);
+            }
+            self.link(place, shared);
+            return self.next_state(place);
         }
         let count = self.client(client).ok_or(Status::STALE_CLIENTID)?.opens;
         if count >= limits::OPENS {
@@ -201,18 +265,21 @@ impl<F: Clone> State<F> {
         self.opens.reserve()?;
         let shared = self.share(handle)?;
         let serial = self.next_serial();
-        let place = self.opens.insert(Open {
+        let mut open = Open {
             serial,
             client: Some(client),
             owner: name,
             handle: *handle,
-            file,
-            access,
-            deny,
+            files: [None, None],
+            access: 0,
+            deny: 0,
+            kinds: 0,
             link: Link::default(),
             sequence: 1,
             next_gone: None,
-        })?;
+        };
+        open.add(access, deny, &file);
+        let place = self.opens.insert(open)?;
         self.owners
             .insert(self.owner_hash(client, owner, handle), place)?;
         self.link(place, shared);
@@ -220,6 +287,37 @@ impl<F: Clone> State<F> {
             one.opens = one.opens.saturating_add(1);
         }
         Ok(self.state_id(place, serial, 1))
+    }
+
+    /// The state of an open that has changed.
+    fn next_state(&mut self, place: u32) -> Outcome<StateId> {
+        let open = self.opens.get_mut(place).ok_or(Status::SERVERFAULT)?;
+        open.sequence = open.sequence.wrapping_add(1).max(1);
+        let (serial, sequence) = (open.serial, open.sequence);
+        Ok(self.state_id(place, serial, sequence))
+    }
+
+    /// Leaves an open with less than it had (OPEN_DOWNGRADE). The caller closes
+    /// the files that it gets when nobody waits for this.
+    pub fn downgrade(
+        &mut self,
+        client: ClientKey,
+        state: &StateId,
+        handle: &Handle,
+        access: u32,
+        deny: u32,
+    ) -> Outcome<(StateId, [Option<F>; 2])> {
+        let place = self.find_open(client, state)?;
+        let open = self.opens.get(place).ok_or(Status::BAD_STATEID)?;
+        if open.handle != *handle {
+            return Err(Status::BAD_STATEID);
+        }
+        let shared = self.unlink(place);
+        let open = self.opens.get_mut(place).ok_or(Status::BAD_STATEID)?;
+        let reduced = open.reduce(access, deny);
+        self.link(place, shared);
+        let unused = reduced?;
+        Ok((self.next_state(place)?, unused))
     }
 
     /// The file of an open, for a client that does this to it.
@@ -235,10 +333,15 @@ impl<F: Clone> State<F> {
         if open.handle != *handle {
             return Err(Status::BAD_STATEID);
         }
-        match open.access & access == access {
-            true => Ok(open.file.clone()),
-            false => Err(Status::OPENMODE),
+        if open.access & access != access {
+            return Err(Status::OPENMODE);
         }
+        let [to_read, to_write] = &open.files;
+        let file = match access & share::WRITE {
+            0 => to_read.as_ref().or(to_write.as_ref()),
+            _ => to_write.as_ref(),
+        };
+        file.cloned().ok_or(Status::SERVERFAULT)
     }
 
     /// Whether somebody without an open may do this to a file.
@@ -314,12 +417,14 @@ impl<F: Clone> State<F> {
     pub fn opens(&self, client: ClientKey) -> impl Iterator<Item = AboutOpen<'_, F>> {
         let opens = self.opens.iter();
         let own = opens.filter(move |(_, open)| open.client == Some(client));
-        own.map(|(place, open)| AboutOpen {
-            state: self.state_id(place, open.serial, open.sequence),
-            owner: &open.owner,
-            file: &open.file,
-            access: open.access,
-            deny: open.deny,
+        own.filter_map(|(place, open)| {
+            Some(AboutOpen {
+                state: self.state_id(place, open.serial, open.sequence),
+                owner: &open.owner,
+                file: open.files.iter().flatten().next()?,
+                access: open.access,
+                deny: open.deny,
+            })
         })
     }
 }
