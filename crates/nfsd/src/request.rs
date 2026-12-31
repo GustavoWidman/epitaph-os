@@ -3,7 +3,7 @@
 //! is taken for true before it is there.
 
 use nfs::{
-    attr::{Attribute, Bitmap},
+    attr::{Attribute, Bitmap, Changes},
     handle::{Handle, StateId},
     ops::{share, Channel, Listing, Operation, SessionId, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
@@ -18,6 +18,8 @@ pub const NEWEST_MINOR: u32 = 2;
 
 /// Bytes of the longest name of a file.
 pub const NAME_MAX: usize = 255;
+/// Bytes of the longest path that a link leads to.
+pub const TARGET_MAX: usize = 4095;
 
 /// Operations that a version has are up to this one.
 const LAST_IN_1: u32 = 58;
@@ -188,6 +190,19 @@ pub enum Claim<'a> {
     Delegation(StateId),
 }
 
+/// A file that CREATE makes. Regular ones are made by OPEN.
+#[derive(Clone, Copy, Debug)]
+pub enum NewFile<'a> {
+    Directory,
+    /// One that leads to this path, which is not empty.
+    Link(View<'a>),
+    /// Major and minor number.
+    BlockDevice(u32, u32),
+    CharacterDevice(u32, u32),
+    Socket,
+    Fifo,
+}
+
 /// The states that a client asks about.
 #[derive(Clone, Debug)]
 pub struct States<'a> {
@@ -208,8 +223,15 @@ impl Iterator for States<'_> {
 pub enum Arguments<'a> {
     Access(u32),
     Close(StateId),
+    Create {
+        new: NewFile<'a>,
+        name: Name<'a>,
+        changes: Changes,
+    },
     GetAttributes(Bitmap),
     GetHandle,
+    /// Gives the saved file this name in the current directory.
+    Link(Name<'a>),
     LookUp(Name<'a>),
     LookUpParent,
     /// Goes on if the file has these, or if it has not all of them.
@@ -230,6 +252,12 @@ pub enum Arguments<'a> {
     },
     List(Listing),
     ReadLink,
+    Remove(Name<'a>),
+    /// From the saved directory to the current one.
+    Rename {
+        from: Name<'a>,
+        to: Name<'a>,
+    },
     Restore,
     Save,
     /// How to come to a file with this name.
@@ -237,6 +265,10 @@ pub enum Arguments<'a> {
     /// How to come to the current file, or to the directory that it is in.
     SecurityHere {
         of_parent: bool,
+    },
+    SetAttributes {
+        state: StateId,
+        changes: Changes,
     },
     CallBackBy(u32),
     BindConnection(SessionId, Directions),
@@ -275,8 +307,10 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
             reader.u32()?;
             Arguments::Close(StateId::read(reader)?)
         }
+        Operation::CREATE => return read_creation(reader),
         Operation::GETATTR => Arguments::GetAttributes(Bitmap::read(reader)?),
         Operation::GETFH => Arguments::GetHandle,
+        Operation::LINK => return read_name(reader).map(|name| name.map(Arguments::Link)),
         Operation::LOOKUP => return read_name(reader).map(|name| name.map(Arguments::LookUp)),
         Operation::LOOKUPP => Arguments::LookUpParent,
         Operation::VERIFY => read_comparison(reader, true)?,
@@ -298,6 +332,11 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
             attributes: Bitmap::read(reader)?,
         }),
         Operation::READLINK => Arguments::ReadLink,
+        Operation::REMOVE => return read_name(reader).map(|name| name.map(Arguments::Remove)),
+        Operation::RENAME => {
+            let (from, to) = (read_name(reader)?, read_name(reader)?);
+            return Ok(from.and_then(|from| to.map(|to| Arguments::Rename { from, to })));
+        }
         Operation::RESTOREFH => Arguments::Restore,
         Operation::SAVEFH => Arguments::Save,
         Operation::SECINFO => return read_name(reader).map(|name| name.map(Arguments::Security)),
@@ -306,6 +345,15 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
             1 => Arguments::SecurityHere { of_parent: true },
             _ => return Err(Error::Garbled),
         },
+        Operation::SETATTR => {
+            let state = StateId::read(reader)?;
+            let changes = Changes::read(reader)?;
+            return Ok(changes.and_then(|changes| match changes.mode_and_umask {
+                // Only a new file has a mode that somebody takes bits out of.
+                Some(_) => Err(Status::INVAL),
+                None => Ok(Arguments::SetAttributes { state, changes }),
+            }));
+        }
         Operation::BACKCHANNEL_CTL => {
             let program = reader.u32()?;
             return Ok(read_callback_credentials(reader)?.map(|()| Arguments::CallBackBy(program)));
@@ -339,13 +387,8 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
         Operation::RECLAIM_COMPLETE => Arguments::ReclaimComplete {
             one_filesystem: reader.bool()?,
         },
-        // Nothing can be changed.
-        Operation::CREATE
-        | Operation::LINK
-        | Operation::REMOVE
-        | Operation::RENAME
-        | Operation::SETATTR
-        | Operation::WRITE => Arguments::Refused(Status::ROFS),
+        // What files have in them can't be changed.
+        Operation::WRITE => Arguments::Refused(Status::ROFS),
         _ => Arguments::Refused(Status::NOTSUPP),
     }))
 }
@@ -353,6 +396,32 @@ fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>
 fn read_name<'a>(reader: &mut Reader<'a>) -> Read<Name<'a>> {
     let name = reader.opaque(usize::MAX)?;
     Ok(Name::read(name))
+}
+
+fn read_creation<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
+    let new = match reader.u32()? {
+        2 => NewFile::Directory,
+        3 => NewFile::BlockDevice(reader.u32()?, reader.u32()?),
+        4 => NewFile::CharacterDevice(reader.u32()?, reader.u32()?),
+        5 => {
+            let target = reader.opaque(usize::MAX)?;
+            if target.len() > TARGET_MAX {
+                return Ok(Err(Status::NAMETOOLONG));
+            }
+            if target.is_empty() || target.slices().any(|slice| slice.contains(&0)) {
+                return Ok(Err(Status::INVAL));
+            }
+            NewFile::Link(target)
+        }
+        6 => NewFile::Socket,
+        7 => NewFile::Fifo,
+        _ => return Ok(Err(Status::BADTYPE)),
+    };
+    let (name, changes) = (read_name(reader)?, Changes::read(reader)?);
+    Ok(name.and_then(|name| {
+        let changes = changes?;
+        Ok(Arguments::Create { new, name, changes })
+    }))
 }
 
 fn read_comparison<'a>(reader: &mut Reader<'a>, wants_same: bool) -> Result<Arguments<'a>, Error> {

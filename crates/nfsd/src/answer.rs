@@ -23,6 +23,9 @@ use crate::{
 /// kind an empty bitmap.
 const FAILED: usize = 3 * UNIT;
 
+/// The most that is said of a change that went well.
+const CHANGED: usize = 80;
+
 /// Bytes that go in between those that were written.
 #[derive(Clone, Debug)]
 struct Lent {
@@ -132,6 +135,16 @@ impl Answer {
         self.most.saturating_sub(used)
     }
 
+    /// Sees to it that there is room to say what comes of a change, before it is
+    /// made. A client that hears nothing of one would make it again.
+    pub fn keep_room(&mut self) -> Outcome<()> {
+        let used = self.len().saturating_add(CHANGED).saturating_add(FAILED);
+        match used > self.most {
+            true => Err(self.too_long),
+            false => Ok(()),
+        }
+    }
+
     /// How the last operation went.
     pub fn status(&self) -> Status {
         self.last
@@ -217,14 +230,25 @@ impl Answer {
         self.writer.raw(zeros(len));
     }
 
+    /// What a directory says of its change before something was done in it and
+    /// after.
+    pub fn changed(&mut self, [before, after]: [u64; 2]) {
+        // Others may have changed it in between.
+        self.writer.bool(false);
+        self.writer.u64(before);
+        self.writer.u64(after);
+    }
+
+    /// Which attributes were set.
+    pub fn set(&mut self, set: Bitmap) {
+        set.write(&mut self.writer);
+    }
+
     /// A file that is open. `change` is that of the directory where it was
     /// looked up.
     pub fn opened(&mut self, state: StateId, change: u64) {
         state.write(&mut self.writer);
-        // Others may have changed it in between.
-        self.writer.bool(false);
-        self.writer.u64(change);
-        self.writer.u64(change);
+        self.changed([change; 2]);
         // No locks, no attributes that were set, and no delegation.
         self.writer.u32(0);
         Bitmap::default().write(&mut self.writer);

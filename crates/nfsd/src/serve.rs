@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use buffer::Bytes;
 use nfs::{
-    attr::{Attribute, Bitmap, Kind},
+    attr::{Attribute, Bitmap, Changes, Kind},
     handle::{Handle, StateId},
-    ops::{access, share, Listing, Operation, Turn, Verifier},
+    ops::{access, share, Listing, New, Operation, Turn, Verifier},
     rpc::{AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
@@ -18,8 +18,8 @@ use crate::{
     connections::ConnectionId,
     limits::Limits,
     request::{
-        check_comparison, Arguments, Claim, Introduction, Name, NewSession, Opening, Request,
-        NAME_MAX,
+        check_comparison, Arguments, Claim, Introduction, Name, NewFile, NewSession, Opening,
+        Request, NAME_MAX,
     },
     state::{is_special, Peer, Random, Shape, Started, State, Ticket, CLOSED},
     Outcome, Status,
@@ -91,6 +91,29 @@ pub trait Host {
         wanted: Bitmap,
         add: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Outcome<bool>;
+
+    /// Makes a file that is not a regular one. Returns it, and which of the
+    /// `changes` it has. If it fails there is no such file.
+    fn create(
+        &self,
+        directory: &Self::File,
+        name: &[u8],
+        new: New<'_>,
+        changes: &Changes,
+    ) -> Outcome<(Self::File, Bitmap)>;
+
+    /// Gives a file another name.
+    fn link(&self, file: &Self::File, directory: &Self::File, name: &[u8]) -> Outcome<()>;
+
+    /// Takes a name away, also that of an empty directory.
+    fn remove(&self, directory: &Self::File, name: &[u8]) -> Outcome<()>;
+
+    /// Moves what has the name `from` in one directory to `to` in another.
+    fn rename(&self, from: (&Self::File, &[u8]), to: (&Self::File, &[u8])) -> Outcome<()>;
+
+    /// Has a file have all of the `changes`. One with a size is a regular one,
+    /// and `open` if the caller has it open to write.
+    fn set(&self, file: &Self::File, open: Option<&Self::Open>, changes: &Changes) -> Outcome<()>;
 
     /// Whether the file may be reached with this kind of credential.
     fn takes(&self, file: &Self::File, flavor: u32) -> bool;
@@ -186,6 +209,9 @@ impl<H: Host> Work<'_, H> {
                 check_order(operation, at, request.count)?;
                 if let Arguments::Sequence(turn, is_kept) = arguments {
                     return self.begin(call, &request, &turn, is_kept);
+                }
+                if is_change(operation) {
+                    self.answer.keep_room()?;
                 }
                 self.operate(arguments, is_last)?;
                 self.check_flavor(operation, &request, is_last)?;
@@ -388,12 +414,33 @@ impl<H: Host> Work<'_, H> {
 
     /// The current file, if it is a directory.
     fn directory(&self) -> Outcome<H::File> {
-        let file = &self.chosen()?.file;
-        match self.host.kind(file) {
-            Kind::Directory => Ok(file.clone()),
+        self.as_directory(self.chosen()?)
+    }
+
+    fn as_directory(&self, chosen: &Chosen<H::File>) -> Outcome<H::File> {
+        match self.host.kind(&chosen.file) {
+            Kind::Directory => Ok(chosen.file.clone()),
             Kind::Link => Err(Status::SYMLINK),
             _ => Err(Status::NOTDIR),
         }
+    }
+
+    fn saved(&self) -> Outcome<&Chosen<H::File>> {
+        self.saved.as_ref().ok_or(Status::NOFILEHANDLE)
+    }
+
+    /// What tells the client whether it still knows a directory.
+    fn change_of(&self, directory: &H::File) -> Outcome<u64> {
+        let change = Bitmap::of(&[Attribute::CHANGE]);
+        Ok(self.host.details(directory, change)?.file.change)
+    }
+
+    /// Says how a directory has changed. That is done, so nothing here fails.
+    fn changed(&mut self, directory: &H::File, before: u64) {
+        let after = self.change_of(directory);
+        // Another one than before has the client look for itself.
+        let after = after.unwrap_or(before.wrapping_add(1));
+        self.answer.changed([before, after]);
     }
 
     fn operate_on_file(&mut self, arguments: Arguments<'_>, ticket: &Ticket) -> Outcome<()> {
@@ -456,6 +503,21 @@ impl<H: Host> Work<'_, H> {
                 offset,
                 count,
             } => self.read(&chosen, ticket, state, offset, count),
+            Arguments::Create { new, name, changes } => self.create(new, &name, changes),
+            Arguments::Link(name) => self.link(&name),
+            Arguments::Remove(name) => {
+                let directory = self.directory()?;
+                let mut place = [0; NAME_MAX];
+                let name = name.copy_to(&mut place);
+                let before = self.change_of(&directory)?;
+                self.host.remove(&directory, name)?;
+                self.changed(&directory, before);
+                Ok(())
+            }
+            Arguments::Rename { from, to } => self.rename(&from, &to),
+            Arguments::SetAttributes { state, changes } => {
+                self.set_attributes(&chosen, ticket, state, &changes)
+            }
             // All others have been dealt with.
             _ => Err(Status::SERVERFAULT),
         }
@@ -531,6 +593,105 @@ impl<H: Host> Work<'_, H> {
         self.host.look_up(&self.directory()?, name)
     }
 
+    fn create(&mut self, new: NewFile<'_>, name: &Name<'_>, mut changes: Changes) -> Outcome<()> {
+        let directory = self.directory()?;
+        let mut place = [0; NAME_MAX];
+        let name = name.copy_to(&mut place);
+        // None of these has one that somebody chooses.
+        changes.size = None;
+        let target;
+        let new = match new {
+            NewFile::Directory => New::Directory,
+            NewFile::Link(path) => {
+                target = path.to_vec().map_err(|_| Status::DELAY)?;
+                New::Link(&target)
+            }
+            NewFile::BlockDevice(major, minor) => New::BlockDevice(major, minor),
+            NewFile::CharacterDevice(major, minor) => New::CharacterDevice(major, minor),
+            NewFile::Socket => New::Socket,
+            NewFile::Fifo => New::Fifo,
+        };
+        let before = self.change_of(&directory)?;
+        let (file, set) = self.host.create(&directory, name, new, &changes)?;
+        self.changed(&directory, before);
+        self.answer.set(set);
+        self.choose(file)
+    }
+
+    fn link(&mut self, name: &Name<'_>) -> Outcome<()> {
+        let directory = self.directory()?;
+        let file = self.saved()?.file.clone();
+        if self.host.kind(&file) == Kind::Directory {
+            return Err(Status::ISDIR);
+        }
+        let mut place = [0; NAME_MAX];
+        let name = name.copy_to(&mut place);
+        let before = self.change_of(&directory)?;
+        self.host.link(&file, &directory, name)?;
+        self.changed(&directory, before);
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &Name<'_>, to: &Name<'_>) -> Outcome<()> {
+        let source = self.as_directory(self.saved()?)?;
+        let target = self.directory()?;
+        let mut places = [[0; NAME_MAX]; 2];
+        let [first, second] = &mut places;
+        let (from, to) = (from.copy_to(first), to.copy_to(second));
+        let before = [self.change_of(&source)?, self.change_of(&target)?];
+        self.host.rename((&source, from), (&target, to))?;
+        let [of_source, of_target] = before;
+        self.changed(&source, of_source);
+        self.changed(&target, of_target);
+        Ok(())
+    }
+
+    /// Another size is a write: it needs an open for that, or nobody who has
+    /// one against it.
+    fn set_attributes(
+        &mut self,
+        chosen: &Chosen<H::File>,
+        ticket: &Ticket,
+        state: StateId,
+        changes: &Changes,
+    ) -> Outcome<()> {
+        let host = self.host;
+        let open = match changes.size {
+            None => None,
+            Some(size) => {
+                self.check_regular(&chosen.file)?;
+                // No file is longer.
+                if i64::try_from(size).is_err() {
+                    return Err(Status::FBIG);
+                }
+                let state = self.resolve(state)?;
+                let handle = &chosen.handle;
+                match is_special(&state) {
+                    true => {
+                        let now = host.now();
+                        host.with_state(|known| known.check_unopened(now, handle, share::WRITE))?;
+                        None
+                    }
+                    false => Some(host.with_state(|known| {
+                        known.file(ticket.client, &state, handle, share::WRITE)
+                    })?),
+                }
+            }
+        };
+        host.set(&chosen.file, open.as_ref(), changes)?;
+        self.answer.set(changes.bitmap());
+        Ok(())
+    }
+
+    fn check_regular(&self, file: &H::File) -> Outcome<()> {
+        match self.host.kind(file) {
+            Kind::Regular => Ok(()),
+            Kind::Directory => Err(Status::ISDIR),
+            Kind::Link => Err(Status::SYMLINK),
+            _ => Err(Status::WRONG_TYPE),
+        }
+    }
+
     /// Says with what credentials a file may be reached. There is no current
     /// file after that (RFC 8881, section 2.6.3.1.1.8).
     fn security(&mut self, file: &H::File) -> Outcome<()> {
@@ -593,8 +754,7 @@ impl<H: Host> Work<'_, H> {
         let (file, change) = match opening.claim {
             Claim::Name(name) => {
                 let directory = self.directory()?;
-                let change = Bitmap::of(&[Attribute::CHANGE]);
-                let change = host.details(&directory, change)?.file.change;
+                let change = self.change_of(&directory)?;
                 (self.look_up(&name)?, change)
             }
             Claim::Current => (self.chosen()?.file.clone(), 0),
@@ -602,12 +762,7 @@ impl<H: Host> Work<'_, H> {
             Claim::Previous => return Err(Status::NO_GRACE),
             Claim::Delegation(_) => return Err(Status::BAD_STATEID),
         };
-        match host.kind(&file) {
-            Kind::Regular => {}
-            Kind::Directory => return Err(Status::ISDIR),
-            Kind::Link => return Err(Status::SYMLINK),
-            _ => return Err(Status::WRONG_TYPE),
-        }
+        self.check_regular(&file)?;
         let handle = host.handle(&file)?;
         let access = opening.access & share::BOTH;
         let owner = opening.owner.to_vec().map_err(|_| Status::DELAY)?;
@@ -646,12 +801,7 @@ impl<H: Host> Work<'_, H> {
         offset: u64,
         count: u32,
     ) -> Outcome<()> {
-        match self.host.kind(&chosen.file) {
-            Kind::Regular => {}
-            Kind::Directory => return Err(Status::ISDIR),
-            Kind::Link => return Err(Status::SYMLINK),
-            _ => return Err(Status::WRONG_TYPE),
-        }
+        self.check_regular(&chosen.file)?;
         let state = self.resolve(state)?;
         let host = self.host;
         let handle = &chosen.handle;
@@ -676,6 +826,18 @@ impl<H: Host> Work<'_, H> {
         self.answer.data(is_end, data);
         Ok(())
     }
+}
+
+/// Whether something is different after an operation, for others as well.
+fn is_change(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::CREATE
+            | Operation::LINK
+            | Operation::REMOVE
+            | Operation::RENAME
+            | Operation::SETATTR
+    )
 }
 
 /// Whether an operation leaves another current file.

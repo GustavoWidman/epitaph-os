@@ -8,17 +8,19 @@ use common::{
     ROOT, SECOND,
 };
 use nfs::{
-    attr::{Attribute, Attributes, Bitmap, Filesystem, Kind, Owner},
+    answer::Answers,
+    attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Kind, Owner},
     handle::{Handle, StateId},
-    ops::{Channel, Claim, Compound, Listing, Open, Operation, Request},
+    ops::{Channel, Claim, Compound, Listing, New, Open, Operation, Request},
     rpc::{self, Credential, Message, Refusal, Target},
-    status::Status,
+    status::{Failure, Status},
     xdr::{Reader, Writer},
 };
 use nfsd::{
     call::{self, Record},
     limits::Limits,
-    serve::serve,
+    request::TARGET_MAX,
+    serve::{serve, Host},
 };
 
 fn tree() -> Files {
@@ -381,27 +383,320 @@ fn a_file_without_attributes_is_listed_with_the_reason() {
     assert_eq!(list(Status::DELAY, &both), Err(Status::DELAY));
 }
 
-#[test]
-fn nothing_can_be_changed() {
-    let files = tree();
-    let mut client = Client::new(&files, "client", 1);
-    let changes = nfs::attr::Changes::default();
-    let status = client.status(|compound| {
-        compound.put_root();
-        compound.create(nfs::ops::New::Directory, b"new", &changes);
-    });
-    assert_eq!(status, Status::ROFS);
-    let set = client.ask(
+fn mode(mode: u32) -> Changes {
+    Changes {
+        mode: Some(mode),
+        ..Changes::default()
+    }
+}
+
+/// Has a request work in the root, and hands on what is said of the last of
+/// its operations, which is the first of `put`.
+fn in_root<T>(
+    client: &mut Client,
+    put: impl FnOnce(&mut Compound),
+    read: impl FnOnce(&mut Answers<'_>) -> nfs::answer::Answer<T>,
+) -> Result<T, Failure> {
+    client.ask(
         |compound| {
             compound.put_root();
-            compound.set_attributes(StateId::ANONYMOUS, &changes);
+            put(compound);
         },
         |mut answers| {
             answers.done(Operation::PUTROOTFH).unwrap();
-            answers.set_attributes()
+            read(&mut answers)
         },
-    );
-    assert_eq!(set, Err(Status::ROFS.into()));
+    )
+}
+
+#[test]
+fn files_are_made() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let mut make = |new, name: &[u8]| {
+        in_root(
+            &mut client,
+            |compound| {
+                compound.create(new, name, &mode(0o700));
+                compound.handle();
+            },
+            |answers| {
+                let (change, set) = answers.create()?;
+                assert_eq!(change.after, change.before + 1);
+                assert_eq!(set, Bitmap::of(&[Attribute::MODE]));
+                answers.handle()
+            },
+        )
+    };
+    for (new, name, kind) in [
+        (New::Directory, "made", Kind::Directory),
+        (New::Link(b"a/b/c"), "symlink", Kind::Link),
+        (New::Fifo, "pipe", Kind::Fifo),
+    ] {
+        let handle = make(new, name.as_bytes()).unwrap();
+        let node = files.look_up(&ROOT, name.as_bytes()).unwrap();
+        // It is the current file behind that.
+        assert_eq!(handle, files.handle_of(node));
+        let nodes = files.nodes.borrow();
+        assert_eq!((nodes[node].kind, nodes[node].mode), (kind, 0o700));
+    }
+    let node = files.look_up(&ROOT, b"symlink").unwrap();
+    assert_eq!(files.nodes.borrow()[node].data, b"a/b/c");
+    let mut fails = |new, name: &[u8]| make(new, name).unwrap_err();
+    assert_eq!(fails(New::Directory, b"made"), Status::EXIST.into());
+    assert_eq!(fails(New::Directory, b".."), Status::BADNAME.into());
+    assert_eq!(fails(New::Directory, b""), Status::INVAL.into());
+    assert_eq!(fails(New::Link(b""), b"new"), Status::INVAL.into());
+    assert_eq!(fails(New::Link(b"a\0b"), b"new"), Status::INVAL.into());
+    let long = [b'a'; TARGET_MAX + 1];
+    assert_eq!(fails(New::Link(&long), b"new"), Status::NAMETOOLONG.into());
+    assert!(make(New::Link(&long[1..]), b"new").is_ok());
+    // A regular file is made by an OPEN, and there is no kind 100.
+    for kind in [1, 8, 100] {
+        let status = client.status_of(2, |writer| {
+            writer.u32(Operation::PUTROOTFH.0);
+            writer.u32(Operation::CREATE.0);
+            writer.u32(kind);
+            writer.opaque(b"regular");
+            Changes::default().write(writer);
+        });
+        assert_eq!(status, Status::BADTYPE);
+    }
+}
+
+#[test]
+fn names_are_given_and_taken_away() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let link = |client: &mut Client, from: &[u8], to: &[u8]| {
+        in_root(
+            client,
+            |compound| {
+                compound.look_up(from);
+                compound.save();
+                compound.put_root();
+                compound.link(to);
+            },
+            |answers| {
+                answers.done(Operation::LOOKUP)?;
+                answers.done(Operation::SAVEFH)?;
+                answers.done(Operation::PUTROOTFH)?;
+                answers.link()
+            },
+        )
+    };
+    let change = link(&mut client, b"fifo", b"second").unwrap();
+    assert_eq!(change.after, change.before + 1);
+    let node = files.look_up(&ROOT, b"fifo").unwrap();
+    assert_eq!(files.look_up(&ROOT, b"second"), Ok(node));
+    let again = link(&mut client, b"fifo", b"second");
+    assert_eq!(again, Err(Status::EXIST.into()));
+    let of_directory = link(&mut client, b"directory", b"other");
+    assert_eq!(of_directory, Err(Status::ISDIR.into()));
+    let remove = |client: &mut Client, name: &[u8]| {
+        in_root(
+            client,
+            |compound| compound.remove(name),
+            |answers| answers.remove(),
+        )
+    };
+    let change = remove(&mut client, b"fifo").unwrap();
+    assert_eq!(change.after, change.before + 1);
+    assert_eq!(remove(&mut client, b"fifo"), Err(Status::NOENT.into()));
+    assert_eq!(files.look_up(&ROOT, b"second"), Ok(node));
+    let full = remove(&mut client, b"directory");
+    assert_eq!(full, Err(Status::NOTEMPTY.into()));
+    // Nothing was saved, and there is nothing in a file.
+    let status = client.status(|compound| {
+        compound.put_root();
+        compound.link(b"new");
+    });
+    assert_eq!(status, Status::NOFILEHANDLE);
+    let status = client.status(|compound| {
+        compound.put_root();
+        compound.look_up(b"second");
+        compound.remove(b"name");
+    });
+    assert_eq!(status, Status::NOTDIR);
+}
+
+#[test]
+fn files_are_renamed() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let mut rename = |from: &[u8], to: &[u8]| {
+        in_root(
+            &mut client,
+            |compound| {
+                compound.look_up(b"directory");
+                compound.save();
+                compound.put_root();
+                compound.rename(from, to);
+            },
+            |answers| {
+                answers.done(Operation::LOOKUP)?;
+                answers.done(Operation::SAVEFH)?;
+                answers.done(Operation::PUTROOTFH)?;
+                answers.rename()
+            },
+        )
+    };
+    let directory = files.look_up(&ROOT, b"directory").unwrap();
+    let file = files.look_up(&directory, b"file").unwrap();
+    // The change of the old directory comes first.
+    files.nodes.borrow_mut()[ROOT].change = 1000;
+    let (from, to) = rename(b"file", b"fifo").unwrap();
+    assert!(from.before < 1000 && from.after > from.before);
+    assert!(to.before == 1000 && to.after > to.before);
+    assert_eq!(files.look_up(&directory, b"file"), Err(Status::NOENT));
+    assert_eq!(files.look_up(&ROOT, b"fifo"), Ok(file));
+    assert_eq!(rename(b"file", b"new"), Err(Status::NOENT.into()));
+    assert_eq!(rename(b"file", b"a/b"), Err(Status::BADNAME.into()));
+    assert_eq!(rename(b".", b"new"), Err(Status::BADNAME.into()));
+    let status = client.status(|compound| {
+        compound.put_root();
+        compound.rename(b"fifo", b"new");
+    });
+    assert_eq!(status, Status::NOFILEHANDLE);
+}
+
+#[test]
+fn attributes_are_set() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let directory = files.look_up(&ROOT, b"directory").unwrap();
+    let file = files.look_up(&directory, b"file").unwrap();
+    let set = |client: &mut Client, node, state, changes: &Changes| {
+        client.ask(
+            |compound| {
+                compound.put(&files.handle_of(node));
+                compound.set_attributes(state, changes);
+            },
+            |mut answers| {
+                answers.done(Operation::PUTFH).unwrap();
+                answers.set_attributes()
+            },
+        )
+    };
+    let changes = Changes {
+        size: Some(4),
+        owner: Some(5),
+        ..mode(0o640)
+    };
+    let none = StateId::ANONYMOUS;
+    assert_eq!(set(&mut client, file, none, &changes), Ok(changes.bitmap()));
+    {
+        let nodes = files.nodes.borrow();
+        let node = &nodes[file];
+        assert_eq!((node.mode, node.owner), (0o640, 5));
+        assert_eq!(node.data, b"some");
+    }
+    let size = |size| Changes {
+        size: Some(size),
+        ..Changes::default()
+    };
+    let mut fails =
+        |node, state, changes: &Changes| set(&mut client, node, state, changes).unwrap_err();
+    assert_eq!(fails(directory, none, &size(0)), Status::ISDIR.into());
+    let pipe = files.look_up(&ROOT, b"fifo").unwrap();
+    assert_eq!(fails(pipe, none, &size(0)), Status::WRONG_TYPE.into());
+    assert_eq!(fails(file, none, &size(1 << 63)), Status::FBIG.into());
+    let unknown = StateId {
+        sequence: 1,
+        other: [7; 12],
+    };
+    assert_eq!(fails(file, unknown, &size(0)), Status::STALE_STATEID.into());
+    let umask = Changes {
+        mode_and_umask: Some((0o666, 0o22)),
+        ..Changes::default()
+    };
+    assert_eq!(fails(file, none, &umask), Status::INVAL.into());
+    // The state is about the size alone.
+    let owner = mode(0o600);
+    assert_eq!(set(&mut client, file, unknown, &owner), Ok(owner.bitmap()));
+    // One that is open to read does not have its size set by that, and one that
+    // others may not write to is left as it is.
+    let mut open = opening(b"owner", Claim::Name(b"file"));
+    let state = open_in_directory(&mut client, &open, 0);
+    let result = set(&mut client, file, state, &size(0));
+    assert_eq!(result, Err(Status::OPENMODE.into()));
+    open.owner = b"other";
+    open_in_directory(&mut client, &open, 2);
+    let result = set(&mut client, file, none, &size(0));
+    assert_eq!(result, Err(Status::LOCKED.into()));
+}
+
+/// Opens a file of the directory of [`tree`], and denies others this.
+fn open_in_directory(client: &mut Client, open: &Open<'_>, deny: u32) -> StateId {
+    let Claim::Name(name) = open.claim else {
+        panic!("not by its name");
+    };
+    client.slots[0] += 1;
+    let (session, sequence) = (client.session, client.slots[0]);
+    let bytes = by_hand(client.minor, 4, |writer| {
+        writer.u32(Operation::SEQUENCE.0);
+        writer.fixed(&session);
+        [sequence, 0, 0, 0]
+            .iter()
+            .for_each(|&word| writer.u32(word));
+        writer.u32(Operation::PUTROOTFH.0);
+        writer.u32(Operation::LOOKUP.0);
+        writer.opaque(b"directory");
+        writer.u32(Operation::OPEN.0);
+        [0, open.access, deny, 0, 0]
+            .iter()
+            .for_each(|&word| writer.u32(word));
+        writer.opaque(open.owner);
+        writer.u32(0);
+        writer.u32(0);
+        writer.opaque(name);
+    });
+    let reply = answer(client.files, &client.peer, client.on, &bytes).expect("an answer");
+    results(&reply, |mut answers| {
+        answers.sequence().unwrap();
+        answers.done(Operation::PUTROOTFH).unwrap();
+        answers.done(Operation::LOOKUP).unwrap();
+        answers.open().unwrap().state
+    })
+}
+
+/// A client that would not hear of a change does not get it.
+#[test]
+fn no_change_is_made_without_room_for_its_answer() {
+    let files = tree();
+    let mut client = Client::stranger(&files, "client", 1);
+    client.introduce().unwrap();
+    let small = Channel {
+        most_reply: 600,
+        most_kept: 512,
+        most_operations: 100,
+        ..CHANNEL
+    };
+    client.create_session(&small).unwrap();
+    let status = client.status(|compound| compound.reclaim_complete());
+    assert_eq!(status, Status::OK);
+    // How often a file is made and moved, with ever less room.
+    let mut statuses = Vec::new();
+    for count in 0..60 {
+        let name = format!("{count}");
+        let status = client.status(|compound| {
+            compound.put_root();
+            (0..count).for_each(|_| compound.access(1));
+            compound.create(New::Directory, name.as_bytes(), &Changes::default());
+        });
+        let is_there = files.look_up(&ROOT, name.as_bytes()).is_ok();
+        assert_eq!(is_there, status == Status::OK, "{count}: {status:?}");
+        statuses.push(status);
+    }
+    assert!(statuses.contains(&Status::OK));
+    assert!(statuses.contains(&Status::REP_TOO_BIG_TO_CACHE));
+}
+
+#[test]
+fn nothing_is_written() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let changes = Changes::default();
     let mut open = opening(b"owner", Claim::Name(b"file"));
     open.access = 2;
     let status = client.status(|compound| {
@@ -491,8 +786,8 @@ fn attributes_are_compared() {
         })
     };
     let change = [1 << Attribute::CHANGE.0];
-    let same = 100_u64.to_be_bytes();
-    let other = 101_u64.to_be_bytes();
+    let known = files.nodes.borrow()[ROOT].change;
+    let [same, other] = [known, known + 1].map(u64::to_be_bytes);
     assert_eq!(compare(Operation::VERIFY, &change, &same), Status::OK);
     assert_eq!(
         compare(Operation::VERIFY, &change, &other),
@@ -783,7 +1078,35 @@ fn operations_need_all_of_their_arguments() {
     let in_session: &[(Operation, &[Part])] = &[
         (Operation::ACCESS, &[Words(&[1])]),
         (Operation::CLOSE, &[Words(&[0]), STATE]),
+        (
+            Operation::CREATE,
+            &[Words(&[2]), Opaque(b"name"), Words(&[2, 0, 2, 4, 0o755])],
+        ),
+        (
+            Operation::CREATE,
+            &[
+                Words(&[5]),
+                Opaque(b"target"),
+                Opaque(b"name"),
+                Words(&[0, 0]),
+            ],
+        ),
+        (
+            Operation::CREATE,
+            &[Words(&[3, 1, 2]), Opaque(b"name"), Words(&[0, 0])],
+        ),
         (Operation::GETATTR, &[Words(&[2, 1, 2])]),
+        (Operation::LINK, &[Opaque(b"name")]),
+        (Operation::REMOVE, &[Opaque(b"name")]),
+        (Operation::RENAME, &[Opaque(b"name"), Opaque(b"other")]),
+        (
+            Operation::SETATTR,
+            &[STATE, Words(&[2, 16, 1 << 22, 24, 0, 1, 1, 0, 5, 0])],
+        ),
+        (
+            Operation::SETATTR,
+            &[STATE, Words(&[2, 0, 16, 8]), Opaque(b"1000")],
+        ),
         (Operation::LOOKUP, &[Opaque(b"name")]),
         (Operation::VERIFY, &[Words(&[1, 16]), Opaque(&[0; 8])]),
         (Operation::NVERIFY, &[Words(&[1, 16]), Opaque(&[0; 8])]),
@@ -923,11 +1246,32 @@ fn requests_may_be_anything() {
     let mut noise = Noise::new(11);
     let mut client = Client::new(&files, "client", 1);
     let (state, handle) = open(&mut client, b"owner");
+    let changes = Changes {
+        size: Some(9),
+        owner: Some(1),
+        ..mode(0o600)
+    };
     for round in 0..30_000 {
         let request = client.request(0, |compound| {
             compound.put(&handle);
-            match round % 5 {
+            match round % 9 {
                 0 => compound.read(state, 0, 100),
+                5 => compound.set_attributes(StateId::ANONYMOUS, &changes),
+                6 => {
+                    compound.put_root();
+                    compound.create(New::Link(b"target"), b"new", &changes);
+                }
+                7 => {
+                    compound.put_root();
+                    compound.save();
+                    compound.rename(b"new", b"other");
+                }
+                8 => {
+                    compound.save();
+                    compound.put_root();
+                    compound.link(b"new");
+                    compound.remove(b"new");
+                }
                 1 => compound.open(&opening(b"other", Claim::Current)),
                 2 => compound.close(state),
                 3 => compound.test_states(&[state; 3]),
