@@ -265,6 +265,7 @@ impl Record {
             && self.datagrams.is_empty()
             && self.sent_datagrams.is_empty()
             && self.socket_filters.is_empty()
+            && self.socket_programs.is_empty()
             && self.socket_attributes.is_empty()
             && self.further_options.is_empty()
             && self.frame_marks.is_empty()

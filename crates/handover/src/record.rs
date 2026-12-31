@@ -19,11 +19,12 @@ use crate::{
         PacketRing, PacketSocket, Payers, PciFunction, Pipe, Places, PosixQueue, Process,
         ProcessTimer, PseudoTerminal, QueueDirectory, QueueEvents, RawSocket, Requests, Route,
         RouteRule, Routing, Rules, Ruleset, Run, Runs, Screen, ScreenText, Segment, SemaphoreSet,
-        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter, Space,
-        SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket, Terminal, Thread, TimedRoute,
-        TimerFd, TrackedConnections, TransmitQueue, TreeHolder, TunDevice, TunQueue, UdpSocket,
-        UnixSocket, Unread, UserNamespace, VariableFile, View, ViewTime, VirtualConsole, Waiting,
-        Watches, WireguardDevice, WireguardPeer, WireguardPrefixes, X86Registers, READS,
+        SemaphoreUndo, SemaphoreWait, SentDatagram, Setting, SocketAttributes, SocketFilter,
+        SocketProgram, Space, SwapArea, SwappedPages, TcpClosed, TcpConnection, TcpSocket,
+        Terminal, Thread, TimedRoute, TimerFd, TrackedConnections, TransmitQueue, TreeHolder,
+        TunDevice, TunQueue, UdpSocket, UnixSocket, Unread, UserNamespace, VariableFile, View,
+        ViewTime, VirtualConsole, Waiting, Watches, WireguardDevice, WireguardPeer,
+        WireguardPrefixes, X86Registers, READS,
     },
     section::{len_of, Found, Section, Sink, Source, Sum, Writer},
     Error, Why,
@@ -142,6 +143,7 @@ pub struct Record {
     pub sent_datagrams: Vec<SentDatagram>,
     /// By their sockets.
     pub socket_filters: Vec<SocketFilter>,
+    pub socket_programs: Vec<SocketProgram>,
     pub socket_attributes: Vec<SocketAttributes>,
     pub further_options: Vec<FurtherOptions>,
     /// By their sockets, and in the order of the frames.
@@ -376,6 +378,7 @@ impl Record {
             datagrams: Vec::new(),
             sent_datagrams: Vec::new(),
             socket_filters: Vec::new(),
+            socket_programs: Vec::new(),
             socket_attributes: Vec::new(),
             further_options: Vec::new(),
             frame_marks: Vec::new(),
@@ -604,6 +607,7 @@ impl Record {
         all(taker, &self.frames)?;
         all(taker, &self.notices)?;
         all(taker, &self.socket_filters)?;
+        all(taker, &self.socket_programs)?;
         all(taker, &self.socket_attributes)?;
         all(taker, &self.further_options)?;
         all(taker, &self.frame_marks)?;
@@ -816,6 +820,7 @@ pub(crate) struct Parts {
     datagrams: Vec<Datagrams>,
     sent_datagrams: Vec<SentDatagram>,
     socket_filters: Vec<SocketFilter>,
+    socket_programs: Vec<SocketProgram>,
     socket_attributes: Vec<SocketAttributes>,
     further_options: Vec<FurtherOptions>,
     frame_marks: Vec<FrameMarks>,
@@ -970,6 +975,7 @@ impl Parts {
             Datagrams::KIND => found.read_into(&mut self.datagrams),
             SentDatagram::KIND => found.read_into(&mut self.sent_datagrams),
             SocketFilter::KIND => found.read_into(&mut self.socket_filters),
+            SocketProgram::KIND => found.read_into(&mut self.socket_programs),
             SocketAttributes::KIND => found.read_into(&mut self.socket_attributes),
             FurtherOptions::KIND => found.read_into(&mut self.further_options),
             FrameMarks::KIND => found.read_into(&mut self.frame_marks),
@@ -1143,6 +1149,7 @@ impl Parts {
             datagrams: self.datagrams,
             sent_datagrams: self.sent_datagrams,
             socket_filters: self.socket_filters,
+            socket_programs: self.socket_programs,
             socket_attributes: self.socket_attributes,
             further_options: self.further_options,
             frame_marks: self.frame_marks,

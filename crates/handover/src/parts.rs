@@ -264,6 +264,7 @@ sections! {
     88 Frames "frames" version 1,
     89 Notices "netlink messages" version 1,
     84 SocketFilter "socket filter" version 1,
+    169 SocketProgram "BPF program of a socket" version 1,
     132 SocketAttributes "socket attributes" version 1,
     133 FurtherOptions "further socket options" version 1,
     134 FrameMarks "marks of frames" version 1,

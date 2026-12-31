@@ -1885,6 +1885,7 @@ fn bpf_programs() -> Vec<BpfProgram> {
         program(9, BpfPurpose::Packets, &loads),
         program(12, binds, &ends),
         program(13, BpfPurpose::Devices, &ends),
+        program(14, BpfPurpose::Filter, &ends),
     ]
 }
 
@@ -3063,6 +3064,7 @@ fn machine_and_program() -> Record {
         datagrams: Vec::new(),
         sent_datagrams: Vec::new(),
         socket_filters: Vec::new(),
+        socket_programs: Vec::new(),
         socket_attributes: Vec::new(),
         further_options: Vec::new(),
         frame_marks: Vec::new(),
