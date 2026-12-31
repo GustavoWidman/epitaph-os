@@ -196,14 +196,19 @@ pub struct RecvFlags {
     pub dont_wait: bool,
 }
 
-/// A datagram that is being put together. Its first piece settles where it
-/// goes and how, whatever becomes of the socket before the last one.
-struct Outgoing {
+/// Where a datagram goes, and how.
+struct Way {
     src: SocketAddr,
     dst: SocketAddr,
     options: Common,
     path: super::Path,
     segment: u16,
+}
+
+/// A datagram that is being put together. Its first piece settles where it
+/// goes and how, whatever becomes of the socket before the last one.
+struct Outgoing {
+    way: Way,
     data: Bytes,
 }
 
@@ -698,86 +703,30 @@ impl UdpSocket {
         if state.write_shut {
             return Err(Errno::EPIPE);
         }
-        // Only the connected destination without per-message routing
-        // overrides can use a route saved by an earlier send.
-        let connected = to.is_none()
-            && asked.source.is_none()
-            && asked.device.is_none()
-            && asked.wishes.mark.is_none()
-            && asked.tos.is_none()
-            && !state.options.freebind;
         // The first piece of a datagram waits for room, for all of them.
         let is_first = state.pending.is_none();
         let mut outgoing = if let Some(mut first) = state.pending.take() {
             join(&mut first.data, data);
             first
-        } else if let Some(path) = state
-            .local_path
-            .filter(|p| connected && p.local == Some(self.net.generation()))
-        {
-            Outgoing {
-                src: state.local.expect("connected"),
-                dst: state.remote.expect("connected"),
-                options: asked.over(state.options),
-                path,
-                segment: asked.segment.unwrap_or(state.segment),
-                data: mem::take(data),
-            }
         } else {
-            let dst = match to {
-                Some(to) => destination(to),
-                None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
-            };
-            if dst.port() == 0 {
-                return Err(Errno::EINVAL);
-            }
-            let options = asked.over(state.options);
-            let local = state.local.expect("bound");
-            let mut bound = local;
-            if let Some(source) = asked.source.filter(|ip| !ip.is_unspecified()) {
-                bound.set_ip(source);
-            }
-            if asked.source.is_some() || options.freebind {
-                options.check_source(&self.net, bound.ip())?;
-            }
-            let flow = options.flow(ip::UDP, bound, dst);
-            let path = options.path(&self.net, flow)?;
-            if path.broadcast && !options.broadcast {
-                return Err(Errno::EACCES);
-            }
-            let src = match bound.ip() {
-                _ if dst.ip().is_multicast() => match flow.src {
-                    Some(source) => source,
-                    None => path.source()?,
-                },
-                ip if ip.is_unspecified() || ip.is_multicast() => path.source()?,
-                ip if path.source != Some(ip) && self.net.is_broadcast(ip) => path.source()?,
-                ip if ip.is_ipv4() == dst.is_ipv4() => ip,
-                _ => return Err(Errno::ENETUNREACH),
-            };
-            if connected && path.local.is_some() && src == local.ip() && !dst.ip().is_multicast() {
-                state.local_path = Some(path);
-            }
             Outgoing {
-                src: SocketAddr::new(src, local.port()),
-                dst,
-                options,
-                path,
-                segment: asked.segment.unwrap_or(state.segment),
+                way: self.way(&mut state, to, asked)?,
                 data: mem::take(data),
             }
         };
-        let Outgoing { dst, options, .. } = &outgoing;
+        let Way {
+            dst, options, path, ..
+        } = &outgoing.way;
         let whole = outgoing.data.len();
         if whole > max_payload(dst.ip()) {
             if dst.is_ipv4() && whole > usize::from(u16::MAX) {
                 return Err(Errno::EMSGSIZE);
             }
-            let too_long = options.no_packet(&outgoing.path, true);
+            let too_long = options.no_packet(path, true);
             return Err(self.too_long(state, *dst, too_long));
         }
         let most = state.options.send_space();
-        if is_first && self.net.may_wait(&outgoing.path) && !self.buffer.has_room(most) {
+        if is_first && self.net.may_wait(path) && !self.buffer.has_room(most) {
             *data = mem::take(&mut outgoing.data);
             return Ok(Prepared::NoRoom);
         }
@@ -786,6 +735,73 @@ impl UdpSocket {
             return Ok(Prepared::Waits);
         }
         self.build(outgoing, state).map(Prepared::Leaves)
+    }
+
+    /// The way of a datagram to `to`, or to the connected peer, as `asked`.
+    #[inline]
+    fn way(&self, state: &mut State, to: Option<SocketAddr>, asked: &Asked) -> Result<Way, Errno> {
+        // Only the connected destination without per-message routing
+        // overrides can use a route saved by an earlier send.
+        let connected = to.is_none()
+            && asked.source.is_none()
+            && asked.device.is_none()
+            && asked.wishes.mark.is_none()
+            && asked.tos.is_none()
+            && !state.options.freebind;
+        let segment = asked.segment.unwrap_or(state.segment);
+        if let Some(path) = state
+            .local_path
+            .filter(|p| connected && p.local == Some(self.net.generation()))
+        {
+            return Ok(Way {
+                src: state.local.expect("connected"),
+                dst: state.remote.expect("connected"),
+                options: asked.over(state.options),
+                path,
+                segment,
+            });
+        }
+        let dst = match to {
+            Some(to) => destination(to),
+            None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
+        };
+        if dst.port() == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let options = asked.over(state.options);
+        let local = state.local.expect("bound");
+        let mut bound = local;
+        if let Some(source) = asked.source.filter(|ip| !ip.is_unspecified()) {
+            bound.set_ip(source);
+        }
+        if asked.source.is_some() || options.freebind {
+            options.check_source(&self.net, bound.ip())?;
+        }
+        let flow = options.flow(ip::UDP, bound, dst);
+        let path = options.path(&self.net, flow)?;
+        if path.broadcast && !options.broadcast {
+            return Err(Errno::EACCES);
+        }
+        let src = match bound.ip() {
+            _ if dst.ip().is_multicast() => match flow.src {
+                Some(source) => source,
+                None => path.source()?,
+            },
+            ip if ip.is_unspecified() || ip.is_multicast() => path.source()?,
+            ip if path.source != Some(ip) && self.net.is_broadcast(ip) => path.source()?,
+            ip if ip.is_ipv4() == dst.is_ipv4() => ip,
+            _ => return Err(Errno::ENETUNREACH),
+        };
+        if connected && path.local.is_some() && src == local.ip() && !dst.ip().is_multicast() {
+            state.local_path = Some(path);
+        }
+        Ok(Way {
+            src: SocketAddr::new(src, local.port()),
+            dst,
+            options,
+            path,
+            segment,
+        })
     }
 
     /// Builds the datagram and delivers it, without the lock of the socket.
@@ -812,17 +828,31 @@ impl UdpSocket {
     #[inline(never)]
     fn build(
         &self,
-        outgoing: Outgoing,
-        mut state: IrqSpinLockGuard<'_, State>,
+        Outgoing { way, data }: Outgoing,
+        state: IrqSpinLockGuard<'_, State>,
     ) -> Result<Built<'_>, Errno> {
-        let Outgoing {
+        let mut queue = Queue::new(&self.net);
+        let left = self.build_in(&mut queue, &way, Payload::from_bytes(data), state)?;
+        Ok(Built { queue, left })
+    }
+
+    /// [`Self::build`] for the end of `out`. Returns what the error queue gets
+    /// once it has left.
+    #[inline]
+    fn build_in(
+        &self,
+        out: &mut Queue,
+        way: &Way,
+        data: Payload,
+        mut state: IrqSpinLockGuard<'_, State>,
+    ) -> Result<Option<Left>, Errno> {
+        let &Way {
             src,
             dst,
-            options,
+            ref options,
             path,
             segment,
-            data,
-        } = outgoing;
+        } = way;
         let length = data.len();
         let ip_header = if dst.is_ipv4() { 20 } else { 40 };
         let size = usize::from(segment);
@@ -850,7 +880,6 @@ impl UdpSocket {
             dont_fragment,
             offload: true,
         };
-        let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         // Take the output hook decision once. With no rewriting rules
         // the socket already knows the exact IP header and length.
@@ -891,7 +920,7 @@ impl UdpSocket {
             checksum: 0,
         }
         .emit(&mut header);
-        let mut packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        let mut packet = ip::build(&route, ip::UDP, &header, 6, data);
         if no_check {
             // No device is to fill it in: 0 says that there is none.
             packet.checksum = net::bytes::Checksum::Valid;
@@ -928,7 +957,7 @@ impl UdpSocket {
             }
         });
         out.send_from(packet, sender);
-        Ok(Built { queue: out, left })
+        Ok(left)
     }
 
     /// The error of a datagram for `dst` that is `too_long`, which goes on the
