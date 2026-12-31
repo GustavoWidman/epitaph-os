@@ -35,7 +35,7 @@ use super::{
 use crate::{
     aio,
     arch::{CurrentArch, Debug, Registers, User, UserFrame},
-    block::{loop_device, mapper, settings::recorded as disk_settings, stack},
+    block::{loop_device, mapper, settings::recorded as disk_settings, stack, zram},
     cgroup, eventfd,
     fs::{
         autofs, nameless,
@@ -435,6 +435,7 @@ fn without_programs(
     on_disks.leave(&mut record);
     record.lower_disks = lowers;
     mapper::record::leave(&mut record)?;
+    zram::record::leave(&mut record)?;
     cgroup::record::leave(&mut record)?;
     bpf::record::leave(&mut record)?;
     Ok(record)

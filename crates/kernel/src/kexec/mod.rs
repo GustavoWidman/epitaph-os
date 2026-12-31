@@ -35,7 +35,7 @@ use handover::{
 use crate::cmdline;
 use crate::{
     arch::kexec::{mask_lines, quiet_cpu, quiet_platform},
-    block::{lower::Looked, mapper, Shutdown},
+    block::{lower::Looked, mapper, zram, Shutdown},
     console, device, fatal,
     fs::{
         self,
@@ -343,6 +343,7 @@ struct Still {
     files: Option<Rest>,
     servers: Option<nfs::Rest>,
     clock: Option<wall::Held>,
+    disks: Option<zram::record::Held>,
     swap: Option<swap::record::Held>,
     programs: Option<Freeze>,
     gate: Option<Gate>,
@@ -422,6 +423,8 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     }
     let rest = still.files.insert(rest::begin_after(starts)?);
     steps::end("files at rest");
+    // Swap may have a page on its way there, which stays where it is then.
+    still.disks = Some(zram::record::Held::begin()?);
     still.clock = Some(wall::hold());
     let quiet = still.network.insert(quiet_network()?);
     steps::end("network at rest");

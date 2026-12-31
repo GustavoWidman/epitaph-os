@@ -333,6 +333,9 @@ fn expect_what_was_left(record: &Record) {
         fail(format_args!("cannot go on with the loop disks: {why}"));
     }
     block::number_past(record);
+    if let Err(why) = block::zram::record::go_on(record) {
+        fail(format_args!("cannot go on with the disks in memory: {why}"));
+    }
     block::settings::expect(&record.disk_settings);
     if let Err(why) = terminal::vt::record::expect(record) {
         fail(format_args!(

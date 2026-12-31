@@ -37,7 +37,7 @@ pub(crate) use heap::{alloc_at_hand, object_if_left, slabs, Slabs, SLAB_SIZES};
 pub use heap::{bytes_taken, shared_size, slab_share, zeroes_if_spare};
 use left::Left;
 pub(crate) use report::Report;
-pub use row::{kept_page, Row};
+pub use row::{kept_page, page_of, Row};
 
 use core::{
     fmt, ptr,

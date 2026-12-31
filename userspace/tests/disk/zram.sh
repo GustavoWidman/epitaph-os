@@ -176,10 +176,10 @@ for seed in range(8):
     children.append(child)
 assert [os.waitpid(child, 0)[1] for child in children] == [0] * 8
 
-# The next kernel does not find what is in the memory of this one.
+# It does not keep another kernel from starting.
 survey = Path("/sys/kernel/epitaph_handover")
 if survey.exists():
-    assert f"disks: {name} is in memory\n" in survey.read_text()
+    assert name not in survey.read_text()
 
 # Its size stays while somebody has it open.
 refused(errno.EBUSY, write, sys / "reset", "1")

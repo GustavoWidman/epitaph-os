@@ -1,8 +1,11 @@
 //! Has programs go on with pages in swap under one kernel after another. The
 //! areas are a partition, a slow disk, one that is encrypted with a key that
-//! nobody else has, and a file, and stay on. Each program looks itself whether
-//! its memory is as it was, also of pages that others have as well, and one
-//! never stops to send pages out and to bring them back.
+//! nobody else has, a disk in memory and a file, and stay on. Each program looks
+//! itself whether its memory is as it was, also of pages that others have as
+//! well, and one never stops to send pages out and to bring them back.
+//!
+//! Other disks in memory go on as well: one with a filesystem, one that a
+//! program has open, and one without a size.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -48,6 +51,8 @@ const PARTITION: u64 = 2;
 /// The encrypted disk, which is on the partition before that one.
 const SECRET: &str = "/dev/mapper/secret";
 const START_MIB: u64 = 5;
+/// `BLKDISCARD`.
+const DISCARD: u64 = 0x1277;
 
 fn main() -> ! {
     let next = Next::on_disk();
@@ -56,6 +61,7 @@ fn main() -> ! {
     mount_all();
     let areas = Areas::new();
     let (children, group, shared) = children();
+    let mut in_memory = InMemory::new();
     is_refused_with_another_header(&next, &areas, &children);
     for number in 1..=KERNELS {
         let options = match number {
@@ -63,11 +69,14 @@ fn main() -> ! {
             _ => "",
         };
         next.load_with(number, options);
-        let before = (areas.describe(), counted(&group));
+        in_memory.write(number);
+        let before = (areas.describe(), counted(&group), in_memory.describe());
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
         compare(&before.0, &areas.describe());
         is_counted(before.1, counted(&group));
+        compare(&before.2, &in_memory.describe());
+        in_memory.is_whole();
         children.iter().for_each(Child::look);
         shared.is_whole();
         shared.push_out();
@@ -79,6 +88,7 @@ fn main() -> ! {
     children.iter().for_each(Child::look);
     shared.is_whole();
     children.into_iter().for_each(Child::end);
+    in_memory.end();
     // Another one gets on as well.
     swapon(FILE, 0);
     swapoff(FILE);
@@ -125,9 +135,9 @@ fn table() -> String {
     must(fs::read_to_string("/proc/swaps"), "/proc/swaps")
 }
 
-/// A partition, a whole disk that is slow, an encrypted one, and a file on the
-/// root.
-struct Areas([String; 4]);
+/// A partition, a whole disk that is slow, an encrypted one, one in memory, and a
+/// file on the root.
+struct Areas([String; 5]);
 
 impl Areas {
     fn new() -> Self {
@@ -149,12 +159,14 @@ impl Areas {
         );
         must(must(File::open(FILE), FILE).sync_all(), FILE);
         encrypt(&format!("{whole}1"));
-        for path in [&part, &slow, SECRET, FILE] {
+        let memory = in_memory("16M");
+        for path in [&part, &slow, SECRET, &memory, FILE] {
             tool("mkswap", &["-q", path], "");
         }
         swapon(&part, PREFER);
         swapon(&slow, PREFER);
         swapon(SECRET, PREFER);
+        swapon(&memory, PREFER);
         swapon(FILE, 0);
         // That keeps nobody from writing to an area that is on.
         let device = must(File::open(&slow), &slow);
@@ -167,7 +179,13 @@ impl Areas {
         must(call(Sys::ioctl, args), "BLKROSET");
         // The table of areas has what the name leads to.
         let secret = must(fs::canonicalize(SECRET), SECRET);
-        Self([part, slow, secret.display().to_string(), FILE.into()])
+        Self([
+            part,
+            slow,
+            secret.display().to_string(),
+            memory,
+            FILE.into(),
+        ])
     }
 
     /// The areas but for what is in them, and what there is of swap.
@@ -219,6 +237,177 @@ fn encrypt(below: &str) {
     let sectors = 4 * MIB / 512;
     let table = format!("0 {sectors} crypt aes-xts-plain64 {key} 0 {below} 0\n");
     tool("dmsetup", &["create", "secret"], &table);
+}
+
+/// The directory of the disk `path` below `/sys`.
+fn attributes(path: &str) -> String {
+    path.replacen("/dev", "/sys/block", 1)
+}
+
+fn set(path: &str, name: &str, value: &str) {
+    let file = format!("{}/{name}", attributes(path));
+    must(fs::write(&file, value), &file);
+}
+
+/// Adds a disk in memory that has as many bytes as `size` says, or none, and
+/// returns its path.
+fn in_memory(size: &str) -> String {
+    const ADD: &str = "/sys/class/zram-control/hot_add";
+    let number = must(fs::read_to_string(ADD), ADD);
+    let path = format!("/dev/zram{}", number.trim());
+    if !size.is_empty() {
+        set(&path, "disksize", size);
+    }
+    path
+}
+
+/// Disks in memory that are no areas, and what is on them.
+struct InMemory {
+    /// It has a filesystem, which is mounted at [`InMemory::PLACE`].
+    mounted: String,
+    /// It is open, and has these pages.
+    path: String,
+    open: File,
+    pages: Vec<[u8; PAGE]>,
+    /// It has no size.
+    new: String,
+    rng: Rng,
+}
+
+impl InMemory {
+    const PLACE: &str = "/memory";
+    const MIB: usize = 4;
+
+    fn new() -> Self {
+        let mounted = in_memory("32M");
+        tool("mkfs.ext4", &["-q", &mounted], "");
+        make(Self::PLACE);
+        mount(&mounted, Self::PLACE, "ext4", 0, "");
+        let path = in_memory("4M");
+        set(&path, "mem_limit", "3M");
+        set(&path, "queue/read_ahead_kb", "64");
+        let mut options = File::options();
+        let open = must(options.read(true).write(true).open(&path), &path);
+        let mut own = Self {
+            mounted,
+            path,
+            open,
+            pages: vec![[0; PAGE]; Self::MIB * MIB / PAGE],
+            new: in_memory(""),
+            rng: Rng(300),
+        };
+        (0..own.pages.len()).for_each(|page| own.write_page(page));
+        own
+    }
+
+    /// Fills `page` with text, with the same four bytes over and over, or with
+    /// noise.
+    fn write_page(&mut self, page: usize) {
+        let seed = self.rng.word();
+        let mut words = Rng(seed | 1);
+        let text = format!("page {page} of a disk in memory, as {seed:x} has it. ");
+        let mut text = text.bytes().cycle();
+        let bytes = &mut self.pages[page];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = match seed % 5 {
+                0 => words.word() as u8,
+                1 => seed.to_le_bytes()[at % 4],
+                _ => text.next().expect("it has no end"),
+            };
+        }
+        let written = self.open.write_all_at(bytes, (page * PAGE) as u64);
+        must(written, &self.path);
+    }
+
+    /// Writes something for the kernel with this `number` to go on with.
+    fn write(&mut self, number: u32) {
+        for _ in 0..100 {
+            let page = self.rng.below(self.pages.len());
+            self.write_page(page);
+        }
+        must(self.open.sync_all(), &self.path);
+        let page = self.rng.below(self.pages.len());
+        self.pages[page] = [0; PAGE];
+        let range = [(page * PAGE) as u64, PAGE as u64];
+        let args = [self.open.as_raw_fd() as u64, DISCARD, range.as_ptr() as u64];
+        must(call(Sys::ioctl, args), "BLKDISCARD");
+        must(fs::write(Self::file(number), Self::text(number)), "a file");
+    }
+
+    fn file(number: u32) -> String {
+        format!("{}/{number}", Self::PLACE)
+    }
+
+    /// What is in the file that is there from the start of kernel `number` on.
+    fn text(number: u32) -> String {
+        let line = |line: u32| format!("line {line} for kernel {number}\n");
+        (0..number * 5000).map(line).collect()
+    }
+
+    /// What `/sys` says of the disks. Nobody writes to the last two, and nothing
+    /// is said of what is in the first.
+    fn describe(&self) -> Vec<(String, String)> {
+        const ALL: [&str; 7] = [
+            "disksize",
+            "initstate",
+            "comp_algorithm",
+            "queue/read_ahead_kb",
+            "diskseq",
+            "size",
+            "ro",
+        ];
+        let read = |path: &str, name: &str| {
+            let file = format!("{}/{name}", attributes(path));
+            let text = must(fs::read_to_string(&file), &file);
+            (file, text)
+        };
+        let all = [&self.mounted, &self.path, &self.new];
+        let all = all
+            .into_iter()
+            .flat_map(|path| ALL.map(|name| read(path, name)));
+        let quiet = [&self.path, &self.new];
+        let quiet = quiet
+            .into_iter()
+            .flat_map(|path| ["mm_stat", "io_stat"].map(|name| read(path, name)));
+        all.chain(quiet).collect()
+    }
+
+    fn is_whole(&self) {
+        for (page, wanted) in self.pages.iter().enumerate() {
+            let mut found = [0; PAGE];
+            let read = self.open.read_exact_at(&mut found, (page * PAGE) as u64);
+            must(read, &self.path);
+            expect(
+                found == *wanted,
+                true,
+                &format!("whether page {page} is whole"),
+            );
+        }
+        for number in (1..).take_while(|&number| Path::new(&Self::file(number)).exists()) {
+            let text = must(fs::read_to_string(Self::file(number)), "a file");
+            expect(text == Self::text(number), true, "whether a file is whole");
+        }
+    }
+
+    /// Nobody holds them any more than they should, so all can go.
+    fn end(self) {
+        self.is_whole();
+        must(stay::unmount(Self::PLACE, 0), Self::PLACE);
+        tool("e2fsck", &["-fn", &self.mounted], "");
+        let Self {
+            mounted,
+            path,
+            open,
+            new,
+            ..
+        } = self;
+        drop(open);
+        for path in [mounted, path, new] {
+            let number = path.trim_start_matches("/dev/zram");
+            let removed = fs::write("/sys/class/zram-control/hot_remove", number);
+            must(removed, "hot_remove");
+        }
+    }
 }
 
 /// Memory of which each page has numbers of its own.

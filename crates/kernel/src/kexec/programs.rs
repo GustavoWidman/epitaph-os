@@ -493,7 +493,15 @@ impl Holding {
         &self.record
     }
 
-    /// The frames of all runs, by number, and each once.
+    /// All frames that the record names, by number, and each once.
+    fn all_frames(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let of_disks = self.record.memory_frames.iter();
+        let of_disks = of_disks.flat_map(|own| &own.frames);
+        let of_disks = of_disks.map(|&frame| frame.into()..u64::from(frame) + 1);
+        self.frames().chain(of_disks)
+    }
+
+    /// Those of all runs, which control groups pay for.
     fn frames(&self) -> impl Iterator<Item = Range<u64>> + '_ {
         let runs = self.record.runs.iter().flat_map(|runs| &runs.runs);
         let alone = runs.filter(|run| !run.marks.contains(RunMarks::COPIED));
@@ -563,7 +571,7 @@ impl Programs {
             frames
         };
         // It could not refuse any more.
-        let kept = holding.frames().chain(own.iter().cloned());
+        let kept = holding.all_frames().chain(own.iter().cloned());
         let kept: u64 = kept.map(|frames| frames.end - frames.start).sum();
         let needs = pages_to_read(holding.record(), record_sum.len)
             + pages_to_mount(holding.record())
@@ -581,7 +589,7 @@ impl Programs {
             );
             return Err(Errno::ENOMEM);
         }
-        for frames in holding.frames().chain(own) {
+        for frames in holding.all_frames().chain(own) {
             bitmap.mark(frames)?;
         }
         // For a test that what it needs is enough.
@@ -670,7 +678,7 @@ impl Programs {
         let own = [&self.written.0, &self.bitmap.memory];
         let own = own.into_iter().chain(&self.lists);
         let own = own.flat_map(frames_in);
-        self.holding.frames().chain(own)
+        self.holding.all_frames().chain(own)
     }
 }
 

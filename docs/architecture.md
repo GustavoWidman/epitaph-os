@@ -1088,6 +1088,8 @@ The `zram` crate has the store, without locks and without `unsafe`, over frames 
 
 The driver does a request on the CPU that submits it, and is done with it on return. Each CPU has a buffer for a page and one for what it comes to, with lz4's table of 8 KiB, so nothing large is on the stack. The page is copied there first, as a program may still write to it. The disk is in up to 16 parts, more the larger it is, and pages next to each other are in different ones. Each part has a lock, which is held to copy an object and to move another, and never to compress. The frames that a page may need are there before the lock is taken, and the memory for a list that has to become longer is asked for without it, after which the page starts again. If there is none, or the disk would have more than `mem_limit`, the write fails and the page keeps what it had.
 
+The [next kernel](boot.md#programs-that-go-on-under-the-next-kernel) goes on with the frames. For each part of a disk the record has the numbers of the frames of its table, of each list of objects and of the pages that have a frame of their own, and the counters. The next kernel takes these frames before it gives any memory away and builds the lists again, so a page stays as it was compressed. What the frames hold is therefore a format that several kernels read, and another way to lay it out needs another version of that section.
+
 What the store reads back is checked: the length and the place in the entry, the number at the start of the object, and that the bytes make one whole page. If any of it is wrong, the read of that page fails with `EIO`.
 
 ### Device mapper

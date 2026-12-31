@@ -1255,7 +1255,8 @@ fn next_sequence() -> u64 {
 pub(crate) fn number_past(record: &handover::Record) {
     let loops = record.loop_disks.iter().map(|disk| disk.sequence);
     let mapped = record.mapped_disks.iter().map(|disk| disk.sequence);
-    let last = loops.chain(mapped).max().unwrap_or(0);
+    let in_memory = record.memory_disks.iter().map(|disk| disk.sequence);
+    let last = loops.chain(mapped).chain(in_memory).max().unwrap_or(0);
     SEQUENCE.fetch_max(last, Ordering::Relaxed);
 }
 
