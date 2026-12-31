@@ -190,9 +190,9 @@ pub struct Task {
     pub(super) sleeps: sleepers::Place<Task, Due>,
     /// The control group the task is in, if not the root.
     place: IrqSpinLock<Option<Place>>,
-    /// Whether there is a `place`, so that a task without one takes no
-    /// lock to find out.
-    placed: AtomicBool,
+    /// What a switch from or to the task has to see to. Each bit is one of
+    /// [`Marks`], and changes under the lock of the CPU the task is on.
+    marks: AtomicU8,
     /// What the task counts as in the pressure of its groups.
     pub(super) stalls: Stalls,
     pub(crate) work: TaskWork,
@@ -259,6 +259,15 @@ impl cgroup::cpu::Task for Task {
     }
 }
 
+/// The bits of `Task::marks`.
+pub(super) struct Marks;
+
+impl Marks {
+    /// There is a `place`, so that a task without one takes no lock to find
+    /// out.
+    pub const PLACED: u8 = 1 << 0;
+}
+
 /// Whether a task had to [wait for long](super::STARVES) for a CPU: since it
 /// last woke up, or before it last went to sleep. That holds until the next time
 /// that it sleeps, as a balancer sees only tasks that wait, and a wait is over
@@ -321,7 +330,7 @@ impl Task {
             queue_place: sorted::Place::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
-            placed: AtomicBool::new(false),
+            marks: AtomicU8::new(0),
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
@@ -379,7 +388,7 @@ impl Task {
             queue_place: sorted::Place::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
-            placed: AtomicBool::new(false),
+            marks: AtomicU8::new(0),
             stalls: Stalls::new(),
             work: TaskWork::new(),
             closing: IrqSpinLock::new(None),
@@ -738,11 +747,23 @@ impl Task {
     }
 
     pub(super) fn is_placed(&self) -> bool {
-        self.placed.load(Ordering::Relaxed)
+        self.has_mark(Marks::PLACED)
+    }
+
+    #[inline]
+    pub(super) fn has_mark(&self, mark: u8) -> bool {
+        self.marks.load(Ordering::Relaxed) & mark != 0
+    }
+
+    pub(super) fn set_mark(&self, mark: u8, is_set: bool) {
+        match is_set {
+            true => self.marks.fetch_or(mark, Ordering::Relaxed),
+            false => self.marks.fetch_and(!mark, Ordering::Relaxed),
+        };
     }
 
     pub(super) fn change_place(&self, place: Option<Place>) {
-        self.placed.store(place.is_some(), Ordering::Relaxed);
+        self.set_mark(Marks::PLACED, place.is_some());
         *self.place.lock() = place;
     }
 
