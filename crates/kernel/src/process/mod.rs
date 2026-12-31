@@ -1575,7 +1575,7 @@ impl Mm {
 
     /// Whether its tables are those of `root`, which stay for as long as this
     /// does.
-    #[cfg(feature = "ktest")]
+    #[cfg(feature = "kvm")]
     pub fn has_root(&self, root: &Arc<Root>) -> bool {
         Arc::ptr_eq(&self.root, root)
     }

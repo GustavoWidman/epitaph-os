@@ -192,12 +192,12 @@ pub(super) fn clear_before_halt() {
 
 /// Whether to clear them, with a `verw` of a word in memory, just before a guest
 /// goes on.
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub(super) fn clears_for_guests() -> bool {
     buffers().guests
 }
 
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 fn buffers() -> errata::x86_64::buffers::Buffers {
     let first = FIRST.get();
     first
