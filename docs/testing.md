@@ -1179,6 +1179,8 @@ EPITAPH_TIMEOUT_SCALE=4 unshare -rn userspace/tests/apps/lib/outside.py \
 
 `disk::zram` adds disks in memory, gives one a size and writes pages of each kind to it: some of one word, some that lz4 makes smaller and some that it does not. It compares `mm_stat` with what it wrote, discards some, fills the disk up to its `mem_limit`, has eight processes write and read at once with `O_DIRECT`, and makes an ext4 filesystem there. The tests of the `zram` crate compare the store with a map of pages over random writes and discards, and damage its frames, after which a page must be right or refused. They also take a store apart into the numbers of its frames, build it again from these, and read frames that are in the repository byte by byte.
 
+The tests of the `zstd` crate open blocks that zstd 1.6.0 made of pages which the tests make again, each named by the page and the level, and compare how short their own come out with those of level 1. They pack pages of repeats, text and noise into rooms of any size, and open them again. 200,000 blocks with damage and 200,000 random ones, the same in each run, each have to become a whole page or be refused. `cargo test -p zstd write_known_pages -- --ignored` writes the pages to `zstd-pages` in the directory for temporary files, from which other blocks can be made.
+
 `apps::loop_io` uses fio with libaio and `O_DIRECT` on the disk, with a buffered 128 MiB file on ext4 underneath. Each combination of direction, sequential 128 KiB or random 4 KiB requests and queue depth 1 or 32 runs for two seconds. Run the two guests in turn with `--kernel both --release --jobs 1`. The numbers include the effect of the backing file's warm page cache.
 
 ### Linux Test Project

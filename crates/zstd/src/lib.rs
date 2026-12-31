@@ -3,8 +3,10 @@
 //! A page becomes one compressed block of [RFC 8878], without the header of a
 //! frame around it, as that would be the same for every page. No block refers to
 //! what came before it, so there are no dictionaries, and no table is used again.
-//! [`Opener`] reads any that a page can be, whoever made it, and asks for no memory
-//! once it is there.
+//! [`Packer`] makes a page such a block, and [`Opener`] reads any that a page can
+//! be, whoever made it.
+//!
+//! Neither asks for memory once it is there.
 //!
 //! [RFC 8878]: https://www.rfc-editor.org/rfc/rfc8878
 
@@ -20,12 +22,14 @@ mod huffman;
 mod literals;
 mod matches;
 mod open;
+mod pack;
 #[cfg(test)]
 mod tests;
 
 use alloc::{boxed::Box, vec::Vec};
 
 pub use open::Opener;
+pub use pack::Packer;
 
 /// The bytes of a page.
 pub const PAGE: usize = 4096;

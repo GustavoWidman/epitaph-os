@@ -4,9 +4,9 @@
 //! comes, and one more for each bit that its code is shorter than the longest.
 
 use crate::{
-    bits::Backward,
+    bits::{Backward, Full, Writer},
     codes::{Range, MOST},
-    fse::{self, Cell, State, MOST_STATES},
+    fse::{self, Cell, State, Table, MOST_STATES},
     Broken,
 };
 
@@ -196,4 +196,246 @@ fn read_byte(input: &mut Backward, bits: u32, bytes: &Bytes) -> u8 {
     let entry = bytes[input.peek(bits) as usize % bytes.len()];
     input.skip(u32::from(entry & 0xff));
     (entry >> 8) as u8
+}
+
+#[derive(Clone, Copy)]
+struct Code {
+    bits: u16,
+    len: u8,
+}
+
+/// The codes of a page, and what it takes to find them.
+#[derive(Clone, Copy)]
+pub struct Codes {
+    codes: [Code; 256],
+    weights: [u8; 256],
+    /// The bytes that come, the rare ones first: how often in the upper half.
+    order: [u32; 256],
+}
+
+impl Codes {
+    pub const NEW: Self = Self {
+        codes: [Code { bits: 0, len: 0 }; 256],
+        weights: [0; 256],
+        order: [0; 256],
+    };
+
+    /// Finds the best codes for bytes that come so often, `total` times in all
+    /// and two different ones at the least. Returns how many bits the longest
+    /// has, and how many all come to.
+    pub fn set(&mut self, counts: &[u16; 256], total: u32) -> (u32, u32) {
+        let order = sort(counts, &mut self.order);
+        let kinds = order.len();
+        let most = (total - 1).ilog2().saturating_sub(1);
+        let most = most.clamp((kinds as u32 - 1).ilog2() + 1, MOST_BITS);
+        let mut lens = [0; 256];
+        let lens = &mut lens[..kinds];
+        let bits = set_lens(order, most, lens);
+        self.weights = [0; 256];
+        let mut all = 0;
+        for (entry, len) in order.iter().zip(&*lens) {
+            self.weights[*entry as usize % 256] = (bits + 1 - u32::from(*len)) as u8;
+            all += (entry >> 16) * u32::from(*len);
+        }
+        self.set_codes(bits);
+        (bits, all)
+    }
+
+    fn set_codes(&mut self, bits: u32) {
+        let mut starts = starts(&self.weights);
+        for (code, weight) in self.codes.iter_mut().zip(&self.weights) {
+            if *weight == 0 {
+                continue;
+            }
+            let start = &mut starts[usize::from(*weight)];
+            *code = Code {
+                bits: *start >> (weight - 1),
+                len: bits as u8 + 1 - weight,
+            };
+            *start += 1 << (weight - 1);
+        }
+    }
+
+    /// Writes what [`read`] reads. Fails as well if there is no form for it, as
+    /// for many bytes that all come as often.
+    pub fn write(&self, table: &mut Table, out: &mut [u8]) -> Result<usize, Full> {
+        let count = self.weights.iter().rposition(|weight| *weight > 0);
+        // The last one follows from the others.
+        let weights = &self.weights[..count.ok_or(Full)?];
+        let plain = weights.len().div_ceil(2);
+        let (first, rest) = out.split_first_mut().ok_or(Full)?;
+        let len = write_weights(weights, table, rest).unwrap_or(usize::MAX);
+        if len < plain.min(PLAIN.into()) {
+            *first = len as u8;
+            return Ok(len + 1);
+        }
+        if weights.len() > usize::from(PLAIN) {
+            return Err(Full);
+        }
+        *first = PLAIN - 1 + weights.len() as u8;
+        let rest = rest.get_mut(..plain).ok_or(Full)?;
+        for (byte, two) in rest.iter_mut().zip(weights.chunks(2)) {
+            *byte = two[0] << 4 | two.get(1).unwrap_or(&0);
+        }
+        Ok(plain + 1)
+    }
+
+    /// Writes a stream of `bytes`, which all have a code.
+    pub fn write_stream(&self, bytes: &[u8], out: &mut [u8]) -> Result<usize, Full> {
+        let mut out = Writer::new(out);
+        for part in bytes.rchunks(STEP) {
+            for byte in part.iter().rev() {
+                let Code { bits, len } = self.codes[usize::from(*byte)];
+                out.put(bits.into(), len.into());
+            }
+            out.flush()?;
+        }
+        out.finish_backward()
+    }
+}
+
+/// Groups of bytes that come about as often: one for each number below 64, and
+/// then one for each logarithm.
+const GROUPS: usize = 64 + 7;
+
+fn group(count: u16) -> usize {
+    match count {
+        0..64 => count.into(),
+        _ => 58 + count.ilog2() as usize,
+    }
+}
+
+/// Puts the bytes that come into `order`, the rare ones first.
+fn sort<'a>(counts: &[u16; 256], order: &'a mut [u32; 256]) -> &'a [u32] {
+    let mut places = [0u16; GROUPS + 1];
+    for count in counts.iter().filter(|count| **count > 0) {
+        places[group(*count) + 1] += 1;
+    }
+    for group in 1..places.len() {
+        places[group] += places[group - 1];
+    }
+    for (byte, count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
+        let place = &mut places[group(*count)];
+        order[usize::from(*place)] = u32::from(*count) << 16 | byte as u32;
+        *place += 1;
+    }
+    let order = &mut order[..usize::from(places[GROUPS])];
+    // Only within a group are there any that change places, and there are few in
+    // each that has several numbers.
+    for end in 1..order.len() {
+        let entry = order[end];
+        let mut at = end;
+        while at > 0 && order[at - 1] > entry {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        order[at] = entry;
+    }
+    order
+}
+
+/// Writes `weights` with two states that take turns.
+fn write_weights(weights: &[u8], table: &mut Table, out: &mut [u8]) -> Result<usize, Full> {
+    let mut counts = [0; WEIGHTS.len()];
+    for weight in weights {
+        counts[usize::from(*weight)] += 1;
+    }
+    let kinds = counts.iter().filter(|count| **count > 0).count();
+    // A state for each of two weights, and one that follows.
+    if kinds < 2 || weights.len() < 3 {
+        return Err(Full);
+    }
+    let total = weights.len() as u32;
+    let log = fse::log_for(total, kinds as u32, WEIGHTS_LOG);
+    let mut shares = [0; WEIGHTS.len()];
+    fse::share_out(&counts, total, log, &mut shares);
+    let len = fse::write_shares(&shares, log, out)?;
+    table.set(&shares, log);
+    let mut out = Writer::new(&mut out[len..]);
+    let (rest, last) = weights.split_at(weights.len() - 2);
+    let mut states = [0; 2];
+    for (at, weight) in last.iter().enumerate() {
+        states[(rest.len() + at) % 2] = table.last(*weight);
+    }
+    for (at, weight) in rest.iter().enumerate().rev() {
+        states[at % 2] = table.before(states[at % 2], *weight, &mut out);
+        out.flush()?;
+    }
+    table.finish(states[1], &mut out);
+    table.finish(states[0], &mut out);
+    Ok(len + out.finish_backward()?)
+}
+
+/// Finds how long each code is, of bytes in `order`, and no longer than `most`.
+/// Returns the longest.
+fn set_lens(order: &[u32], most: u32, lens: &mut [u8]) -> u32 {
+    let count = order.len();
+    // Each place has a sum first, then the place of what it is a part of, and at
+    // last how many it is a part of. This needs no other memory.
+    let mut tree = [0u16; 256];
+    let tree = &mut tree[..count];
+    let mut leaves = order.iter().map(|entry| (entry >> 16) as u16).peekable();
+    let mut root = 0;
+    for next in 0..count - 1 {
+        let mut sum = 0;
+        for _ in 0..2 {
+            let is_leaf = match leaves.peek() {
+                Some(leaf) => root == next || *leaf <= tree[root],
+                None => false,
+            };
+            if is_leaf {
+                sum += leaves.next().unwrap_or(0);
+            } else {
+                sum += tree[root];
+                tree[root] = next as u16;
+                root += 1;
+            }
+        }
+        tree[next] = sum;
+    }
+    // How many are `depth` deep, of all and of those that have two below.
+    let mut open = 1;
+    let mut depth = 0;
+    let mut at = count - 1;
+    let mut leaf = count;
+    tree[count - 2] = 0;
+    for next in (0..count - 2).rev() {
+        tree[next] = tree[usize::from(tree[next])] + 1;
+    }
+    while open > 0 {
+        let mut inner = 0;
+        while at > 0 && tree[at - 1] == depth {
+            inner += 1;
+            at -= 1;
+        }
+        for _ in inner..open {
+            leaf -= 1;
+            lens[leaf] = depth.min(most as u16) as u8;
+        }
+        open = 2 * inner;
+        depth += 1;
+    }
+    shorten(most, lens);
+    lens.iter().copied().max().unwrap_or(0).into()
+}
+
+/// Has the lengths be those of a whole code again after some became `most`. The
+/// longest come first.
+fn shorten(most: u32, lens: &mut [u8]) {
+    let part = |len: u8| 1i32 << (most - u32::from(len));
+    let mut over = lens.iter().map(|len| part(*len)).sum::<i32>() - (1 << most);
+    while over > 0 {
+        // The one that is rarest of those that can be longer.
+        let Some(at) = lens.iter().position(|len| u32::from(*len) < most) else {
+            return;
+        };
+        lens[at] += 1;
+        over -= part(lens[at]);
+    }
+    for len in lens.iter_mut().rev() {
+        while over < 0 && *len > 1 && part(*len) <= -over {
+            over += part(*len);
+            *len -= 1;
+        }
+    }
 }

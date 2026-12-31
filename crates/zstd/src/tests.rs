@@ -2,7 +2,7 @@ extern crate std;
 
 use std::{format, string::String, vec, vec::Vec};
 
-use crate::{Broken, Opener, PAGE};
+use crate::{Broken, Opener, Packer, PAGE};
 
 type Page = [u8; PAGE];
 
@@ -113,8 +113,45 @@ fn blocks() -> Vec<(&'static str, &'static [u8])> {
     .to_vec()
 }
 
-fn opener() -> Opener {
-    Opener::new().expect("there is memory")
+fn tools() -> (Packer, Opener) {
+    (
+        Packer::new().expect("there is memory"),
+        Opener::new().expect("there is memory"),
+    )
+}
+
+/// A page with parts of others, repeats and noise.
+fn mixed(rng: &mut Rng, known: &[(&str, Page)]) -> Page {
+    let mut page = [0; PAGE];
+    let mut at = 0;
+    while at < PAGE {
+        let len = (1 << rng.below(11)).min(PAGE - at);
+        let from = rng.below(PAGE - len + 1);
+        match rng.below(8) {
+            0 => page[at..at + len].fill(rng.next() as u8),
+            1 => {
+                let noise = page[at..at + len].iter_mut();
+                noise.for_each(|byte| *byte = rng.next() as u8);
+            }
+            2 | 3 if at > 0 => {
+                let back = rng.below(at) + 1;
+                (at..at + len).for_each(|at| page[at] = page[at - back]);
+            }
+            _ => {
+                let (_, other) = &known[rng.below(known.len())];
+                page[at..at + len].copy_from_slice(&other[from..from + len]);
+            }
+        }
+        at += len;
+    }
+    page
+}
+
+fn packed(packer: &mut Packer, page: &Page) -> Vec<u8> {
+    let mut out = vec![0; 2 * PAGE];
+    let len = packer.pack(page, &mut out).expect("there is room");
+    out.truncate(len);
+    out
 }
 
 #[test]
@@ -129,7 +166,7 @@ fn write_known_pages() {
 
 #[test]
 fn opens_blocks_of_the_other_zstd() {
-    let mut opener = opener();
+    let (_, mut opener) = tools();
     let known = known();
     for (name, block) in blocks() {
         let (of, _) = name.rsplit_once('.').expect("it has a level");
@@ -140,16 +177,74 @@ fn opens_blocks_of_the_other_zstd() {
     }
 }
 
+#[test]
+fn opens_what_it_packs() {
+    let (mut packer, mut opener) = tools();
+    let known = known();
+    let mut rng = Rng(2);
+    let more: Vec<Page> = (0..3000).map(|_| mixed(&mut rng, &known)).collect();
+    let mut out = [0; PAGE];
+    for page in known.iter().map(|(_, page)| page).chain(&more) {
+        let block = packed(&mut packer, page);
+        assert_eq!(opener.open(&block, &mut out), Ok(()));
+        assert!(out == *page);
+        assert!(block.len() < PAGE + 16, "it came to {} bytes", block.len());
+    }
+}
+
+#[test]
+fn packs_about_as_well_as_the_other_zstd() {
+    let (mut packer, _) = tools();
+    let blocks = blocks();
+    let mut long = Vec::new();
+    for (name, page) in known() {
+        let first = format!("{name}.1");
+        let Some((_, other)) = blocks.iter().find(|(name, _)| *name == first) else {
+            continue;
+        };
+        let (own, other) = (packed(&mut packer, &page).len(), other.len());
+        if own > other * 11 / 10 + 8 {
+            long.push((name, own, other));
+        }
+    }
+    assert!(
+        long.is_empty(),
+        "the bytes of ours and of the other: {long:?}"
+    );
+}
+
+#[test]
+fn packs_where_there_is_room() {
+    let (mut packer, mut opener) = tools();
+    for (name, page) in known() {
+        let whole = packed(&mut packer, &page).len();
+        for room in (0..whole + 8).step_by(7).chain([whole + 8]) {
+            let mut out = vec![0; room];
+            let Some(len) = packer.pack(&page, &mut out) else {
+                assert!(room < whole + 8, "{name} has no room in {room}");
+                continue;
+            };
+            assert!(len >= whole, "{name} is shorter in {room}");
+            let mut again = [0; PAGE];
+            assert_eq!(opener.open(&out[..len], &mut again), Ok(()));
+            assert!(again == page, "{name} is another page in {room}");
+        }
+    }
+}
+
 /// Reads a block with a few changes. It may be right by chance, but nothing else
 /// may come of it than a whole page or that it is broken.
 #[test]
 fn damaged_blocks_are_a_page_or_broken() {
-    let mut opener = opener();
+    let (mut packer, mut opener) = tools();
+    let known = known();
     let mut rng = Rng(3);
-    let all = blocks();
+    let mut all: Vec<Vec<u8>> = blocks().iter().map(|(_, block)| block.to_vec()).collect();
+    all.extend(known.iter().map(|(_, page)| packed(&mut packer, page)));
+    all.extend((0..50).map(|_| packed(&mut packer, &mixed(&mut rng, &known))));
     let mut broken = 0;
     for _ in 0..200_000 {
-        let mut block = all[rng.below(all.len())].1.to_vec();
+        let mut block = all[rng.below(all.len())].clone();
         for _ in 0..rng.below(4) + 1 {
             // Most of what there is to break is at the start.
             let end = if rng.below(2) == 0 { 64 } else { block.len() };
@@ -167,7 +262,7 @@ fn damaged_blocks_are_a_page_or_broken() {
 
 #[test]
 fn random_blocks_are_a_page_or_broken() {
-    let mut opener = opener();
+    let (_, mut opener) = tools();
     let mut rng = Rng(4);
     let broken: usize = (0..200_000)
         .map(|_| {
@@ -197,7 +292,7 @@ fn look(opener: &mut Opener, block: &[u8]) -> usize {
 
 #[test]
 fn a_block_has_a_whole_page() {
-    let mut opener = opener();
+    let (_, mut opener) = tools();
     assert_eq!(look(&mut opener, &[]), 1);
     // No literal and no sequence, and one byte 4096 times.
     assert_eq!(look(&mut opener, &[0, 0]), 1);

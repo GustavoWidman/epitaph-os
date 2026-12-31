@@ -1,8 +1,9 @@
 //! The literals of a block: the bytes that no match has.
 
 use crate::{
-    fse::{Cell, MOST_STATES},
-    huffman::{self, Bytes},
+    bits::Full,
+    fse::{Cell, Table, MOST_STATES},
+    huffman::{self, Bytes, Codes},
     Broken, PAGE,
 };
 
@@ -87,4 +88,107 @@ fn read_four(input: &[u8], longest: u32, bytes: &Bytes, out: &mut [u8]) -> Resul
     let (b, rest) = rest.split_at_mut(each);
     let (c, d) = rest.split_at_mut(each);
     huffman::read_streams(parts, longest, bytes, [a, b, c, d])
+}
+
+/// Fewer than these are written as they are.
+const FEW: usize = 24;
+/// From here on, codes come in four streams, which are read at once.
+const MANY: usize = 256;
+
+/// Writes `literals` in the shortest way.
+pub fn write(
+    literals: &[u8],
+    codes: &mut Codes,
+    table: &mut Table,
+    out: &mut [u8],
+) -> Result<usize, Full> {
+    if literals.len() < FEW {
+        return write_plain(RAW, literals.len(), literals, out);
+    }
+    let counts = count(literals);
+    if usize::from(counts[usize::from(literals[0])]) == literals.len() {
+        return write_plain(ONE, literals.len(), &literals[..1], out);
+    }
+    let (_, bits) = codes.set(&counts, literals.len() as u32);
+    if out.len() < literals.len().min(bits as usize / 8) {
+        return Err(Full);
+    }
+    // What the codes themselves and the other heads take, at the least.
+    if bits as usize / 8 + 8 < literals.len() {
+        match write_coded(literals, codes, table, out) {
+            Ok(len) if len < literals.len() => return Ok(len),
+            _ => {}
+        }
+    }
+    write_plain(RAW, literals.len(), literals, out)
+}
+
+/// How often each byte comes.
+fn count(bytes: &[u8]) -> [u16; 256] {
+    // Bytes that follow each other are often the same, and to add to a number that
+    // was just written takes long.
+    let mut counts = [[0; 256]; 4];
+    let (fours, rest) = bytes.as_chunks::<4>();
+    for four in fours {
+        for (counts, byte) in counts.iter_mut().zip(four) {
+            counts[usize::from(*byte)] += 1;
+        }
+    }
+    let [mut all, others @ ..] = counts;
+    rest.iter().for_each(|byte| all[usize::from(*byte)] += 1);
+    for counts in &others {
+        all.iter_mut()
+            .zip(counts)
+            .for_each(|(all, own)| *all += own);
+    }
+    all
+}
+
+fn write_plain(kind: u8, count: usize, bytes: &[u8], out: &mut [u8]) -> Result<usize, Full> {
+    let head = |form: u8, at: u32| u32::from(kind | form << 2) | (count as u32) << at;
+    let (head, len) = match count {
+        0..32 => (head(0, 3), 1),
+        32..4096 => (head(1, 4), 2),
+        _ => (head(3, 4), 3),
+    };
+    let (own, out) = out.split_at_mut_checked(len).ok_or(Full)?;
+    own.copy_from_slice(&head.to_le_bytes()[..len]);
+    let out = out.get_mut(..bytes.len()).ok_or(Full)?;
+    out.copy_from_slice(bytes);
+    Ok(len + bytes.len())
+}
+
+fn write_coded(
+    literals: &[u8],
+    codes: &Codes,
+    table: &mut Table,
+    out: &mut [u8],
+) -> Result<usize, Full> {
+    let count = literals.len();
+    let (form, head, bits) = match count {
+        0..MANY => (0, 3, 10),
+        MANY..1024 => (1, 3, 10),
+        _ => (2, 4, 14),
+    };
+    let (head, out) = out.split_at_mut_checked(head).ok_or(Full)?;
+    let mut len = codes.write(table, out)?;
+    if form == 0 {
+        len += codes.write_stream(literals, &mut out[len..])?;
+    } else {
+        let lens = len;
+        len += 6;
+        for (at, part) in literals.chunks(count.div_ceil(4)).enumerate() {
+            let own = codes.write_stream(part, out.get_mut(len..).ok_or(Full)?)?;
+            len += own;
+            if at < 3 {
+                out[lens + 2 * at..][..2].copy_from_slice(&(own as u16).to_le_bytes());
+            }
+        }
+    }
+    if len >> bits > 0 {
+        return Err(Full);
+    }
+    let all = u64::from(CODED | form << 2) | (count as u64) << 4 | (len as u64) << (4 + bits);
+    head.copy_from_slice(&all.to_le_bytes()[..head.len()]);
+    Ok(head.len() + len)
 }
