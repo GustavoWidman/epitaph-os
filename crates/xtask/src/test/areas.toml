@@ -246,7 +246,11 @@ aarch64 = [
 
 # Code that only x86_64 runs.
 [area.x86-64]
-paths = ["crates/kernel/src/arch/x86_64/", "crates/kernel/src/asm/*x86_64*"]
+paths = [
+    "crates/kernel/src/arch/x86_64/",
+    "crates/kernel/src/asm/*x86_64*",
+    "crates/microcode/",
+]
 x86_64 = ["@short", "kexec"]
 one_cpu = ["ktest"]
 
