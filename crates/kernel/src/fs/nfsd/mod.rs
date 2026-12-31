@@ -26,6 +26,7 @@ pub(super) mod list;
 mod losses;
 pub(super) mod nodes;
 mod patience;
+pub mod record;
 pub mod rest;
 pub mod rpc;
 mod server;
@@ -51,6 +52,7 @@ use self::{
     connection::prepare,
     control::Control,
     counts::Counts,
+    list::ClientList,
     server::{Listener, Server, BACKLOG},
 };
 use crate::{
@@ -105,19 +107,6 @@ pub fn end(net: &Net) {
     if let Some(nfsd) = net.nfsd.get() {
         nfsd.caches.forget_exports();
     }
-}
-
-/// Why the machine cannot go on under another kernel.
-pub fn in_the_way() -> Option<&'static str> {
-    let is_any = match namespace::net::all() {
-        Ok(all) => all.iter().any(|net| {
-            let nfsd = net.nfsd.get();
-            nfsd.is_some_and(|nfsd| nfsd.settings.lock().server.is_some())
-        }),
-        // Then it is not known.
-        Err(_) => true,
-    };
-    is_any.then_some("the NFS server serves clients")
 }
 
 /// Whether any server ever ran.
@@ -238,7 +227,8 @@ impl Nfsd {
         // take for the same one then.
         let name = UtsNs::current().host.get();
         let listeners = settings.listeners.clone();
-        let server = Server::new(self.clone(), net.clone(), name, limits, listeners);
+        let list = ClientList::new();
+        let server = Server::new(self.clone(), net.clone(), name, limits, listeners, list);
         settings.server = Some(server.clone());
         HAS_SERVED.store(true, Ordering::Relaxed);
         Ok(Some(server))

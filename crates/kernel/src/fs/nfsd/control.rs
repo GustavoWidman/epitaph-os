@@ -39,7 +39,7 @@ use crate::{
 /// `NFSD_SUPER_MAGIC`
 const MAGIC: i64 = 0x6e66_7364;
 /// Seconds that a lease may last.
-const LEASES: core::ops::RangeInclusive<u32> = 10..=3600;
+pub const LEASES: core::ops::RangeInclusive<u32> = 10..=3600;
 
 pub struct Control {
     dev: Dev,

@@ -117,6 +117,7 @@ dependencies = [
  "cases",
  "epitaph",
  "fuse",
+ "nfs",
 ]
 
 [[package]]

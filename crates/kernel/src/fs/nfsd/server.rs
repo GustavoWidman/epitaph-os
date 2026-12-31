@@ -7,6 +7,8 @@
 //! keeper, which accepts connections and ends those that are of no use, and the
 //! clerk, which has the list of clients follow what becomes of them.
 
+mod record;
+
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     pin::Pin,
@@ -31,6 +33,7 @@ use nfsd::{
 };
 use vfs::{Dev, FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
 
+pub use self::record::at_least_as;
 use super::{
     connection::{prepare, Arrived, Connection, Row},
     files::Files,
@@ -104,6 +107,20 @@ struct Table {
     all: Vec<Option<Arc<Connection>>>,
 }
 
+impl Table {
+    /// Has a connection at its place, or forgets it without memory.
+    fn put(&mut self, id: ConnectionId, connection: Arc<Connection>) -> Result<()> {
+        let more = (id.place() + 1).saturating_sub(self.all.len());
+        if self.all.try_reserve(more).is_err() {
+            self.known.remove(id);
+            return Err(Errno::ENOMEM);
+        }
+        self.all.extend((0..more).map(|_| None));
+        self.all[id.place()] = Some(connection);
+        Ok(())
+    }
+}
+
 pub struct Server {
     pub nfsd: Arc<Nfsd>,
     /// Holds the namespace for as long as there are threads.
@@ -153,6 +170,7 @@ impl Server {
         name: Vec<u8>,
         limits: Limits,
         listeners: Vec<Arc<Listener>>,
+        list: Arc<ClientList>,
     ) -> Arc<Server> {
         let Random([instance, _]) = random();
         let keeper = Arc::new(Bell::default());
@@ -174,7 +192,7 @@ impl Server {
             clerk: Bell::default(),
             rounds: AtomicU64::new(0),
             listed: WaitQueue::new(),
-            list: ClientList::new(),
+            list,
             seats: Arc::default(),
             halt: Halt::default(),
             running: AtomicUsize::new(0),
@@ -230,9 +248,20 @@ impl Server {
     /// Finds out who may have something back, and starts its threads, `workers`
     /// besides the keeper and the clerk. After an error it ends.
     pub fn begin(self: &Arc<Self>, workers: usize) -> Result<()> {
+        self.start(workers, Self::begin_grace)
+    }
+
+    /// [`Self::begin`] for one that goes on with the clients of another kernel.
+    pub fn go_on(self: &Arc<Self>, workers: usize) -> Result<()> {
+        self.start(workers, |own| {
+            own.connections().for_each(|one| one.begin());
+        })
+    }
+
+    fn start(self: &Arc<Self>, workers: usize, prepare: impl FnOnce(&Self)) -> Result<()> {
         // It is not over before this one is, whoever ends it.
         self.threads.fetch_add(1, Ordering::AcqRel);
-        self.begin_grace();
+        prepare(self);
         let begun = self
             .spawn(Self::keep)
             .and_then(|()| self.spawn(Self::write_down))
@@ -240,7 +269,7 @@ impl Server {
         if begun.is_err() {
             self.stop();
         }
-        self.clone().leave();
+        self.clone().end_thread();
         begun
     }
 
@@ -249,7 +278,7 @@ impl Server {
         let own = self.clone();
         let thread = sched::spawn("nfsd", move || {
             work(&own);
-            own.leave();
+            own.end_thread();
         });
         if thread.is_err() {
             self.threads.fetch_sub(1, Ordering::AcqRel);
@@ -344,7 +373,7 @@ impl Server {
             let own = self.clone();
             let worker = sched::spawn_large("nfsd", move || {
                 own.work();
-                own.leave();
+                own.end_thread();
             });
             if worker.is_err() {
                 self.running.fetch_sub(1, Ordering::AcqRel);
@@ -374,7 +403,7 @@ impl Server {
     }
 
     /// The last thread leaves nothing behind.
-    fn leave(self: Arc<Self>) {
+    fn end_thread(self: Arc<Self>) {
         if self.threads.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
@@ -644,27 +673,22 @@ impl Server {
         let peer = socket.peer_address()?;
         let now = now();
         let connection = Connection::new(socket.clone(), peer, &self.row, &self.traffic, now)?;
-        let (id, gone) = {
-            let Table { known, all } = &mut *self.table.lock();
-            let Admission::Admitted(id, gone) = known.admit(connection.address, now) else {
+        let (put, gone) = {
+            let table = &mut *self.table.lock();
+            let admission = table.known.admit(connection.address, now);
+            let Admission::Admitted(id, gone) = admission else {
                 return Err(Errno::ENOBUFS);
             };
-            let gone = gone.and_then(|gone| all.get_mut(gone.place())?.take());
-            let more = (id.place() + 1).saturating_sub(all.len());
-            if all.try_reserve(more).is_err() {
-                known.remove(id);
-                (None, gone)
-            } else {
-                all.extend((0..more).map(|_| None));
-                all[id.place()] = Some(connection.clone());
-                (Some(id), gone)
-            }
+            let gone = gone.and_then(|gone| table.all.get_mut(gone.place())?.take());
+            connection.set_id(id);
+            (table.put(id, connection.clone()), gone)
         };
         if let Some(gone) = gone {
             gone.close();
             self.forget(&gone);
         }
-        connection.begin(id.ok_or(Errno::ENOMEM)?);
+        put?;
+        connection.begin();
         self.nfsd.counts.connections.add(1);
         Ok(())
     }

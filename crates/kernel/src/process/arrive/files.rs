@@ -12,8 +12,9 @@ use cred::Cred;
 use handover::{
     parts::{
         self, Fifo, FuseLockOwners, GroupOpening, Handle, Handles, IoRing, Line, LogReader,
-        LoopDisk, Master, Messages, NativeQueue, NfsLocks, Node, PollRequest, PosixQueue,
-        QueueFile, Requests, Serves, To, TunOpening, TunQueue, UnixSocket, WatchedFile, Written,
+        LoopDisk, Master, Messages, NativeQueue, NfsLocks, NfsServer, Node, PollRequest,
+        PosixQueue, QueueFile, Requests, Serves, To, TunOpening, TunQueue, UnixSocket, WatchedFile,
+        Written,
     },
     section::Section,
     Error, Record, Why,
@@ -29,7 +30,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        self, nsfs, overlays, places,
+        self, nfsd, nsfs, overlays, places,
         written::{self, Arriving},
     },
     inet::{
@@ -162,6 +163,8 @@ impl Needs<'_> {
     /// `io_submit` that are to wait for some of them.
     pub fn open(&self, among: &mut places::Arrived) -> Result<Vec<Arc<Poll>>, Error> {
         let record = self.record;
+        let net = |number| self.views.net(number);
+        nfsd::record::arrive(record, net).map_err(of(NfsServer::NAME))?;
         let files = Numbered::of(
             &record.files,
             |left| left.number,
@@ -227,6 +230,12 @@ impl Needs<'_> {
             };
             table.and_then(lock).map_err(of("locks"))?;
         }
+        let things = nfsd::record::Things {
+            net,
+            file,
+            socket: |number| self.behind.tcp_sockets.get(number),
+        };
+        nfsd::record::go_on_with_clients(record, &things).map_err(of(NfsServer::NAME))?;
         let of_servers = among
             .served()
             .go_on_with_locks(record, file, |number| self.tables.get(number));

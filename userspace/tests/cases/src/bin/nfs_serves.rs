@@ -302,18 +302,7 @@ fn each_operation() {
     assert_eq!(names, entries(Path::new(FILES)));
 
     by_hand(&mut asker);
-    let session = asker.session;
-    let left = asker.alone(
-        |compound| compound.destroy_session(&session),
-        |answers| answers.status(),
-    );
-    assert_eq!(left.unwrap(), Status::OK);
-    let client = asker.client;
-    let left = asker.alone(
-        |compound| compound.destroy_client(client),
-        |answers| answers.status(),
-    );
-    assert_eq!(left.unwrap(), Status::OK);
+    asker.leave();
 }
 
 fn listed(asker: &mut Asker, most: u32, attributes: Bitmap) -> Vec<String> {
@@ -594,7 +583,7 @@ fn run_by_programs(server: &Nfsd) {
     assert_eq!(status.unwrap(), Status::STALE_CLIENTID);
 
     look_at_survey(|survey| {
-        assert!(survey.contains("the NFS server serves clients"), "{survey}");
+        assert!(!survey.contains("NFS server"), "{survey}");
     });
 }
 

@@ -21,11 +21,12 @@ use super::catalog::{
     KEXEC_CAIRN_TEST, KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND,
     KEXEC_SWAP_TEST, LAST_LINES_TEST, LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST,
     MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
-    NFS_CARRIED_TEST, NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST,
-    PAUSE_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST,
-    RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
-    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
-    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    NFS_CARRIED_TEST, NFS_SERVES_TEST, NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST,
+    OVERLAYS_TEST, PAUSE_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST,
+    RESTART_TEST, RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST,
+    SWAP_DISK_MIB, SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB,
+    SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST,
+    XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -265,6 +266,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (NFS_WATCHED_TEST, run_nfs_watched),
         (NFS_CARRIED_TEST, run_nfs_carried),
         (NFS_SILENT_TEST, run_nfs_silent),
+        (NFS_SERVES_TEST, run_nfs_serves),
         (INTERFACES_TEST, run_interfaces),
         (FAR_END_TEST, run_far_end),
         (FILTER_TEST, run_filter),
@@ -623,6 +625,13 @@ fn run_nfs_carried(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), Strin
 fn run_nfs_silent(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
     const DONE: &str = "kexec: calls went on under 2 kernels while a server was silent";
     run_beside("nfs_hangs", boot, DONE, work_dir, log)
+}
+
+/// Has servers of NFS go on with what their clients have.
+fn run_nfs_serves(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: clients kept what they had at a server under 5 kernels";
+    let options = "init=/libexec/nfs_server_stays panic=1";
+    run_until(boot, options, DONE, work_dir, log).map(drop)
 }
 
 /// As [`run_until`] with `program` as the first process, which serves files

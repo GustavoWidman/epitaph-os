@@ -56,7 +56,7 @@ use crate::{
     arch::{CurrentArch, Debug, Registers},
     cgroup::record::Making,
     eventfd,
-    fs::{nameless, places},
+    fs::{nameless, nfsd, places},
     inet::{icmp, multicast, netfilter, tcp, udp},
     ipc::{self, sem::Undo},
     kexec::{memory::list_of, steps},
@@ -277,6 +277,9 @@ impl Entered {
             netfilter::go_on(&net);
         }
         consoles::go_on(record);
+        if let Err(why) = nfsd::record::go_on(record, |number| files.net(number)) {
+            crate::fail(format_args!("cannot go on with servers of NFS: {why}"));
+        }
         // The first thing that they do is to connect.
         if let Err(why) = files.begin_served() {
             crate::fail(format_args!("cannot go on with servers of files: {why:?}"));

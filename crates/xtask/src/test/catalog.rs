@@ -1167,6 +1167,7 @@ pub(super) const KEXEC_NFS_TEST: &str = "kexec::nfs";
 pub(super) const NFS_WATCHED_TEST: &str = "kexec::nfs_watched";
 pub(super) const NFS_CARRIED_TEST: &str = "kexec::nfs_carried";
 pub(super) const NFS_SILENT_TEST: &str = "kexec::nfs_silent";
+pub(super) const NFS_SERVES_TEST: &str = "kexec::nfs_serves";
 pub(super) const INTERFACES_TEST: &str = "kexec::interfaces";
 pub(super) const FAR_END_TEST: &str = "kexec::far_end";
 pub(super) const FILTER_TEST: &str = "kexec::filter";
@@ -1214,6 +1215,7 @@ pub(super) const KEXEC_APART: &[&str] = &[
     NFS_WATCHED_TEST,
     NFS_CARRIED_TEST,
     NFS_SILENT_TEST,
+    NFS_SERVES_TEST,
     INTERFACES_TEST,
     FAR_END_TEST,
     FILTER_TEST,

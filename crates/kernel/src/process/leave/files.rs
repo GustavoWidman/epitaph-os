@@ -25,7 +25,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        autofs, fuse, nfs,
+        autofs, fuse, nfs, nfsd,
         nsfs::{self, NsFile},
         places::Places,
         written::{self, OfGroup, Written},
@@ -87,8 +87,8 @@ pub struct Behind {
 
 /// The files that are open in `tables`, on their way through a socket or kept
 /// open by the mappings of `spaces`, by their requests of `io_submit`, by a
-/// queue of connections, by an autofs, as the translator or by a loop disk, and
-/// the UNIX sockets that they lead to.
+/// queue of connections, by an autofs, by a server of NFS, as the translator or
+/// by a loop disk, and the UNIX sockets that they lead to.
 pub fn of(
     tables: &Shared<FdTable>,
     spaces: &[Arc<Mm>],
@@ -110,6 +110,7 @@ pub fn of(
     for queue in reached.files.iter().filter_map(|file| native_queue(file)) {
         queue.add_files(&mut served)?;
     }
+    join(&mut served, nfsd::record::files()?)?;
     let mapped = user::leave::kept_open(spaces)?;
     let pipes = autofs::record::pipes()?;
     let all = reached.files.into_iter().chain(served);
@@ -152,6 +153,7 @@ impl Behind {
         for (_, queue) in native_queues.all() {
             queue.add_connections(&mut served)?;
         }
+        join(&mut served, nfsd::record::sockets()?)?;
         boxed(Self {
             terminals: Shared::of(on_terminals.chain(of_masters).chain(of_processes))?,
             pipes: Shared::of(all().filter_map(|file| pipe::record::behind(file)))?,
@@ -224,6 +226,12 @@ impl Behind {
             add_interests(number, epoll, files, processes, &mut record.interests)?;
         }
         self.add_native_queues(files, processes, record)?;
+        let numbers = nfsd::record::Numbers {
+            files,
+            sockets: &self.tcp_sockets,
+        };
+        let first = (INITIAL, &NetNs::INITIAL);
+        nfsd::record::leave(iter::once(first).chain(views.nets()), &numbers, record)?;
         unix::record::add(
             &unix::record::Numbers::of(files, &self.unix, domains, views)?,
             places,

@@ -14,9 +14,9 @@ use handover::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
         GroupFile, Handles, Interests, Interface, IoRing, KernelFilesystem, Kind, LoopDisk,
         Machine, MappedDisk, MemoryAttributes, MemoryDisk, MemoryFilesystem, MemoryInodes, Names,
-        Namespace, NativeQueue, NetlinkSocket, Object, PacketRing, PacketSocket, Pipe, Process,
-        RawSocket, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket,
-        Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
+        Namespace, NativeQueue, NetlinkSocket, NfsServer, Object, PacketRing, PacketSocket, Pipe,
+        Process, RawSocket, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space,
+        TcpSocket, Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -27,7 +27,7 @@ use super::{choice, files, process, thread, Made};
 use crate::{
     block::{loop_device, mapper, zram},
     cgroup, epoll,
-    fs::places,
+    fs::{nfsd, places},
     inet::{errors::record::error_again, filter, record::check_attributes, Common},
     ipc,
     namespace::uts,
@@ -147,7 +147,8 @@ fn check_files(record: &Record) -> Result<(), Error> {
     })?;
     each(&record.group_files, GroupFile::NAME, |left| {
         cgroup::files::check(&left.inode)
-    })
+    })?;
+    each(&record.nfs_servers, NfsServer::NAME, nfsd::record::check)
 }
 
 /// The same for sockets. Those of TCP and their connections have a check of

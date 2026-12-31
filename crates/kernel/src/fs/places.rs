@@ -154,13 +154,12 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         match filesystem.name() {
             // There are no files in the last unless something in the way is
             // mounted.
-            NOTHING | "devpts" | "efivarfs" | "fusectl" | "nsfs" | "proc" => None,
+            NOTHING | "devpts" | "efivarfs" | "fusectl" | "nfsd" | "nsfs" | "proc" => None,
             cgroup::files::NAME => cgroup::files::why_not_left(&**filesystem),
             "configfs" | "debugfs" | "rpc_pipefs" | "tracefs" => {
                 pseudo::why_not_left(&**filesystem)
             }
             pstore::NAME => pstore::why_not_left(&**filesystem),
-            "nfsd" => Some("the files that the NFS server is run by"),
             _ => Some("a filesystem that the next kernel cannot make again"),
         }
     };

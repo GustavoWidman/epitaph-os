@@ -111,6 +111,7 @@ impl Rest {
             }
             sched::sleep(LOOK);
         }
+        rest.0.iter().try_for_each(|server| server.settle())?;
         if !rest.0.is_empty() {
             let us = time::now().saturating_duration_since(start).as_micros();
             log!(

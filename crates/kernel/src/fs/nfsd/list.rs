@@ -19,6 +19,7 @@ use ::nfsd::{
     Outcome, Status,
 };
 use abi::{Errno, WatchMask};
+use handover::parts::NfsClientList;
 use spin::Once;
 use vfs::{
     notify::{self, Happened},
@@ -78,6 +79,9 @@ struct Talk {
     version: u8,
     /// The number of the last question.
     number: u32,
+    /// That of the last one of another kernel, whose answers may still come.
+    /// Nobody waits for them.
+    before: Option<u32>,
     /// Those without an answer, and those whose answer nobody has seen yet.
     questions: Vec<Question>,
     /// The clients that it told of.
@@ -176,7 +180,13 @@ impl Talk {
         let (number, said) = cld::answer(self.version, message)?;
         let mut open = self.questions.iter_mut().filter(|one| one.answer.is_none());
         let question = open.find(|one| one.number == number);
-        let question = question.ok_or(Errno::EINVAL)?;
+        let Some(question) = question else {
+            let is_of_before = self.before.is_some_and(|last| {
+                // The numbers begin anew after the last one there is.
+                last.wrapping_sub(number) < u32::MAX / 2
+            });
+            return is_of_before.then_some(()).ok_or(Errno::EINVAL);
+        };
         match said {
             Answer::Name(name) => {
                 let mut copy = Vec::new();
@@ -204,16 +214,46 @@ pub struct ClientList {
     head: Arc<Head>,
 }
 
+/// The number of the file of the last server.
+static LAST: AtomicU64 = AtomicU64::new(DIRECTORY);
+
 impl ClientList {
     /// The list of a server that is about to start. Whoever looks finds the file
     /// once the namespace has the server.
     pub fn new() -> Arc<ClientList> {
-        static LAST: AtomicU64 = AtomicU64::new(DIRECTORY);
+        let ino = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        ClientList::with(ino, 1, 0, None)
+    }
+
+    /// The list of a server of another kernel. The program has the file open.
+    pub fn go_on(left: &NfsClientList) -> Arc<ClientList> {
+        let NfsClientList {
+            inode,
+            version,
+            number,
+        } = *left;
+        LAST.fetch_max(inode, Ordering::Relaxed);
+        ClientList::with(inode, version, number, Some(number))
+    }
+
+    /// What the next kernel has to know of it, unless there is none any more. It
+    /// asks anew what has no answer.
+    pub fn leave(&self) -> Option<NfsClientList> {
+        let talk = self.talk.lock();
+        (!talk.is_over).then_some(NfsClientList {
+            inode: self.ino,
+            version: talk.version,
+            number: talk.number,
+        })
+    }
+
+    fn with(ino: u64, version: u8, number: u32, before: Option<u32>) -> Arc<ClientList> {
         Arc::new(ClientList {
-            ino: LAST.fetch_add(1, Ordering::Relaxed) + 1,
+            ino,
             talk: Mutex::new(Talk {
-                version: 1,
-                number: 0,
+                version,
+                number,
+                before,
                 questions: Vec::new(),
                 names: Vec::new(),
                 openings: 0,
@@ -229,7 +269,7 @@ impl ClientList {
     }
 
     /// That of a server that is gone.
-    fn gone() -> Arc<ClientList> {
+    pub fn gone() -> Arc<ClientList> {
         let list = ClientList::new();
         list.talk.lock().is_over = true;
         list
