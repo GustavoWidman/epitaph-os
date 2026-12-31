@@ -272,7 +272,7 @@ impl SpecialFiles for Devices {
 
     fn open_block_device(&self, rdev: Dev, flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
         let device = crate::block::device(rdev).ok_or(Errno::ENXIO)?;
-        Ok(Arc::new(crate::block::BlockFile::open(
+        Ok(Arc::new(crate::block::BlockFile::open_for_program(
             device,
             flags.contains(OpenFlags::O_EXCL),
         )?))

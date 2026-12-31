@@ -62,9 +62,9 @@ fields! {
         pub bytes: Bytes,
     }
 
-    /// What a driver finds and a mapped disk or a loop disk is on. The next
-    /// kernel knows it by what it starts with, as it may have no filesystem that
-    /// anybody could read.
+    /// What a driver finds and a mapped disk or a loop disk is on, or a program
+    /// has open. The next kernel knows it by what it starts with, as it may have
+    /// no filesystem that anybody could read.
     pub struct LowerDisk {
         pub part: DiskPart,
         /// The CRC-32C of its first [bytes](LowerDisk::KNOWN_BY), where LUKS

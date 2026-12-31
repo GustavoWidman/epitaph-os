@@ -79,6 +79,10 @@ const OUT_OF_TREE: &str = "/dev/loop4";
 const ON_COPY: &str = "/dev/loop1";
 const ON_LAYER: &str = "/dev/loop7";
 const LOOP_SET_FD: u64 = 0x4c00;
+const LOOP_CLR_FD: u64 = 0x4c01;
+/// One that nothing is on.
+const FREE: &str = "/dev/loop0";
+const O_EXCL: i32 = 0o200;
 /// Where the one in memory starts in its file.
 const OFFSET: u64 = 512;
 /// One that each kernel makes and that is taken away.
@@ -179,8 +183,9 @@ fn goes_on() -> ! {
     must(pty::set(0, TIOCSCTTY, 0), "TIOCSCTTY");
     stay::begin();
     let disks = Disks::new();
-    let children = children();
+    let children = children(&disks.second);
     is_refused_with_a_copy(&next, &disks, &children);
+    is_refused_with_a_shared_claim();
     for number in 1..=KERNELS {
         let options = match number {
             TIGHT => "epitaph.handover=tight",
@@ -599,7 +604,7 @@ fn is_refused_with_a_copy(next: &Next, disks: &Disks, children: &[Child]) {
     let pairs = [(&disks.root, &disks.last), (&disks.last, &disks.root)];
     let told = pairs.map(|(one, other)| {
         format!(
-            "disks: {} starts with the same as {}, which others are made of",
+            "disks: {} starts with the same as {}, which is in use",
             name(one),
             name(other)
         )
@@ -612,14 +617,67 @@ fn is_refused_with_a_copy(next: &Next, disks: &Disks, children: &[Child]) {
     say("no kernel starts with a copy of a disk");
 }
 
-fn children() -> Vec<Child> {
+/// No kernel starts while a program and a loop disk have one description of a
+/// disk that keeps others out, as the next kernel would open it for each.
+fn is_refused_with_a_shared_claim() {
+    let alone = open_alone(&mapped("patches"));
+    let alone = must(alone, "a disk that nobody has");
+    let disk = must(File::open(FREE), FREE);
+    let [on, own] = [&disk, &alone].map(|open| open.as_raw_fd() as u64);
+    must(call(Sys::ioctl, [on, LOOP_SET_FD, own]), "LOOP_SET_FD");
+    expect(next::reboot(), Err(EBUSY), "a start with a shared claim");
+    must(call(Sys::ioctl, [on, LOOP_CLR_FD]), "LOOP_CLR_FD");
+    say("no kernel starts with a claim that a loop disk shares");
+}
+
+/// Opens the disk at `path` to read, if nobody has it for itself.
+fn open_alone(path: &str) -> Result<File, i32> {
+    let mut options = OpenOptions::new();
+    let open = options.read(true).custom_flags(O_EXCL).open(path);
+    open.map_err(|why| why.raw_os_error().unwrap_or_default())
+}
+
+/// `second` is a disk that nothing is made of but its partition.
+fn children(second: &str) -> Vec<Child> {
     vec![
         Child::new("that appends to the root", appends),
         Child::new("with a deleted file", has_deleted),
         Child::new("that never stops to write", || writes("/data/busy")),
         Child::new("that writes to a loop disk", || writes("/loop/busy")),
         Child::new("with the control devices", has_controls),
+        Child::new("with disks open", || has_disks(second)),
     ]
+}
+
+/// Has the disk at `path` open, reads on in it from sector to sector and writes
+/// to it before its first partition. Has another one for itself.
+fn has_disks(path: &str) -> impl FnMut() + '_ {
+    let options = OpenOptions::new().read(true).write(true).open(path);
+    let mut disk = must(options, path);
+    let above = mapped("above");
+    let alone = must(open_alone(&above), &above);
+    let mut looks = 0;
+    move || {
+        let at = must(disk.stream_position(), path);
+        expect(at, looks * SECTOR, "where a program is in a disk");
+        let [mut read, mut same] = [[0; SECTOR as usize]; 2];
+        must(disk.read_exact(&mut read), path);
+        must(disk.read_exact_at(&mut same, at), path);
+        expect(read == same, true, "what it reads there");
+        const BEFORE: u64 = MIB - 8;
+        if looks != 0 {
+            let last = Ok(bytes_from(looks, START));
+            expect(read_at(path, BEFORE) == last, true, "what it wrote");
+        }
+        looks += 1;
+        let bytes = bytes_from(looks, START);
+        must(disk.write_all_at(&bytes, BEFORE * SECTOR), path);
+        must(disk.sync_all(), path);
+        let mut bytes = vec![0; START];
+        must(alone.read_exact_at(&mut bytes, 0), &above);
+        expect(bytes == bytes_from(OFFSET, START), true, "its own disk");
+        expect(open_alone(&above).err(), Some(EBUSY), "who else has that");
+    }
 }
 
 /// Has the devices open that make disks, and asks each for something.

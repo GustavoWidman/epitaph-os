@@ -1,6 +1,7 @@
-//! What the disks start with that others are made of. Such a disk may have
-//! nothing on it that anybody could read, as if it is encrypted. So the next
-//! kernel knows it by its first bytes, where LUKS and LVM have a random number.
+//! What the disks start with that others are made of or that a program has open.
+//! Such a disk may have nothing on it that anybody could read, as if it is
+//! encrypted. So the next kernel knows it by its first bytes, where LUKS and LVM
+//! have a random number.
 //!
 //! They are read past the cache of the disk, as a mapped disk writes past it.
 //!
@@ -258,7 +259,7 @@ impl Looked {
         };
         let twin = &twin.device.name;
         refused(&format_args!(
-            "disks: {twin} starts with the same as {name}, which others are made of"
+            "disks: {twin} starts with the same as {name}, which is in use"
         ));
         Err(Errno::EBUSY)
     }
@@ -294,8 +295,8 @@ fn could_be(own: &BlockDevice, other: &BlockDevice) -> bool {
     known::is_beside(own, other) && other.bytes() >= own.bytes()
 }
 
-/// The devices that a driver found and others are made of, in the order of
-/// their numbers.
+/// The devices that a driver found and that others are made of or a program has
+/// open, in the order of their numbers.
 fn used() -> Result<Vec<Arc<BlockDevice>>, Errno> {
     let mut all = Vec::new();
     for device in super::devices() {
@@ -305,6 +306,9 @@ fn used() -> Result<Vec<Arc<BlockDevice>>, Errno> {
         let of_loop = device.disk.loop_device();
         if let Some(below) = of_loop.and_then(|disk| disk.device_below()) {
             push(&mut all, below)?;
+        }
+        if device.disk.users.lock().has_program(&device) {
+            push(&mut all, device)?;
         }
     }
     all.retain(|device| device.hardware().is_some());

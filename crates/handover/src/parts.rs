@@ -214,7 +214,7 @@ sections! {
     87 NetlinkSocket "netlink socket" version 2,
     81 PacketFilter "packet filter" version 2,
     82 TrackedConnections "tracked connections" version 2,
-    7 File "file" version 24 with the bytes of 22,
+    7 File "file" version 25 with the bytes of 22,
     148 LoopDisk "loop disk" version 1,
     157 TreeHolder "holder of a tree of mounts" version 1,
     13 Handlers "signal handlers" version 1,
@@ -871,7 +871,7 @@ fields! {
     /// An open file, which several descriptors may name.
     pub struct File {
         pub number: u32,
-        /// `O_*`.
+        /// `O_*`. Only that of a disk has `O_EXCL`, if it keeps others out.
         pub flags: u32,
         pub notice: Option<Notice>,
         pub to: To,
