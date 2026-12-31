@@ -196,7 +196,7 @@ fn lends_to(played: &Played) -> Result<(), &'static str> {
             return Err("whether the memory stays lent");
         }
     }
-    controller.reset(&|_| false);
+    controller.reset(&mut controller.admin.lock(), &|_| false);
     if controller.queues()[0].lock().state != State::Live {
         return Err("the controller does not come back");
     }

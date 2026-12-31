@@ -28,6 +28,7 @@ use nvme::{
 };
 use spin::Once;
 
+mod ioctl;
 #[cfg(feature = "ktest")]
 pub(crate) mod simulated;
 
@@ -138,7 +139,7 @@ struct Queue {
     state: State,
 }
 
-/// The admin queue, and the page identify commands fill.
+/// The admin queue, and the page that commands fill.
 struct Admin {
     pair: Pair,
     memory: [u64; 2],
@@ -413,7 +414,7 @@ impl Drop for Lent {
 }
 
 impl Admin {
-    /// What the last identify command returned.
+    /// What the last command returned.
     fn page(&self) -> Box<[u8; 4096]> {
         let mut page = Box::new([0; 4096]);
         self.page.read(0, &mut *page);
@@ -707,8 +708,7 @@ impl Controller {
 
     /// Resets the controller and sends again what was in flight, but for
     /// the commands `expired` holds of that have had all their tries.
-    fn reset(&self, expired: &dyn Fn(u32) -> bool) {
-        let mut admin = self.admin.lock();
+    fn reset(&self, admin: &mut Admin, expired: &dyn Fn(u32) -> bool) {
         if self.is_shut_down.load(Ordering::Acquire) {
             return;
         }
@@ -739,7 +739,7 @@ impl Controller {
             self.report(&io, format_args!("no answer"));
             io.request.done.complete(false);
         }
-        if let Err(why) = self.restart(&mut admin) {
+        if let Err(why) = self.restart(admin) {
             if self.disable().is_ok() {
                 admin.lent = None;
             }
@@ -796,7 +796,7 @@ impl Watched for Controller {
                 "Epitaph nvme{}: a command timed out; resetting",
                 self.index
             );
-            self.reset(expired);
+            self.reset(&mut self.admin.lock(), expired);
         }
         self.queues()
             .iter()
@@ -880,6 +880,10 @@ impl Driver for Namespace {
         for request in requests {
             request.done.complete(false);
         }
+    }
+
+    fn ioctl(&self, _device: &super::BlockDevice, cmd: u32, arg: u64) -> Result<u64, abi::Errno> {
+        self.control(cmd, arg)
     }
 
     fn shutdown_limit(&self, _how: super::Shutdown) -> Duration {
