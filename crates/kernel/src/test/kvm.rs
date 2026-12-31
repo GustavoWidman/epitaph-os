@@ -248,7 +248,7 @@ impl Guest {
 
     /// Everything that a guest can be told of, and the start of the code.
     fn on(machine: &Arc<Machine>) -> Result<Guest, &'static str> {
-        let mut cpu = Cpu::new(true).map_err(|_| "no memory for a CPU")?;
+        let mut cpu = Cpu::new(true, None).map_err(|_| "no memory for a CPU")?;
         let mut entries = Vec::new();
         let told = host().supported(|entry| {
             entries.push(entry);

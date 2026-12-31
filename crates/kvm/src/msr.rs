@@ -24,6 +24,9 @@ const MTRR_VARIABLE: u32 = 0x200;
 const PAT: u32 = 0x277;
 const MTRR_DEFAULT: u32 = 0x2ff;
 const BANK: u32 = 0x400;
+/// The time at which the timer of a CPU's interrupt controller ends. Whoever
+/// has the controller has this as well.
+pub const TSC_DEADLINE: u32 = 0x6e0;
 pub const EFER: u32 = 0xc000_0080;
 const TSC_AUX: u32 = 0xc000_0103;
 const HWCR: u32 = 0xc001_0015;
@@ -55,7 +58,7 @@ const ZEROS: [u32; 8] = [
 ];
 
 /// Those that an owner saves and restores, but for the ranges and banks.
-pub const LIST: [u32; 21] = [
+pub const LIST: [u32; 22] = [
     TSC,
     APIC_BASE,
     TSC_ADJUST,
@@ -68,6 +71,7 @@ pub const LIST: [u32; 21] = [
     0x176,
     MISC_ENABLE,
     PAT,
+    TSC_DEADLINE,
     EFER,
     0xc000_0081,
     0xc000_0082,
@@ -146,6 +150,8 @@ pub enum Effect {
     Tsc,
     /// `rdtscp` reads another value: [`Msrs::tsc_aux`].
     TscAux,
+    /// The CPU has its interrupt controller or not: [`Msrs::has_apic`].
+    Apic,
     /// The CPU forgets the targets of branches, by this value of `PRED_CMD`.
     Forget(u64),
 }
@@ -316,6 +322,7 @@ impl Msrs {
                 let flags = APIC_IS_FIRST | APIC_IS_ON;
                 when(value & 0xfff & !flags == 0 && value >> allowed.address_bits == 0)?;
                 self.apic_base = value;
+                return Ok(Effect::Apic);
             }
             PRED_CMD => {
                 when(allowed.prediction != 0 && value & !allowed.prediction == 0)?;
@@ -447,17 +454,21 @@ mod tests {
                 assert_eq!((read, write), (Err(Refused), Err(Refused)), "{number:#x}");
             }
         }
-        // `EFER` is the control registers' to check.
+        // `EFER` is the control registers' to check, and the deadline is at the
+        // interrupt controller.
+        let elsewhere = [EFER, TSC_DEADLINE];
         let all = [0, 0x4000_0000, 0xc000_0000, 0xc001_0000, 0xc001_1000];
         let all = all.into_iter().flat_map(|first| first..first + 0x1000);
         let count = all.filter(|&number| is_there(&msrs, number)).count();
-        let single = LIST.len() - Own::ALL.len() + 2 - 1 + [MTRR_CAP, MCG_CAP, DE_CFG].len();
+        let single =
+            LIST.len() - Own::ALL.len() + 2 - elsewhere.len() + [MTRR_CAP, MCG_CAP, DE_CFG].len();
         assert_eq!(
             count,
             Own::ALL.len() + single + FIXED + VARIABLE + 40 + ZEROS.len()
         );
         for number in LIST {
-            assert!(is_there(&msrs, number) || number == EFER, "{number:#x}");
+            let is_known = is_there(&msrs, number) || elsewhere.contains(&number);
+            assert!(is_known, "{number:#x}");
         }
         // How `lfence` works and the microcode are the CPU's.
         assert_eq!(msrs.read(Guest, DE_CFG, 0, &ALLOWED), Ok(FENCES));

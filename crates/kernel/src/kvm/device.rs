@@ -92,7 +92,8 @@ pub(super) fn install(ops: Arc<dyn FileOps>) -> Result<u64> {
 /// What the machines have of what Linux's may, by its number. The rest is 0.
 pub(super) fn extension(number: u64) -> u64 {
     match number {
-        KVM_CAP_USER_MEMORY
+        KVM_CAP_IRQCHIP
+        | KVM_CAP_USER_MEMORY
         | KVM_CAP_SET_TSS_ADDR
         | KVM_CAP_EXT_CPUID
         | KVM_CAP_MP_STATE
@@ -100,6 +101,7 @@ pub(super) fn extension(number: u64) -> u64 {
         | KVM_CAP_DESTROY_MEMORY_REGION_WORKS
         | KVM_CAP_USER_NMI
         | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS
+        | KVM_CAP_IRQFD
         | KVM_CAP_SET_IDENTITY_MAP_ADDR
         | KVM_CAP_ADJUST_CLOCK
         | KVM_CAP_INTERNAL_ERROR_DATA
@@ -109,13 +111,18 @@ pub(super) fn extension(number: u64) -> u64 {
         | KVM_CAP_XSAVE
         | KVM_CAP_XCRS
         | KVM_CAP_GET_TSC_KHZ
+        | KVM_CAP_TSC_DEADLINE_TIMER
+        | KVM_CAP_SIGNAL_MSI
         | KVM_CAP_READONLY_MEM
+        | KVM_CAP_ENABLE_CAP_VM
         | KVM_CAP_CHECK_EXTENSION_VM
+        | KVM_CAP_SPLIT_IRQCHIP
         | KVM_CAP_IMMEDIATE_EXIT => 1,
         KVM_CAP_NR_VCPUS => crate::percpu::online().iter().count() as u64,
         KVM_CAP_MAX_VCPUS => machine::MOST_CPUS as u64,
         KVM_CAP_MAX_VCPU_ID => machine::CPU_IDS as u64,
         KVM_CAP_NR_MEMSLOTS => ::kvm::slots::MOST as u64,
+        KVM_CAP_IRQ_ROUTING => ::kvm::routes::MOST as u64,
         KVM_CAP_MCE => msr::BANKS as u64,
         _ => 0,
     }
