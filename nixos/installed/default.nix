@@ -99,7 +99,12 @@ let
     };
     systemd.services.epitaph-confirm-next = {
       description = "Have the boot of another kernel confirmed";
-      unitConfig.DefaultDependencies = false;
+      unitConfig = {
+        DefaultDependencies = false;
+        # It runs after refused starts as well. However many those were, the
+        # kernel that starts in the end has a deadline.
+        StartLimitIntervalSec = 0;
+      };
       conflicts = [ "shutdown.target" ];
       before = [ "shutdown.target" ];
       restartIfChanged = false;
