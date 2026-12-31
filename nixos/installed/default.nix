@@ -50,7 +50,7 @@ let
       systemd-boot.enable = lib.mkForce false;
       efi.canTouchEfiVariables = lib.mkForce false;
     };
-    environment.systemPackages = [ status ];
+    environment.systemPackages = [ status (lib.hiPrio nextKernel) ];
     boot.kernelParams =
       lib.optional (!cfg.journal) "epitaph.journal-writer=0"
       # The kernel has no zram, and zram-generator writes a swap unit before it
@@ -178,6 +178,13 @@ let
     fi
     exec ${entries} ${efi} status
   '';
+
+  # The command of the generation whose services run, in place of the one that
+  # belongs to the service manager, which may be of an older release until the
+  # machine restarts. The link is the same in every version of Epitaph, as
+  # ../next-kernel.nix wants it.
+  nextKernel = pkgs.runCommandLocal "epitaph-next-kernel-command" { }
+    "mkdir -p $out/bin && ln -s /run/current-system/epitaph-programs/init $out/bin/epitaph-next-kernel";
 
   programs = inner: pkgs.runCommandLocal "epitaph-programs" { } ''
     mkdir $out

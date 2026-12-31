@@ -185,7 +185,7 @@ It does not know of a choice in an EFI variable, such as that of `bootctl set-on
 
 The kernel has to be that of the generation whose services run. After `nixos-rebuild switch` it is, and after `nixos-rebuild boot` it is not, which takes a restart. After the start `/run/booted-system` names that generation, so a tool that compares it with `/run/current-system`, such as `system.autoUpgrade` with `allowReboot`, finds that no restart is due.
 
-The service manager and the tools that come with it, `epitaph-next-kernel` among them, stay those that the machine booted with until it restarts. The link `epitaph-programs` in `/nix/var/nix/gcroots` keeps them in the store, also once their generation is gone.
+The service manager and the tools that come with it stay those that the machine booted with until it restarts. The link `epitaph-programs` in `/nix/var/nix/gcroots` keeps them in the store, also once their generation is gone. On an [installed machine](installed.md) the command `epitaph-next-kernel` is that of the generation whose services run, so what it looks at is up to date without a restart. Only the unit that it starts, which stops units and starts the kernel, runs the program of the boot.
 
 ### DHCP at boot
 
