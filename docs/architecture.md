@@ -53,6 +53,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── places/        # things with a path in one tree, such as the devices in sysfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
 │   ├── nfs/           # the messages between a client of nfs and its server
+│   ├── nfsd/          # what a server of nfs knows of its clients and says to them
 │   ├── fuse/          # the protocol of filesystems that a program serves
 │   ├── autofs/        # directories that a daemon mounts something on once somebody goes there
 │   ├── keymap/        # keyboard tables, modifiers and console keys
@@ -901,6 +902,16 @@ The server takes a file away with its last name. A file that is open here gets a
 For [a next kernel](boot.md#programs-that-go-on-under-the-next-kernel) `rest.rs` has all servers written to and asked at the same time, and `Server::pause` has each thread end its connection. The record has the client with its session, what is open and what is locked, by the numbers that the server gave them. A session goes along only if no answer is missing in it, and else the next kernel makes a new one for the same client, to which the opens and locks belong. Until its thread runs, nobody may ask a server for anything, so files are found by their handles and with the attributes of the record, and a mapping made again asks nothing.
 
 Left out are `fallocate`, copies within the server, holes (`SEEK_HOLE`), exchanging two names, delegations, layouts (pNFS), Kerberos, more than one connection to a server, versions before 4.1, extended attributes and access control lists, `name_to_handle_at`, and referrals to other servers.
+
+### The server's side
+
+The `nfsd` crate has what a server of NFS 4.1 and 4.2 needs besides files and connections. Nothing in the kernel uses it. `call` finds out what a record says, and `serve` carries it out: it goes through the operations of the request and asks a `Host` for files, the time and random numbers. The crate never waits, takes no lock and has no unsafe code. What comes from the network arrives before anybody knows who sent it, so the lints that find a panic (`unwrap_used`, `expect_used`, `indexing_slicing`, `arithmetic_side_effects` and more) are errors in it. It asks for no memory by a number that a client only claims, and memory that is not there is `NFS4ERR_DELAY` for the client.
+
+It reads files and changes none: what would change one is answered with `NFS4ERR_ROFS`, and locks, delegations and layouts with `NFS4ERR_NOTSUPP`. An open that denies others to read or write is respected among clients.
+
+`limits.rs` and `connections.rs` have the limits. All that is known of clients takes at most 1/64 of memory, and one client an eighth of that. There are at most 1024 clients that have only introduced themselves, 16 of them from one place, which is an IPv4 address or an IPv6 network of 64 bits. If there is one too many, the oldest one of the place with the most goes, so that a place with many pushes out its own. The same holds for connections that belong to no client: 64 of them, 16 from one place, and never one with a request that is being carried out. A client has at most 16 sessions with 64 slots each, and 65536 opens. A client that is silent for longer than its lease of 90 seconds keeps its open files until another one is refused for them or memory runs out.
+
+`rpc.mountd` decides who sees which directory. The kernel asks it over files in `/proc/net/rpc`, a line for each question. `export` has the lines and `cache` what is known: a question is asked once however many wait for it, 300 may be open, 8 of them from one place, and an answer that is used is asked for anew once half of its time is over.
 
 ## PCI and virtio
 
