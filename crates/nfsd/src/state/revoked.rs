@@ -3,7 +3,11 @@
 
 use nfs::{answer::lost, handle::StateId};
 
-use super::{bytes_of, clients::ClientKey, locks::Locker, opens::LOCKER, State, EXPIRED};
+use super::{
+    bytes_of, clients::ClientKey, locks::Locker, onward::KnownRevoked, opens::LOCKER, State,
+    EXPIRED,
+};
+use crate::Outcome;
 
 /// What there is to find one takes, about.
 const FOUND: usize = 32;
@@ -11,9 +15,26 @@ const FOUND: usize = 32;
 /// A state that is gone.
 #[derive(Debug)]
 pub(super) struct Revoked {
-    client: ClientKey,
+    pub(super) client: ClientKey,
     /// Its name, without the number that counts its changes.
     other: [u8; 12],
+}
+
+impl Revoked {
+    pub(super) fn known(&self) -> KnownRevoked {
+        let Revoked { client, other } = self;
+        let (words, _) = other.as_chunks::<4>();
+        // The first word is the server's instance.
+        let [place, serial] = match *words {
+            [_, place, serial] => [place, serial].map(u32::from_be_bytes),
+            _ => [0; 2],
+        };
+        KnownRevoked {
+            client: client.place,
+            place,
+            serial,
+        }
+    }
 }
 
 fn key(other: &[u8; 12]) -> u64 {
@@ -35,12 +56,14 @@ impl<F: Clone> State<F> {
                 Some((place, client, open.serial, open.lockers))
             });
             let (place, client, serial, mut lockers) = found?;
-            self.note_revoked(client, place, serial);
+            // Without memory for this, the client hears that there never was such
+            // a state.
+            let _ = self.add_revoked(client, place, serial);
             while let Some(locker) = lockers {
                 let Some(&Locker { serial, next, .. }) = self.lockers.get(locker) else {
                     break;
                 };
-                self.note_revoked(client, locker | LOCKER, serial);
+                let _ = self.add_revoked(client, locker | LOCKER, serial);
                 lockers = next;
             }
             self.drop_open(place);
@@ -49,21 +72,22 @@ impl<F: Clone> State<F> {
         Some(from)
     }
 
-    /// Without memory for this, the client hears that there never was such a
-    /// state.
-    fn note_revoked(&mut self, client: ClientKey, place: u32, serial: u32) {
+    /// Notes that a client lost the state with this place and serial.
+    pub(super) fn add_revoked(
+        &mut self,
+        client: ClientKey,
+        place: u32,
+        serial: u32,
+    ) -> Outcome<()> {
         let other = self.state_id(place, serial, 0).other;
-        if self.revoked_by_serial.reserve().is_err() {
-            return;
-        }
-        let Ok(at) = self.revoked.insert(Revoked { client, other }) else {
-            return;
-        };
-        let _ = self.revoked_by_serial.insert(key(&other), at);
+        self.revoked_by_serial.reserve()?;
+        let at = self.revoked.insert(Revoked { client, other })?;
+        self.revoked_by_serial.insert(key(&other), at)?;
         self.charge(client.place, bytes_of::<Revoked>(1).saturating_add(FOUND));
         if let Some(one) = self.client_mut(client) {
             one.revoked = one.revoked.saturating_add(1);
         }
+        Ok(())
     }
 
     fn find_revoked(&self, client: ClientKey, state: &StateId) -> Option<u32> {

@@ -379,6 +379,9 @@ fn locks_are_those_of_a_simple_model() {
     let mut noise = Noise::new(5);
     for _ in 0..20_000 {
         let (at, file, owner) = (noise.below(CLIENTS), noise.below(2), noise.below(3));
+        if noise.below(200) == 0 {
+            files.go_on();
+        }
         let (client, handle) = (&mut clients[at], &handles[file]);
         let state = *opens[at][file].get_or_insert_with(|| open(client, handle, b"owner", 3));
         let start = noise.below(BYTES);
@@ -474,6 +477,7 @@ fn clients_hear_of_what_is_taken_from_them() {
     let_go(&files);
     assert_eq!(files.open_count(), 2);
     assert!(files.locks.borrow().is_empty());
+    files.go_on();
 
     let tested = client.ask(
         |compound| compound.test_states(&states),

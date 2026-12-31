@@ -45,7 +45,7 @@ pub(super) struct Open<F> {
     pub(super) serial: u32,
     /// `None` after it is gone.
     pub(super) client: Option<ClientKey>,
-    owner: Vec<u8>,
+    pub(super) owner: Vec<u8>,
     pub(super) handle: Handle,
     /// The file as it was opened to read, and to write. They may be the same.
     /// Each stays as long as the open allows this.
@@ -56,11 +56,11 @@ pub(super) struct Open<F> {
     pub(super) deny: u32,
     /// A bit for each [`kind`] that an OPEN asked for. Together they make up
     /// `access` and `deny`.
-    kinds: u32,
+    pub(super) kinds: u32,
     pub(super) link: Link,
     /// The first of the owners of locks that came by it.
     pub(super) lockers: Option<u32>,
-    sequence: u32,
+    pub(super) sequence: u32,
     pub(super) next_gone: Option<u32>,
 }
 
@@ -79,6 +79,24 @@ fn bit(kind: u32) -> u32 {
 }
 
 impl<F: Clone> Open<F> {
+    /// One that allows nothing yet.
+    pub(super) fn new(client: ClientKey, owner: Vec<u8>, handle: Handle, serial: u32) -> Open<F> {
+        Open {
+            serial,
+            client: Some(client),
+            owner,
+            handle,
+            files: [None, None],
+            access: 0,
+            deny: 0,
+            kinds: 0,
+            link: Link::default(),
+            lockers: None,
+            sequence: 1,
+            next_gone: None,
+        }
+    }
+
     /// Allows more, for which `file` was opened.
     fn add(&mut self, access: u32, deny: u32, file: &F) {
         let modes = [share::READ, share::WRITE];
@@ -199,7 +217,12 @@ impl<F: Clone> State<F> {
         self.secret.hash(&(client, owner, handle))
     }
 
-    fn find_owner(&self, client: ClientKey, owner: &[u8], handle: &Handle) -> Option<u32> {
+    pub(super) fn find_owner(
+        &self,
+        client: ClientKey,
+        owner: &[u8],
+        handle: &Handle,
+    ) -> Option<u32> {
         let mut places = self.owners.find(self.owner_hash(client, owner, handle));
         places.find(|&place| {
             self.opens.get(place).is_some_and(|open| {
@@ -336,20 +359,7 @@ impl<F: Clone> State<F> {
         self.opens.reserve()?;
         let shared = self.share(handle)?;
         let serial = self.next_serial();
-        let mut open = Open {
-            serial,
-            client: Some(client),
-            owner: name,
-            handle: *handle,
-            files: [None, None],
-            access: 0,
-            deny: 0,
-            kinds: 0,
-            link: Link::default(),
-            lockers: None,
-            sequence: 1,
-            next_gone: None,
-        };
+        let mut open = Open::new(client, name, *handle, serial);
         open.add(access, deny, &file);
         let place = self.opens.insert(open)?;
         self.owners
@@ -513,7 +523,7 @@ impl<F: Clone> State<F> {
     }
 }
 
-fn open_bytes<F>(owner: &[u8]) -> usize {
+pub(super) fn open_bytes<F>(owner: &[u8]) -> usize {
     bytes_of::<Open<F>>(1)
         .saturating_add(owner.len())
         .saturating_add(FILE)

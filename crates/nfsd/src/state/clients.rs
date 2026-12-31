@@ -37,7 +37,7 @@ impl ClientKey {
         u64::from(self.random) << 32 | u64::from(self.place)
     }
 
-    fn of(id: u64) -> Option<ClientKey> {
+    pub(super) fn of(id: u64) -> Option<ClientKey> {
         Some(ClientKey {
             place: u32::try_from(id & 0xffff_ffff).ok()?,
             random: u32::try_from(id >> 32).ok()?,
@@ -52,7 +52,7 @@ pub const EXPIRED: usize = 64;
 pub(super) struct Client {
     pub(super) key: ClientKey,
     pub(super) name: Vec<u8>,
-    verifier: Verifier,
+    pub(super) verifier: Verifier,
     pub(super) peer: Peer,
     pub(super) is_confirmed: bool,
     /// When it was heard last.
@@ -152,7 +152,7 @@ impl<F: Clone> State<F> {
         self.clients.get(place)
     }
 
-    fn confirmed(&self, name: &[u8]) -> Option<&Client> {
+    pub(super) fn confirmed(&self, name: &[u8]) -> Option<&Client> {
         self.named(name, |client| client.is_confirmed)
     }
 
@@ -225,9 +225,7 @@ impl<F: Clone> State<F> {
         (self.leaving.try_reserve(gone)).map_err(|_| Status::DELAY)?;
         let hash = self.secret.hash(&name.as_slice());
         self.names.reserve()?;
-        let bytes = bytes_of::<Client>(1)
-            .saturating_add(bytes_of::<u32>(limits::SESSIONS))
-            .saturating_add(name.len());
+        let bytes = client_bytes(&name);
         let client = Client {
             key: ClientKey { place: 0, random },
             name,
@@ -423,4 +421,11 @@ impl<F: Clone> State<F> {
             opens: client.opens,
         })
     }
+}
+
+/// What a client takes without anything that it has.
+pub(super) fn client_bytes(name: &[u8]) -> usize {
+    bytes_of::<Client>(1)
+        .saturating_add(bytes_of::<u32>(limits::SESSIONS))
+        .saturating_add(name.len())
 }

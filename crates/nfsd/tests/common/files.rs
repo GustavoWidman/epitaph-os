@@ -23,6 +23,8 @@ use nfsd::{
     Outcome, Status,
 };
 
+use super::onward::go_on;
+
 pub const ROOT: usize = 0;
 pub const VERIFIER: Verifier = [9; 8];
 
@@ -174,6 +176,12 @@ impl Files {
         let mut before = self.before.borrow_mut();
         before.append(&mut self.listed.borrow_mut());
         state.begin_grace(self.now.get(), before.clone()).unwrap();
+    }
+
+    /// Has another server go on in the place of this one.
+    pub fn go_on(&self) {
+        let mut state = self.state.borrow_mut();
+        *state = go_on(&state, *state.limits(), self.now.get());
     }
 
     pub fn wait(&self, time: u64) {

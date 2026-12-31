@@ -30,12 +30,12 @@ pub(super) enum Grace {
 pub(super) struct Reclaims {
     /// Names of those of before, in order, and whether they have all back that
     /// they want.
-    names: Vec<(Vec<u8>, bool)>,
+    pub(super) names: Vec<(Vec<u8>, bool)>,
     /// How many of them do not.
-    missing: usize,
-    ends: u64,
+    pub(super) missing: usize,
+    pub(super) ends: u64,
     /// It gets no longer than this.
-    most: u64,
+    pub(super) most: u64,
 }
 
 impl Reclaims {

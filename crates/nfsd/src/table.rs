@@ -1,7 +1,10 @@
 //! Tables that grow only if there is memory for it.
 
 use alloc::vec::Vec;
-use core::hash::{Hash, Hasher};
+use core::{
+    hash::{Hash, Hasher},
+    mem::size_of,
+};
 
 use crate::{Outcome, Status};
 
@@ -26,6 +29,9 @@ fn index(place: u32) -> usize {
 }
 
 impl<T> Table<T> {
+    /// The bytes of a place.
+    pub const PLACE: usize = size_of::<Slot<T>>();
+
     pub const fn new() -> Table<T> {
         Table {
             places: Vec::new(),
@@ -81,6 +87,32 @@ impl<T> Table<T> {
         };
         self.count = self.count.saturating_add(1);
         Ok(place)
+    }
+
+    /// Puts something in a place that nothing is in, wherever that is. Nothing
+    /// may be [inserted](Self::insert) before [`link_free`](Self::link_free).
+    pub fn put(&mut self, place: u32, value: T) -> Outcome<()> {
+        let at = index(place);
+        let more = at.saturating_add(1).saturating_sub(self.places.len());
+        self.places.try_reserve(more).map_err(|_| Status::DELAY)?;
+        let empty = || Slot::Free { next: None };
+        (0..more).for_each(|_| self.places.push(empty()));
+        match self.places.get_mut(at) {
+            Some(slot @ Slot::Free { .. }) => *slot = Slot::Used(value),
+            _ => return Err(Status::SERVERFAULT),
+        }
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Finds the free places between those that were [put](Self::put) there.
+    pub fn link_free(&mut self) {
+        self.free = None;
+        for (place, slot) in (0..).zip(&mut self.places) {
+            if let Slot::Free { next } = slot {
+                *next = self.free.replace(place);
+            }
+        }
     }
 
     pub fn remove(&mut self, place: u32) -> Option<T> {
@@ -247,6 +279,17 @@ impl Secret {
         let [first, second] = self.0;
         let mut hasher = core::hash::SipHasher::new_with_keys(first, second);
         value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// SipHash-2-4 of `parts`, one behind the other, and of nothing else. How
+    /// [`hash`](Self::hash) goes through a value is for the compiler to say, so
+    /// servers that are to agree on a hash have to use this one.
+    #[allow(deprecated)]
+    pub fn hash_bytes(&self, parts: &[&[u8]]) -> u64 {
+        let [first, second] = self.0;
+        let mut hasher = core::hash::SipHasher::new_with_keys(first, second);
+        parts.iter().for_each(|part| hasher.write(part));
         hasher.finish()
     }
 }

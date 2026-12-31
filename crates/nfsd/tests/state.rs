@@ -5,7 +5,7 @@ mod common;
 use std::{collections::BTreeMap, rc::Rc};
 
 use buffer::Bytes;
-use common::{address, connection, limits, Noise, CHANNEL, SECOND};
+use common::{address, connection, limits, onward::go_on, Noise, CHANNEL, SECOND};
 use nfs::{
     handle::{Handle, StateId},
     ops::{exchange, Channel, Turn},
@@ -143,6 +143,34 @@ fn ticket(started: Outcome<Started>) -> Ticket {
         Ok(Started::New(ticket)) => ticket,
         other => panic!("not a new one: {other:?}"),
     }
+}
+
+/// The server of another kernel, which another compiler may have made, compares
+/// these numbers with its own. They are SipHash-2-4 of a byte for whether there is
+/// a user, the user and the group, the length of the start, the start, and the
+/// length of the rest, all numbers with the lowest byte first.
+#[test]
+fn requests_have_the_same_hash_in_each_kernel() {
+    let state = &mut state(limits());
+    let (_, session) = client(state, NOW, &peer(1), "a").unwrap();
+    for (slot, who) in [(0, Some((1000, 100))), (1, None)] {
+        let turn = Turn {
+            session: session.id,
+            sequence: 1,
+            slot,
+            highest: slot,
+        };
+        let shape = Shape {
+            who,
+            rest: 300,
+            ..shape(b"a request")
+        };
+        let ticket = ticket(state.start(NOW, connection(), &turn, true, &shape));
+        state.finish(NOW, &ticket, None);
+    }
+    let (_, slots) = state.known_sessions().next().unwrap();
+    let requests: Vec<_> = slots.take(2).map(|slot| slot.request).collect();
+    assert_eq!(requests, [0x28a7_9668_cafa_fd98, 0xfa2d_bd80_e015_05ce]);
 }
 
 /// The table of RFC 8881, section 18.35.4.
@@ -672,6 +700,10 @@ fn opens_are_those_of_a_simple_model() {
         let key = clients[at].0;
         let place = (at, owner, file);
         now += noise.next() % (SECOND / 100);
+        if noise.below(500) == 0 {
+            settle(state);
+            *state = go_on(state, limits(), now);
+        }
         match noise.below(10) {
             0..5 => {
                 let access = 1 + noise.below(3) as u32;

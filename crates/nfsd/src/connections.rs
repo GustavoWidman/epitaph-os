@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use crate::{
     address::{pick, Address, Candidate},
     table::Table,
+    Outcome, Status,
 };
 
 /// Connections without a client that has a session. They are half of all at
@@ -149,6 +150,18 @@ impl Connections {
             // Only without one that went, whose place there would be.
             Err(_) => Admission::Refused,
         }
+    }
+
+    /// Takes in one that a server before this one had with a client. There may be
+    /// more of them than this one would take in.
+    pub fn go_on(&mut self, from: Address, now: u64) -> Outcome<ConnectionId> {
+        let Admission::Admitted(id, _) = self.add(from, now, None) else {
+            return Err(Status::DELAY);
+        };
+        if let Some(one) = self.get_mut(id) {
+            one.has_client = true;
+        }
+        Ok(id)
     }
 
     fn get_mut(&mut self, id: ConnectionId) -> Option<&mut Connection> {

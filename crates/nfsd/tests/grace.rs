@@ -93,8 +93,10 @@ fn clients_have_back_what_they_had() {
     let new = lock(&mut one, &handle, state, Taking::Now);
     assert_eq!(new, Err(Status::GRACE));
     lock(&mut one, &handle, state, Taking::Back).unwrap();
-    // One that has all still waits for the others.
+    // One that has all still waits for the others, also at a server that goes on
+    // in the place of this one.
     assert_eq!(complete(&mut one), Status::OK);
+    files.go_on();
     assert_eq!(open(&mut one, &handle, Claim::Current), Err(Status::GRACE));
     assert_eq!(open(&mut one, &handle, BEFORE), Err(Status::NO_GRACE));
     let removes = |client: &mut Client| {
