@@ -226,8 +226,14 @@ let
   initramfs = pkgs.runCommandLocal "epitaph-initramfs" {
     nativeBuildInputs = [ pkgs.buildPackages.python3 ];
   } ''
-    python3 ${./initramfs.py} ${cfg.package}/lib/epitaph/init ${pkgs.e2fsprogs.bin}/bin/e2fsck $out
+    python3 ${./initramfs.py} ${cfg.package}/lib/epitaph/init ${pkgs.e2fsprogs.bin}/bin/e2fsck programs
+    cat ${toString microcode} programs > $out
   '';
+
+  # What NixOS puts in front of its own initrd for the CPU.
+  microcode = with system.config.hardware.cpu;
+    lib.optional amd.updateMicrocode "${amd.microcodePackage}/amd-ucode.img"
+    ++ lib.optional intel.updateMicrocode "${intel.microcodePackage}/intel-ucode.img";
 
   entries = pkgs.writeShellScript "epitaph-entries" ''
     export PATH=${lib.makeBinPath [ config.systemd.package ]}
