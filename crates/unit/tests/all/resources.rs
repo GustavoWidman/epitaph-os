@@ -140,7 +140,7 @@ fn what_makes_no_sense_changes_nothing() {
 
 #[test]
 fn a_group_gets_the_controllers_its_limits_need() {
-    use Controller::{Cpu, Cpuset, Memory, Pids};
+    use Controller::{Cpu, Cpuset, Io, Memory, Pids};
     for (settings, controllers) in [
         ("", vec![Memory, Pids]),
         ("CPUWeight=100", vec![Cpu, Memory, Pids]),
@@ -150,6 +150,8 @@ fn a_group_gets_the_controllers_its_limits_need() {
         ("AllowedMemoryNodes=0", vec![Cpuset, Memory, Pids]),
         ("StartupAllowedCPUs=0", vec![Cpuset, Memory, Pids]),
         ("StartupAllowedMemoryNodes=0", vec![Cpuset, Memory, Pids]),
+        ("IOAccounting=yes", vec![Io, Memory, Pids]),
+        ("IOAccounting=yes\nIOAccounting=no", vec![Memory, Pids]),
         ("MemoryAccounting=no", vec![Pids]),
         ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
         ("MemoryAccounting=no\nMemorySwapMax=0", vec![Memory, Pids]),
@@ -171,7 +173,7 @@ fn a_group_gets_the_controllers_its_limits_need() {
             "MemoryAccounting=no\nTasksAccounting=no\nTasksMax=infinity",
             vec![],
         ),
-        ("Delegate=yes", vec![Cpu, Cpuset, Memory, Pids]),
+        ("Delegate=yes", vec![Cpu, Cpuset, Io, Memory, Pids]),
         ("MemoryAccounting=no\nDelegate=cpu", vec![Cpu, Pids]),
     ] {
         assert_eq!(
@@ -197,9 +199,12 @@ fn a_unit_may_divide_its_group() {
     // Empty leaves the group to the unit, with no controllers.
     let empty = delegate("Delegate=yes\nDelegate=");
     assert_eq!(empty.delegate, Some(Vec::new()));
-    let partly = parse("Delegate=pids io");
+    let partly = parse("Delegate=pids misc");
     assert_eq!(partly.resources.delegate, Some(vec![Controller::Pids]));
-    assert_eq!(partly.notices[0].text, "Delegate=: no such controllers: io");
+    assert_eq!(
+        partly.notices[0].text,
+        "Delegate=: no such controllers: misc"
+    );
 
     assert_eq!(delegate("").oom_policy(), OomPolicy::Stop);
     assert_eq!(delegate("Delegate=yes").oom_policy(), OomPolicy::Continue);

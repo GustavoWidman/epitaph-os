@@ -14,14 +14,16 @@ use crate::words;
 pub enum Controller {
     Cpu,
     Cpuset,
+    Io,
     Memory,
     Pids,
 }
 
 impl Controller {
-    pub const ALL: [Controller; 4] = [
+    pub const ALL: [Controller; 5] = [
         Controller::Cpu,
         Controller::Cpuset,
+        Controller::Io,
         Controller::Memory,
         Controller::Pids,
     ];
@@ -30,6 +32,7 @@ impl Controller {
         match self {
             Controller::Cpu => "cpu",
             Controller::Cpuset => "cpuset",
+            Controller::Io => "io",
             Controller::Memory => "memory",
             Controller::Pids => "pids",
         }
@@ -249,6 +252,7 @@ pub struct Resources {
     /// How much of its memory may be in swap.
     pub memory_swap_max: u64,
     pub startup: Startup,
+    pub io_accounting: bool,
     pub memory_accounting: bool,
     pub memory_pressure: Pressure,
     pub cpu_pressure: Pressure,
@@ -286,6 +290,7 @@ impl Default for Resources {
             memory_max: INFINITY,
             memory_swap_max: INFINITY,
             startup: Startup::default(),
+            io_accounting: false,
             memory_accounting: true,
             memory_pressure: Pressure::default(),
             cpu_pressure: Pressure::default(),
@@ -313,7 +318,6 @@ pub const NOT_APPLIED: &[&str] = &[
     "DefaultStartupMemoryLow",
     "DelegateNamespaces",
     "DisableControllers",
-    "IOAccounting",
     "IODeviceLatencyTargetSec",
     "IODeviceWeight",
     "IOReadBandwidthMax",
@@ -340,12 +344,10 @@ impl Resources {
         let host = scope.host();
         if NOT_APPLIED.binary_search(&key).is_ok() {
             if key == "StartupIOWeight" || key.starts_with("IO") {
-                if value.is_empty() || key == "IOAccounting" && value::boolean(value) == Some(false)
-                {
-                    self.pressure_inputs.remove(key);
-                } else {
-                    self.pressure_inputs.insert(key.into());
-                }
+                match value.is_empty() {
+                    true => self.pressure_inputs.remove(key),
+                    false => self.pressure_inputs.insert(key.into()),
+                };
             }
             return Ok(match super::asks_nothing(value) {
                 true => Outcome::Applied,
@@ -478,6 +480,7 @@ impl Resources {
             }
             // The scheduler counts it for every group.
             "CPUAccounting" => drop(flag(value)?),
+            "IOAccounting" => self.io_accounting = flag(value)?,
             "MemoryMin" => self.memory_min = protection(value)?,
             "MemoryLow" => self.memory_low = protection(value)?,
             "MemoryHigh" => self.memory_high = memory(value)?,
@@ -707,10 +710,9 @@ impl Resources {
             || self.cpu_quota != INFINITY
             || self.pressure_inputs.contains("CPUWeight")
             || self.pressure_inputs.contains("StartupCPUWeight");
-        let io = self
-            .pressure_inputs
-            .iter()
-            .any(|key| key.starts_with("IO") || key == "StartupIOWeight");
+        let mut inputs = self.pressure_inputs.iter();
+        let io = self.io_accounting
+            || inputs.any(|key| key.starts_with("IO") || key == "StartupIOWeight");
         [
             ("memory", self.memory_pressure, self.memory_accounting),
             ("cpu", self.cpu_pressure, cpu),
@@ -773,6 +775,7 @@ impl Resources {
                 let sets = [&self.cpus, &self.nodes, &startup.cpus, &startup.nodes];
                 sets.iter().any(|set| !set.is_empty())
             }
+            Controller::Io => self.io_accounting,
             Controller::Memory => {
                 let files = [
                     "memory.min",

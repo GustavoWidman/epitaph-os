@@ -1085,14 +1085,20 @@ impl Init {
     fn account(&mut self, name: &Name) {
         let usage = self.cgroups.usage(name, &mut Headroom::default());
         let (cpu, peak) = (usage.cpu.unwrap_or(0), usage.memory_peak.unwrap_or(0));
-        if cpu < SEC && peak < 64 << 20 {
+        let disks = usage.disks.unwrap_or_default();
+        let (read, written) = (disks.read_bytes, disks.written_bytes);
+        if cpu < SEC && peak < 64 << 20 && read.max(written) < 1 << 20 {
             return;
         }
         let cpu = format_span(cpu / MSEC * MSEC);
-        let text = format!(
+        let mut text = format!(
             "used {cpu} of CPU time and up to {} of memory",
             format_size(peak)
         );
+        if (read, written) != (0, 0) {
+            let [read, written] = [read, written].map(format_size);
+            text += &format!(", read {read} from disks and wrote {written}");
+        }
         self.say(Some(name), 6, text);
     }
 }

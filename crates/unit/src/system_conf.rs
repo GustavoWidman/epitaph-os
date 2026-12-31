@@ -74,6 +74,7 @@ pub struct UnitDefaults {
     pub accuracy: Usec,
     /// Without one a unit may have as many tasks as the machine.
     pub tasks_max: Option<u64>,
+    pub io_accounting: bool,
     pub memory_accounting: bool,
     pub tasks_accounting: bool,
     pub oom_policy: OomPolicy,
@@ -96,6 +97,7 @@ impl Default for UnitDefaults {
             start_limit_burst: 5,
             accuracy: 60 * SEC,
             tasks_max: None,
+            io_accounting: false,
             memory_accounting: true,
             tasks_accounting: true,
             oom_policy: OomPolicy::Stop,
@@ -144,8 +146,8 @@ impl UnitDefaults {
 }
 
 /// Settings that change nothing that Epitaph does, so nothing is said of
-/// them. NixOS sets the two on accounting on every machine.
-const WITHOUT_EFFECT: [&str; 21] = [
+/// them. NixOS sets that on the traffic on every machine.
+const WITHOUT_EFFECT: [&str; 20] = [
     "CrashAction",
     "CrashChVT",
     "CrashChangeVT",
@@ -153,7 +155,6 @@ const WITHOUT_EFFECT: [&str; 21] = [
     "CrashShell",
     "DefaultCPUAccounting",
     "DefaultBlockIOAccounting",
-    "DefaultIOAccounting",
     "DefaultIPAccounting",
     "DefaultMemoryZSwapWriteback",
     "DefaultSmackProcessLabel",
@@ -326,6 +327,7 @@ fn apply(
             text.parse::<u32>().map_err(|_| "not a number")
         }),
         "DefaultTimerAccuracySec" => set!(accuracy, span),
+        "DefaultIOAccounting" => set!(io_accounting, flag),
         "DefaultMemoryAccounting" => set!(memory_accounting, flag),
         "DefaultTasksAccounting" => set!(tasks_accounting, flag),
         "DefaultOOMPolicy" => set!(oom_policy, |text| match text {

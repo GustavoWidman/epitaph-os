@@ -14,7 +14,7 @@ use unit::config::resources::{ManagedOomPreference, Resources};
 use unit::defaults::group_path;
 use unit::manager::{self, Pid, Process};
 use unit::name::Name;
-use unit::systemctl::Usage;
+use unit::systemctl::{DiskUse, Usage};
 use unit::value::{self, SIGKILL};
 
 use super::processes::{self, Stat};
@@ -310,6 +310,7 @@ impl Cgroups {
             tasks: number("pids.current"),
             swap: number("memory.swap.current"),
             swap_peak: number("memory.swap.peak"),
+            disks: read("io.stat").map(|text| DiskUse::of(&text)),
             available: memory_available(ROOT, &group.path, headroom),
             oom_kills: read("memory.events").and_then(|text| number_after(&text, "oom_kill ")),
             managed_oom_kills: noted(&group.path, "user.oomd_ooms"),
