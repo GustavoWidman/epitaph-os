@@ -16,6 +16,7 @@ use crate::{
     connections::ConnectionId,
     limits::{self, KEPT},
     request::{Directions, NewSession},
+    table::Secret,
     Outcome, Status,
 };
 
@@ -27,44 +28,44 @@ const BACK_SLOTS: u32 = 16;
 
 #[derive(Debug)]
 pub(super) struct Session {
-    id: SessionId,
-    client: ClientKey,
-    fore: Channel,
-    slots: Vec<Slot>,
+    pub(super) id: SessionId,
+    pub(super) client: ClientKey,
+    pub(super) fore: Channel,
+    pub(super) slots: Vec<Slot>,
     /// One answer has room in memory that counts for the session from its
     /// start, so there is always one request that goes on.
-    spare_is_used: bool,
-    connections: Vec<Bound>,
+    pub(super) spare_is_used: bool,
+    pub(super) connections: Vec<Bound>,
     /// The program that calls back are for.
-    program: u32,
+    pub(super) program: u32,
     /// When it was used last.
-    used: u64,
+    pub(super) used: u64,
     /// Bytes that count for it without the answers.
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 /// A connection that belongs to a session.
 #[derive(Clone, Copy, Debug)]
-struct Bound {
-    id: ConnectionId,
+pub(super) struct Bound {
+    pub(super) id: ConnectionId,
     /// The server may call back over it.
-    calls_back: bool,
+    pub(super) calls_back: bool,
 }
 
 #[derive(Debug, Default)]
-struct Slot {
+pub(super) struct Slot {
     /// Of the last request.
-    sequence: u32,
-    is_busy: bool,
+    pub(super) sequence: u32,
+    pub(super) is_busy: bool,
     /// Whether there was any.
-    was_used: bool,
+    pub(super) was_used: bool,
     /// Tells the last request from others.
-    request: u64,
-    kept: Option<Vec<u8>>,
+    pub(super) request: u64,
+    pub(super) kept: Option<Vec<u8>>,
     /// Bytes that count for the kept answer.
-    bytes: usize,
+    pub(super) bytes: usize,
     /// They are those that count for the session.
-    has_spare: bool,
+    pub(super) has_spare: bool,
 }
 
 /// What a client is told of its new session.
@@ -88,6 +89,30 @@ pub struct Shape<'a> {
     /// The first bytes of what follows, and how many there are.
     pub start: &'a [u8],
     pub rest: usize,
+}
+
+impl Shape<'_> {
+    /// Tells the request from others.
+    ///
+    /// A server that goes on in the place of another one compares this with what
+    /// that one made. So the bytes that go into it, their order and how many of
+    /// a request are its [`start`](Self::start) may not change, or a request that
+    /// is sent again is refused after a change of kernel.
+    fn hash(&self, secret: &Secret) -> u64 {
+        let (is_somebody, user, group) = match self.who {
+            Some((user, group)) => (1, user, group),
+            None => (0, 0, 0),
+        };
+        let number = |count: usize| u64::try_from(count).unwrap_or(u64::MAX).to_le_bytes();
+        secret.hash_bytes(&[
+            &[is_somebody],
+            &user.to_le_bytes(),
+            &group.to_le_bytes(),
+            &number(self.start.len()),
+            self.start,
+            &number(self.rest),
+        ])
+    }
 }
 
 /// A request that is being carried out in its slot. It has to come back with
@@ -312,7 +337,7 @@ impl<F: Clone> State<F> {
         shape: &Shape<'_>,
     ) -> Outcome<Started> {
         self.look_at_grace(now);
-        let request = self.secret.hash(&(shape.who, shape.start, shape.rest));
+        let request = shape.hash(&self.secret);
         let place = self.find_session(&turn.session)?;
         let session = self.sessions.get_mut(place).ok_or(Status::BADSESSION)?;
         session.check(shape)?;
@@ -482,7 +507,7 @@ impl Session {
     }
 
     /// Adds a connection, in the place of the oldest one if there are too many.
-    fn bind(&mut self, connection: ConnectionId, calls_back: bool) {
+    pub(super) fn bind(&mut self, connection: ConnectionId, calls_back: bool) {
         let mut known = self.connections.iter_mut();
         if let Some(bound) = known.find(|bound| bound.id == connection) {
             bound.calls_back |= calls_back;
@@ -525,7 +550,7 @@ fn session_id(place: u32, serial: u32, random: Random) -> SessionId {
 
 /// What a session takes without the answers that it keeps, but with room for
 /// one of them.
-fn session_bytes(fore: &Channel) -> usize {
+pub(super) fn session_bytes(fore: &Channel) -> usize {
     let slots = usize::try_from(fore.slots).unwrap_or(usize::MAX);
     let kept = usize::try_from(fore.most_kept).unwrap_or(usize::MAX);
     bytes_of::<Session>(1)

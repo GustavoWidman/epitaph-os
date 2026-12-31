@@ -234,7 +234,8 @@ pub struct Written {
 /// Those that can only be set.
 const TIMES_SET: Bitmap = Bitmap::of(&[Attribute::TIME_ACCESS_SET, Attribute::TIME_MODIFY_SET]);
 
-/// Bytes that tell a request from others.
+/// Bytes that tell a request from others. They go into a hash that the server
+/// of the next kernel compares, so there have to be as many there.
 const FINGERPRINT: usize = 256;
 
 /// What a request came to.

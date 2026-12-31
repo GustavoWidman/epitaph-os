@@ -35,12 +35,12 @@ pub(super) struct Locker {
     pub(super) serial: u32,
     /// `None` after it is gone.
     pub(super) client: Option<ClientKey>,
-    owner: Vec<u8>,
+    pub(super) owner: Vec<u8>,
     /// Stands for it where the bytes are known. One that has come by several
     /// opens of a file has the same one in each.
     pub(super) number: u64,
     /// The place of what it has locked.
-    holding: u32,
+    pub(super) holding: u32,
     /// The place of the open that it came by.
     pub(super) open: u32,
     pub(super) sequence: u32,
@@ -52,9 +52,9 @@ pub(super) struct Locker {
 #[derive(Debug)]
 pub(super) struct Holding {
     /// How many runs of bytes.
-    runs: u32,
+    pub(super) runs: u32,
     /// How many states the owner has for them.
-    lockers: u32,
+    pub(super) lockers: u32,
 }
 
 /// Who asks for a lock.
@@ -108,19 +108,19 @@ pub struct AboutLocker<'a, F> {
     pub number: u64,
 }
 
-fn locker_bytes(owner: &[u8]) -> usize {
+pub(super) fn locker_bytes(owner: &[u8]) -> usize {
     let own = bytes_of::<Locker>(1).saturating_add(bytes_of::<Holding>(1));
     own.saturating_add(owner.len())
 }
 
-fn run_bytes(runs: u32) -> usize {
+pub(super) fn run_bytes(runs: u32) -> usize {
     usize::try_from(runs).unwrap_or(0).saturating_mul(RUN)
 }
 
 impl<F: Clone> State<F> {
     /// The owners of locks with this name on a file. There can be one for each
     /// of the client's opens.
-    fn find_lockers<'a>(
+    pub(super) fn find_lockers<'a>(
         &'a self,
         client: ClientKey,
         owner: &'a [u8],
@@ -223,7 +223,7 @@ impl<F: Clone> State<F> {
         Ok(self.state_id(place | LOCKER, serial, sequence))
     }
 
-    fn count_locks(&mut self, client: ClientKey, less: u32, more: u32) {
+    pub(super) fn count_locks(&mut self, client: ClientKey, less: u32, more: u32) {
         if let Some(one) = self.client_mut(client) {
             one.locks = one.locks.saturating_sub(less).saturating_add(more);
         }

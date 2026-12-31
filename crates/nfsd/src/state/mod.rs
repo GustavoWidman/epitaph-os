@@ -13,6 +13,7 @@
 mod clients;
 mod grace;
 mod locks;
+mod onward;
 mod opens;
 mod revoked;
 mod sessions;
@@ -34,6 +35,10 @@ pub use self::{
     clients::{About, ClientKey, NewClient, Peer, Who, EXPIRED},
     grace::News,
     locks::{AboutLocker, Asker, Blocked, Held, Holder},
+    onward::{
+        Arrival, Known, KnownBinding, KnownClient, KnownGrace, KnownLocker, KnownOpen,
+        KnownRevoked, KnownSession, KnownSlot,
+    },
     opens::{is_special, AboutOpen, CLOSED},
     sessions::{OpenedSession, Shape, Standing, Started, Ticket},
 };
@@ -140,8 +145,12 @@ impl<F: Clone> State<F> {
         self.serial
     }
 
-    /// Counts `bytes` for a client, if it and all together may have them.
+    /// Counts `bytes` for a client, if it and all together may have them. Who
+    /// takes nothing may do that also where there is too much already.
     fn take(&mut self, client: u32, bytes: usize) -> Outcome<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let used = self.used.saturating_add(bytes);
         let share = self.limits.memory.checked_div(8).unwrap_or(0);
         let one = self.clients.get_mut(client).ok_or(Status::SERVERFAULT)?;
@@ -199,6 +208,26 @@ impl<F: Clone> State<F> {
         self.gone = open.next_gone;
         Some(Gone::Files(open.files))
     }
+}
+
+/// The bytes that the largest thing with a place takes in its table, without
+/// what it leads to.
+pub const fn place_bytes<F>() -> usize {
+    let all = [
+        Table::<Client>::PLACE,
+        Table::<Session>::PLACE,
+        Table::<Open<F>>::PLACE,
+        Table::<Locker>::PLACE,
+    ];
+    let [mut largest, others @ ..] = all;
+    let mut others = others.as_slice();
+    while let [next, rest @ ..] = others {
+        if *next > largest {
+            largest = *next;
+        }
+        others = rest;
+    }
+    largest
 }
 
 /// What a vector of `count` takes.
