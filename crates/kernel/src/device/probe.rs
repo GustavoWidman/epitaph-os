@@ -2,6 +2,8 @@
 
 use alloc::{collections::BTreeMap, format, string::ToString, sync::Arc, vec::Vec};
 
+use handover::parts::PciFunction;
+
 use super::{add, Device, What};
 use crate::{
     block::{self, ahci, nvme, virtio_blk, virtio_scsi, Shutdown},
@@ -128,11 +130,12 @@ pub(super) static DRIVERS: [Driver; 11] = [
 
 /// Finds every device and brings up those the kernel has drivers for. A
 /// driver may sleep while it reads a disk. One that cannot use its device
-/// leaves it without a driver.
-pub fn probe() {
+/// leaves it without a driver. `left` is what the last kernel found of the PCI
+/// functions.
+pub fn probe(left: &[PciFunction]) {
     // Sizing PCI BARs briefly disables memory decoding, including writes
     // to the firmware framebuffer. Finish before starting the display worker.
-    let functions = pci::functions();
+    let functions = pci::functions(left);
     steps::end("PCI functions asked");
     if mm::boot_info().is_from_a_kernel() {
         name_unstopped(&functions);

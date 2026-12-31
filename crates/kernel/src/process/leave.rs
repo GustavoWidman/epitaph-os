@@ -54,6 +54,7 @@ use crate::{
     },
     mm::{swap::record::Leaving as InSwap, user},
     namespace::{self, UtsNs},
+    pci::recorded as pci_functions,
     pidfd::Target,
     random,
     sched::{self, Task},
@@ -426,6 +427,7 @@ fn without_programs(
 ) -> Result<Box<Record>, Errno> {
     let mut record = machine_only(&UtsNs::initial());
     record.settings = settings;
+    record.pci_functions = pci_functions()?;
     record.disk_settings = disk_settings()?;
     consoles::leave(&mut record)?;
     on_disks.leave(&mut record);
@@ -791,6 +793,7 @@ fn space(
 #[cfg(feature = "handover")]
 pub fn nothing(uts: &UtsNs, filesystems: Parts) -> Result<Holding, Errno> {
     let mut record = machine_only(uts);
+    record.pci_functions = pci_functions()?;
     record.disk_settings = disk_settings()?;
     consoles::leave(&mut record)?;
     filesystems.leave(&mut record);
