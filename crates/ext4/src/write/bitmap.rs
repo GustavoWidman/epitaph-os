@@ -775,6 +775,13 @@ impl<S: BlockSource> Filesystem<S> {
                 g.itable_unused = ipg - index as u32 - 1;
             }
             self.ready_group(group, &g)?;
+            // The first inode of a block of the table that none was in: the
+            // disk may hold anything there, which nobody may take for others.
+            let per_block = self.sb.block_size / self.sb.inode_size;
+            let start = index as u32 / per_block * per_block;
+            if start >= unused_from {
+                self.block_new(g.inode_table + u64::from(start / per_block))?;
+            }
             set_bit(self.block_mut(g.inode_bitmap)?, index, true);
             self.put_group(group, &g)?;
             self.free_inodes -= 1;
