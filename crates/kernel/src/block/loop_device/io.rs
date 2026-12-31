@@ -20,7 +20,9 @@ const ZEROES: usize = 64 * 1024;
 
 static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
-/// The file and memory stay alive even for reads that nobody waits for.
+/// The file and memory stay alive even for reads that nobody waits for. The
+/// memory goes before anybody hears that the disk is done with it, so that a
+/// look for pages to take back that comes right after a write finds its own.
 struct Work {
     backing: Arc<Backing>,
     requests: Vec<Request>,
@@ -257,7 +259,7 @@ impl<'a> Cursor<'a> {
 impl Work {
     /// Consecutive one-request batches can share one call into the file.
     /// A flush, a gap or a change of direction always ends a run.
-    fn perform(mut waiting: &[Self]) {
+    fn perform(mut waiting: &mut [Self]) {
         while let Some((first, rest)) = waiting.split_first() {
             // A file in memory has nothing to sleep for.
             sched::reschedule_if_needed();
@@ -281,19 +283,21 @@ impl Work {
                 }
             }
             // A change drains the worker, so the whole run has one binding.
-            let (group, tail) = waiting.split_at(count);
+            let (group, tail) = core::mem::take(&mut waiting).split_at_mut(count);
+            let (backing, requests) = (&group[0].backing, &group[0].requests);
             let mut cursor = Cursor::new(group);
-            let backing = &first.backing;
             let mut transfer = |request: &Request, sectors| {
                 let moved = backing.transfer(request.op, request.sector, sectors, &mut cursor);
                 moved.is_ok()
             };
-            let mut ok = transfer(start, sectors);
+            let mut ok = transfer(&requests[0], sectors);
             for request in &requests[1..] {
                 ok = ok && transfer(request, request.sectors);
             }
             drop(cursor);
             for batch in group {
+                batch.pieces = Vec::new();
+                batch.buffer = None;
                 for request in &batch.requests {
                     request.done.complete(ok);
                 }

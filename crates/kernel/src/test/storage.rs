@@ -23,7 +23,7 @@ use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
 use handover::parts::{PciFunction, PciRegion};
 use vfs::{
     ahead::Nearby, tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileOps, FileSystem, FileType,
-    FsContext, Host, Inode, Page, Path, Vfs, PAGE_SIZE,
+    FsContext, Host, Inode, OpenFile, Page, Path, PollEvents, Vfs, Watcher, PAGE_SIZE,
 };
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
@@ -111,6 +111,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_blocks_for_others", ext4_blocks_for_others),
     ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("loop_short_of_memory", loop_short_of_memory),
+    ("loop_lets_go_before_it_tells", loop_lets_go_before_it_tells),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
     ("ext4_damage_ends_changes", damage::ends_changes),
     ("ext4_damage_goes_on", damage::goes_on),
@@ -3155,6 +3156,40 @@ fn loop_short_of_memory() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// A loop disk has let go of the memory of a write when it says that the write
+/// is over. A process that lacks memory looks for the page then, and would give
+/// up on one that somebody holds.
+fn loop_lets_go_before_it_tells() -> TestResult {
+    /// The page, and how many held it at the end of its write.
+    struct End(Arc<Page>, AtomicUsize);
+    impl Watcher for End {
+        fn wake(self: Arc<Self>, _: PollEvents) {
+            self.1.store(Arc::strong_count(&self.0), Ordering::Relaxed);
+        }
+    }
+    let lower = Tmpfs::new(Dev::new(0, 42), Arc::new(Clock), 0o755);
+    let fill = |file: &OpenFile| {
+        let written = file.pwrite(&[1; PAGE_SIZE][..], 0);
+        written.map(drop).map_err(|_| "writing failed")
+    };
+    let page = Arc::new(Page::new().map_err(|_| "no page")?);
+    let end = Arc::new(End(page.clone(), AtomicUsize::new(0)));
+    rest::on_a_loop(lower, fill, |device| {
+        let mut batch = Batch::new(&device);
+        let added = batch.page(Op::Write, 0, &page, 0, PAGE_SIZE);
+        added.map_err(|_| "a write was refused")?;
+        let done = batch.completion();
+        check(done.watch(end.clone()), "a write was over before it began")?;
+        let written = batch.submit().wait();
+        done.settle();
+        written.map_err(|_| "a write failed")
+    })?;
+    check(
+        end.1.load(Ordering::Relaxed) == 2,
+        "a loop disk held a page after its write",
+    )
 }
 
 /// The byte offset on disk of logical block `block` of the file or
