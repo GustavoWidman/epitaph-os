@@ -50,6 +50,11 @@ impl Overlay {
         self.shared.layers().map(|layer| &layer.root)
     }
 
+    /// The root of the layer that changes go to, if there is one.
+    pub fn upper(&self) -> Option<&Path> {
+        self.shared.upper.as_ref().map(|layer| &layer.root)
+    }
+
     /// Who mounted it, with whose rights the layers are used.
     pub fn mounter(&self) -> &Arc<Cred> {
         self.shared.mounter.cred()
@@ -91,7 +96,8 @@ impl Overlay {
             numbers,
             // This one has it already.
             mounter: _,
-            in_name_of,
+            // Follows from the layers.
+            in_name_of: _,
             // Of this kernel.
             host: _,
             owner,
@@ -113,9 +119,6 @@ impl Overlay {
             next_temporary,
             seed,
         } = &**shared;
-        if in_name_of.is_some() {
-            return Err(Why::Value("an overlay with a layer that asks who calls"));
-        }
         let _changes = changes.try_lock().ok_or(BUSY)?;
         let mut layers = room(mounts.len())?;
         layers.extend(shared.layers().zip(mounts).map(|(layer, mount)| {

@@ -2,12 +2,13 @@
 //! another. The server is Linux on a machine beside. Programs have files open
 //! and locked there, map them, run one, are half through a directory, keep one
 //! that has no name any more, write to one all the while and lose changes that
-//! the server does not take. The first process asks the server's machine what
-//! it has of that. The machine mounts more of the server under a later kernel,
-//! and one kernel starts while there is no server, which is back afterwards and
-//! has forgotten everything. With a write on its way to a server that says
-//! nothing, none starts, nor with a read by `io_uring` that takes long, whose
-//! program then goes on without an answer.
+//! the server does not take. One has all that of an overlay on a directory of
+//! the server, and another runs from there. The first process asks the server's
+//! machine what it has of that. The machine mounts more of the server under a
+//! later kernel, and one kernel starts while there is no server, which is back
+//! afterwards and has forgotten everything. With a write on its way to a server
+//! that says nothing, none starts, nor with a read by `io_uring` that takes
+//! long, whose program then goes on without an answer.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use cases::identity::{expect, must};
 use cases::locks::{flock, record, F_OFD_SETLK, F_SETLK, F_WRLCK, LOCK_EX, LOCK_NB};
+use cases::namespaces::{unshare, CLONE_NEWNS, MS_PRIVATE, MS_REC};
 use cases::nfs_beside::{
     numbers, serve, serves, try_mount_of, Beside, AT, BELOW, SERVER, SLOW_PORT,
 };
@@ -56,6 +58,10 @@ const AGAIN: &str = "/tmp/again";
 const ASKED: &str = "asked";
 /// Has this program do nothing but wait.
 const WAIT: &str = "wait";
+/// What an overlay has below, and where it is, with its other layers.
+const LAYER: &str = "layer";
+const ABOVE: &str = "/tmp/above";
+const MERGED: &str = "/tmp/merged";
 /// How many lines the files have that the server's machine made.
 const LINES: usize = 40_000;
 const PAGE: usize = 4096;
@@ -97,7 +103,13 @@ fn main() -> ! {
         Child::new("that is half through a directory", lists),
         Child::new("of another user", is_another),
         Child::new("that loses changes", loses),
-        runs(),
+        runs("that runs from the server", format!("{AT}/program"), || ()),
+        Child::new("with an overlay on the server", layers),
+        runs(
+            "that runs from an overlay",
+            format!("{MERGED}/program"),
+            || merge("runs"),
+        ),
     ];
     // Its changes are lost right before the first start.
     beside.order(&format!("chown 0:0 {REFUSED_FILES}"));
@@ -208,8 +220,18 @@ fn prepare(beside: &mut Beside) {
         "echo here > {BELOW}/below; mkdir many; cd many; \
          i=0; while [ $i -lt {NAMES} ]; do : > file_$i; i=$((i+1)); done"
     ));
+    beside.order(&format!(
+        "mkdir {LAYER} {LAYER}/many; cd {LAYER}/many; \
+         i=0; while [ $i -lt {NAMES} ]; do : > file_$i; i=$((i+1)); done"
+    ));
+    for number in 0..=KERNELS {
+        beside.order(&format!("numbers {LINES} {LAYER}/copied_{number}"));
+    }
+    beside.order(&format!("numbers {LINES} {LAYER}/gone"));
     let own = must(env::current_exe(), "this program");
-    must(fs::copy(own, format!("{AT}/program")), "a program there");
+    for at in [format!("{AT}/program"), format!("{AT}/{LAYER}/program")] {
+        must(fs::copy(&own, &at), "a program there");
+    }
 }
 
 /// What the kernel says of the mounts, and the server of what is open and
@@ -560,11 +582,104 @@ fn loses() -> impl FnMut() {
     }
 }
 
-/// Runs a program that is on the server.
-fn runs() -> Child {
-    let path = must(CString::new(format!("{AT}/program")), "a path");
+/// Has an overlay on what the server has, which only this process sees. Changes
+/// go to a directory `name` in memory.
+fn merge(name: &str) {
+    must(unshare(CLONE_NEWNS), "unshare");
+    mount("none", "/", "", MS_REC | MS_PRIVATE, "");
+    let above = format!("{ABOVE}/{name}");
+    for path in [&format!("{above}/upper"), &format!("{above}/work"), MERGED] {
+        make(path);
+    }
+    let options = format!("lowerdir={AT}/{LAYER},upperdir={above}/upper,workdir={above}/work");
+    mount("overlay", MERGED, "overlay", 0, &options);
+}
+
+/// Has files of an overlay open and mapped whose data the server has. Under each
+/// kernel one of them is copied, which its descriptor from before then reads,
+/// but does not map, and names are asked for that nobody had. One lost its name
+/// in the overlay, a directory is half read, and a lock stays.
+fn layers() -> impl FnMut() {
+    fn path(name: &str) -> String {
+        format!("{MERGED}/{name}")
+    }
+    fn open(name: &str) -> File {
+        must(File::open(path(name)), name)
+    }
+    fn copied(number: u32) -> String {
+        format!("copied_{number}")
+    }
+    merge("layers");
+    let text = numbers(LINES);
+    let begin = |number| {
+        let file = open(&copied(number));
+        let mapped = Mapped::to_read(&file, text.len());
+        (file, mapped)
+    };
+    let files: Vec<_> = (0..=KERNELS).map(begin).collect();
+    let gone = open("gone");
+    must(fs::remove_file(path("gone")), "a file of the overlay");
+    let last = &files[KERNELS as usize].0;
+    expect(flock(last, LOCK_EX | LOCK_NB), 0, "flock");
+    let directory = open("many");
+    let mut names = BTreeSet::new();
+    let mut turn = 0;
+    move || {
+        let page = |at: usize| &text[at * PAGE..][..PAGE];
+        // Another one under each kernel.
+        let place = 3 + 5 * turn as usize;
+        let mut is = [0; PAGE];
+        must(gone.read_exact_at(&mut is, (place * PAGE) as u64), "read");
+        same("a file without a name", &is, page(place));
+        expect(Path::new(&path("gone")).exists(), false, "its name");
+
+        // It looks more often than there are kernels.
+        let own = path(&copied(turn.min(KERNELS)));
+        let writer = OpenOptions::new().write(true).open(&own);
+        must(must(writer, &own).write_all_at(b"copied", 0), &own);
+        for (number, (file, mapped)) in (0..).zip(&files) {
+            let mut is = [0; 6];
+            must(file.read_exact_at(&mut is, 0), "read");
+            let wanted = if number <= turn {
+                b"copied"
+            } else {
+                &text[..6]
+            };
+            same("the start of a file", &is, wanted);
+            mapped.get(0, &mut is);
+            same("what it maps", &is, &text[..6]);
+            let mut is = [0; PAGE];
+            must(file.read_exact_at(&mut is, (place * PAGE) as u64), "read");
+            same("the rest of a file", &is, page(place));
+            mapped.get((place + 1) * PAGE, &mut is);
+            same("the rest of what it maps", &is, page(place + 1));
+        }
+        let name = format!("many/file_{turn}");
+        expect(Path::new(&path(&name)).exists(), true, "a name");
+        let another = open(&copied(KERNELS));
+        expect(flock(&another, LOCK_EX | LOCK_NB), EAGAIN, "flock");
+
+        turn += 1;
+        let mut left = if turn > KERNELS { usize::MAX } else { 1 };
+        while left != 0 {
+            let more = stay::entries(&directory, 1024);
+            left = if more.is_empty() { 0 } else { left - 1 };
+            for name in more {
+                expect(names.insert(name.clone()), true, &name);
+            }
+        }
+        if turn > KERNELS {
+            expect(names.len(), NAMES + 2, "how many names there were");
+        }
+    }
+}
+
+/// Runs the program at `path`, after `begin`.
+fn runs(name: &'static str, path: String, begin: impl FnOnce()) -> Child {
+    let path = must(CString::new(path), "a path");
     let wait = must(CString::new(WAIT), "an argument");
     let pid = sys::spawn(|| {
+        begin();
         let args = [path.as_ptr() as u64, wait.as_ptr() as u64, 0];
         let none = [0u64];
         let call = call(
@@ -577,7 +692,6 @@ fn runs() -> Child {
         );
         fail(format!("a program of the server: {call:?}"));
     });
-    let name = "that runs from the server";
     Child { name, pid }.ready()
 }
 

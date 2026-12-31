@@ -138,8 +138,14 @@ fn check_overlay(record: &Record, own: &Overlay) -> Checked {
         return Err("no layer below");
     }
     let mut depth = 1;
-    for layer in &own.layers {
+    for (at, layer) in own.layers.iter().enumerate() {
         let filesystem = check_layer(record, layer)?;
+        if own.has_upper && at == 0 && is_served(record, filesystem) {
+            return Err("changes that go to a server");
+        }
+        if has_served_layer(record, filesystem)? {
+            return Err("an overlay on one with a layer of a server");
+        }
         if filesystem >= own.filesystem {
             return Err("an overlay before its layers");
         }
@@ -151,18 +157,39 @@ fn check_overlay(record: &Record, own: &Overlay) -> Checked {
     }
 }
 
-/// Returns the filesystem of the layer.
-fn check_layer(record: &Record, layer: &OverlayLayer) -> Result<u32, &'static str> {
+/// The number of the filesystem that `layer` is on, whose files are found
+/// again.
+pub fn check_layer(record: &Record, layer: &OverlayLayer) -> Result<u32, &'static str> {
     let mount = find(&record.mounts, |mount| mount.number, layer.mount);
     let mount = mount.ok_or("no such mount")?;
     if !mount.is_internal {
         return Err("a layer that others see");
     }
     let filesystem = filesystem_of(record, mount.mounted)?;
-    match keeps_numbers(record, filesystem) {
+    match keeps_numbers(record, filesystem) || is_served(record, filesystem) {
         true => Ok(filesystem),
         false => Err("a layer whose files are not found again"),
     }
+}
+
+fn is_served(record: &Record, number: u32) -> bool {
+    find(&record.nfs_mounts, |own| own.filesystem, number).is_some()
+}
+
+/// Whether the filesystem `number` is an overlay with a layer on NFS.
+fn has_served_layer(record: &Record, number: u32) -> Result<bool, &'static str> {
+    if record.nfs_mounts.is_empty() {
+        return Ok(false);
+    }
+    for layer in find_overlay(record, number)
+        .iter()
+        .flat_map(|own| &own.layers)
+    {
+        if is_served(record, check_layer(record, layer)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The filesystem and the number of what holds the data of the file at `place`,

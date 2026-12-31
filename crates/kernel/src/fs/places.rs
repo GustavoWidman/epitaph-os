@@ -113,10 +113,8 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
             if overlay.mounter().domain.is_some() {
                 return Err("an overlay that somebody within a Landlock domain mounted");
             }
-            let is_elsewhere =
-                |layer: &Path| way_of(layer.filesystem()).is_ok_and(|way| way.is_elsewhere());
-            if overlay.layers().any(is_elsewhere) {
-                return Err(places::LAYER_ELSEWHERE);
+            if let Some(why) = overlays::why_not_left(&overlay) {
+                return Err(why);
             }
             let is_there = overlay.layers().all(has_numbers);
             let why = "an overlay with a layer that the next kernel cannot have";
@@ -265,7 +263,8 @@ impl Filesystems {
             return Err(Why::Value("a file that only this kernel has"));
         }
         let way = way_of(filesystem).map_err(Why::Value)?;
-        let is_elsewhere = way.is_elsewhere();
+        let is_served = way.is_elsewhere();
+        let is_elsewhere = is_served || overlays::has_served_layer(filesystem);
         let (number, is_made) = match way {
             Way::Disk => {
                 let own = self.on_disks.iter().find(|(own, _)| *own == dev);
@@ -282,7 +281,7 @@ impl Filesystems {
         Ok(Known {
             number,
             is_made,
-            keeps_numbers: !is_made && !is_elsewhere || is_of_groups(filesystem),
+            keeps_numbers: !is_made && !is_served || is_of_groups(filesystem),
             is_elsewhere,
         })
     }
@@ -380,7 +379,7 @@ impl Filesystems {
     /// those of who mounted an overlay or the files of a server.
     pub fn leave(
         self,
-        mut held: Held,
+        held: Held,
         record: &mut Record,
         kept: &mut Kept,
         credentials: &mut overlays::Credentials<'_>,
@@ -409,12 +408,17 @@ impl Filesystems {
         for at in variables.filter(|at| at.kind.0 == VARIABLES) {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
-        let mut elsewhere = mem::take(&mut held.elsewhere);
+        let is_served = |number: u32| {
+            let own = self.served.binary_search_by_key(&number, |(own, _)| *own);
+            own.is_ok()
+        };
+        let overlays = &self.overlays;
+        let below = overlays::leave_all(overlays, held, is_served, record, credentials)?;
+        let mut elsewhere = below.elsewhere;
         sort_by_key(&mut elsewhere, |(filesystem, _)| *filesystem);
         nfs::record::leave_all(&self.served, &elsewhere, record, credentials)?;
         fuse::record::leave_all(&self.of_programs, &elsewhere, record)?;
-        let nameless = overlays::leave_all(&self.overlays, held, record, credentials)?;
-        memory::leave_all(&self.in_memory, nameless, record, kept)
+        memory::leave_all(&self.in_memory, below.nameless, record, kept)
     }
 }
 
@@ -933,7 +937,10 @@ impl Files for Arrived {
     }
 
     fn are_elsewhere(&self, filesystem: u32) -> bool {
-        self.served.has(filesystem) || self.of_programs.has(filesystem)
+        let is_served = |number| self.served.has(number);
+        is_served(filesystem)
+            || self.of_programs.has(filesystem)
+            || self.overlays.has_layer(filesystem, is_served)
     }
 
     fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {

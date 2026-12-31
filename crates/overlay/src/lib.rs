@@ -55,4 +55,5 @@ mod shared;
 pub use arrive::{Around, Arrived, Find};
 pub use leave::Needs;
 pub use mount::{Overlay, MAX_DEPTH, NAME};
+pub use open::View;
 pub use shared::forget_names;

@@ -7,7 +7,10 @@
 //! until then: every file with a place somewhere, and every opening.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use abi::Errno;
 use cred::Cred;
@@ -22,7 +25,7 @@ use nfs::{
     locks::{KnownLocks, LockId},
     opens::{KnownOpen, OpenId},
 };
-use vfs::{Dev, FdTable, Inode, OpenFile};
+use vfs::{Dev, FdTable, FileSystem, Inode, OpenFile, Path};
 
 use super::{
     lock::Held,
@@ -54,10 +57,39 @@ type Made<T> = core::result::Result<T, Why>;
 pub type Numbered = (u32, Arc<NfsFs>);
 
 /// An open file that has something open at a server.
-struct Opened<'a> {
+struct Opened {
     filesystem: u32,
     file: u32,
-    view: &'a View,
+    /// Its [`View`].
+    opening: Arc<dyn Inode>,
+    /// Whether it is a file of an overlay, which keeps locks on it to itself.
+    is_of_layer: bool,
+}
+
+impl Opened {
+    fn view(&self) -> &View {
+        View::of(&*self.opening).expect("the opening is one of a server")
+    }
+}
+
+/// What `file` has open at a server. One of an overlay has that of the file in
+/// a layer, also once the data were copied to another one: it still maps that.
+fn opening_of(file: &OpenFile) -> Option<Arc<dyn Inode>> {
+    file.holder().filter(|held| View::of(&**held).is_some())
+}
+
+/// The filesystem of `view`, which is that at `path` or one that a layer of it
+/// is on.
+fn filesystem_of<'a>(path: &'a Path, view: &View) -> Option<&'a Arc<dyn FileSystem>> {
+    let is_its = |filesystem: &&Arc<dyn FileSystem>| {
+        let any: &dyn Any = &***filesystem;
+        let mount = any.downcast_ref::<NfsFs>();
+        mount.is_some_and(|mount| Arc::ptr_eq(&mount.export, view.export()))
+    };
+    let own = path.filesystem();
+    let layers = (0..).map_while(|at| own.layer(at));
+    let layers = layers.map(Path::filesystem);
+    [own].into_iter().chain(layers).find(is_its)
 }
 
 /// Adds what `files` have open at servers to `record`, and whose locks these
@@ -71,16 +103,21 @@ pub fn leave_open(
 ) -> Result<()> {
     let mut all = Vec::new();
     for (file, own) in files.all() {
-        let view = own.view().and_then(|view| View::of(&**view));
-        if let Some((view, path)) = view.zip(own.path()) {
-            let filesystem = places.number_of_made(path.filesystem())?;
-            let opened = Opened {
-                filesystem,
-                file,
-                view,
-            };
-            push(&mut all, opened)?;
-        }
+        let Some((opening, path)) = opening_of(own).zip(own.path()) else {
+            continue;
+        };
+        let mut opened = Opened {
+            filesystem: 0,
+            file,
+            opening,
+            is_of_layer: false,
+        };
+        let filesystem = filesystem_of(path, opened.view());
+        let filesystem = filesystem
+            .ok_or_else(|| refused(&"an open file of NFS that is on another filesystem"))?;
+        opened.filesystem = places.number_of_made(filesystem)?;
+        opened.is_of_layer = !Arc::ptr_eq(filesystem, path.filesystem());
+        push(&mut all, opened)?;
     }
     sort_by_key(&mut all, |own| (own.filesystem, own.file));
     for of_mount in all.chunk_by(|one, next| one.filesystem == next.filesystem) {
@@ -93,8 +130,8 @@ pub fn leave_open(
 
 /// In whose name the server is asked for `file`, if it has that open.
 pub fn user(file: &OpenFile) -> Option<Arc<Cred>> {
-    let view = View::of(&**file.view()?)?;
-    Some(view.cred.clone())
+    let opening = opening_of(file)?;
+    Some(View::of(&*opening)?.cred.clone())
 }
 
 fn number_of(open: OpenId) -> u32 {
@@ -103,9 +140,9 @@ fn number_of(open: OpenId) -> u32 {
 
 /// Adds what the server of one mount has open to `record`, and `all` who have
 /// it open here.
-fn leave_opens(all: &[Opened<'_>], credentials: &Shared<Cred>, record: &mut Record) -> Result<()> {
+fn leave_opens(all: &[Opened], credentials: &Shared<Cred>, record: &mut Record) -> Result<()> {
     let filesystem = all[0].filesystem;
-    let export = all[0].view.export();
+    let export = all[0].view().export();
     let mut opens = Vec::new();
     let mut from = 0;
     while let Some((id, known)) = export.server.next_open(from) {
@@ -128,9 +165,10 @@ fn leave_opens(all: &[Opened<'_>], credentials: &Shared<Cred>, record: &mut Reco
         }
     })?;
     let mut openings = list_of(all.len())?;
-    for Opened { file, view, .. } in all {
+    for opened in all {
+        let view = opened.view();
         openings.push(NfsOpening {
-            file: *file,
+            file: opened.file,
             open: number_of(view.open),
             access: view.access(),
             user: credentials.number_of(&view.cred)?,
@@ -152,21 +190,22 @@ fn leave_opens(all: &[Opened<'_>], credentials: &Shared<Cred>, record: &mut Reco
 /// Adds the owners of locks to `record` that the server of one mount knows,
 /// where `all` are open.
 fn leave_locks(
-    all: &[Opened<'_>],
+    all: &[Opened],
     files: &Shared<OpenFile>,
     tables: &Shared<FdTable>,
     record: &mut Record,
 ) -> Result<()> {
     let filesystem = all[0].filesystem;
-    let server = &all[0].view.export().server;
+    let server = &all[0].view().export().server;
     if server.next_locks(0).is_none() {
         return Ok(());
     }
     // One that is open of each file, and which has which count of losses.
     let (mut open, mut counts) = (list_of(all.len())?, list_of(all.len())?);
-    for Opened { file, view, .. } in all {
-        open.push((Arc::as_ptr(&view.node).addr(), *file));
-        counts.push((Arc::as_ptr(&view.losses_of_locks).addr(), *file));
+    for opened in all.iter().filter(|opened| !opened.is_of_layer) {
+        let (view, file) = (opened.view(), opened.file);
+        open.push((Arc::as_ptr(&view.node).addr(), file));
+        counts.push((Arc::as_ptr(&view.losses_of_locks).addr(), file));
     }
     sort_by_key(&mut open, |own| *own);
     sort_by_key(&mut counts, |own| *own);

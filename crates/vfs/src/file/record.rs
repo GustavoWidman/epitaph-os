@@ -49,14 +49,20 @@ impl OpenFile {
     /// Whether its data were copied since it was opened. `None` if they went
     /// elsewhere in another way.
     fn is_from_below(&self) -> Option<bool> {
-        let (Some(own), Some(inode)) = (&self.backing, self.inode()) else {
+        let (Some(own), Some(path)) = (&self.backing, &self.path) else {
             return Some(false);
         };
         let is = |other: Option<Arc<dyn Inode>>| other.is_some_and(|it| same_object(own, &it));
-        match is(inode.backing()) {
-            true => Some(false),
-            false => is(inode.backing_before()).then_some(true),
+        // The view may not know of the copy yet.
+        let file = path.inode();
+        if is(file.backing()) {
+            return Some(false);
         }
+        if is(file.backing_before()) {
+            return Some(true);
+        }
+        let view = self.view.as_ref();
+        is(view.and_then(|view| view.backing())).then_some(false)
     }
 
     /// Whether it maps what its file had before the data were copied.
@@ -195,6 +201,11 @@ impl OpenFile {
             *file.listing.lock() = Some(Box::new(listing));
         }
         Ok(file)
+    }
+
+    /// The file whose pages it maps if that is another one than its own.
+    pub fn backing(&self) -> Option<&Arc<dyn Inode>> {
+        self.backing.as_ref()
     }
 
     /// Has the description go through `view`, which its filesystem had for it

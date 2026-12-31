@@ -31,8 +31,9 @@ pub struct Known {
     pub is_made: bool,
     /// Its files have the same numbers under the next kernel.
     pub keeps_numbers: bool,
-    /// A server has its files, on another machine or a program here, and a look
-    /// at a name would wait for that.
+    /// A server has its files or those of one of its [layers](FileSystem::layer),
+    /// on another machine or a program here, and a look at a name would wait for
+    /// that.
     /// The next kernel finds every one by a number that the record has.
     pub is_elsewhere: bool,
 }
@@ -43,9 +44,6 @@ pub type Know<'a> = dyn FnMut(&Arc<dyn FileSystem>, bool) -> Result<Known, Why> 
 
 /// Why the next kernel does not find a file by its number.
 pub const MADE: &str = "a filesystem whose files the kernel makes itself";
-/// Why the next kernel does not make a filesystem with such a
-/// [layer](FileSystem::layer).
-pub const LAYER_ELSEWHERE: &str = "an overlay with a layer whose files a server has";
 
 /// Files, each with the number of its filesystem.
 pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
@@ -55,8 +53,8 @@ pub type HeldFiles = Vec<(u32, Arc<dyn Inode>)>;
 pub struct Held {
     /// Files that no name leads to, in filesystems of their own.
     pub nameless: HeldFiles,
-    /// All that have a place in filesystems of [servers](Known::is_elsewhere),
-    /// and those that somebody has there without one.
+    /// All that have a place in filesystems of [servers](Known::is_elsewhere)
+    /// without layers, and those that somebody has there without one.
     pub elsewhere: HeldFiles,
     /// The filesystems with [layers](FileSystem::layer), and the number of the
     /// mount that each of these is in.
@@ -149,7 +147,8 @@ pub struct Leaving<'a> {
     layered: BTreeMap<*const (), Layered>,
     /// Files of those that somebody has without a place.
     in_layers: HeldFiles,
-    /// The same in filesystems of [servers](Known::is_elsewhere).
+    /// The same in filesystems of [servers](Known::is_elsewhere) that have no
+    /// layers.
     elsewhere: HeldFiles,
     stock: Stock,
 }
@@ -232,11 +231,7 @@ impl<'a> Leaving<'a> {
         let mut mounts = Vec::new();
         while let Some(Path { mount, .. }) = filesystem.layer(mounts.len()) {
             self.add_mount(mount, None)?;
-            let number = self.ids[&mount.id];
-            if self.is_elsewhere(number) {
-                return Err(Why::Value(LAYER_ELSEWHERE));
-            }
-            push(&mut mounts, number)?;
+            push(&mut mounts, self.ids[&mount.id])?;
         }
         let known = (self.know)(filesystem, false)?;
         if !mounts.is_empty() {
@@ -251,12 +246,6 @@ impl<'a> Leaving<'a> {
         Ok(known)
     }
 
-    /// Whether a server has the files of the mount with this `number`.
-    fn is_elsewhere(&self, number: u32) -> bool {
-        let mounted = self.mounts[number as usize - 1].mounted;
-        self.mounted[mounted as usize - 1].1.is_elsewhere
-    }
-
     /// The number of `filesystem` for who has its file `inode` without a place,
     /// if the next kernel finds that file by its number.
     pub fn number_of(
@@ -265,16 +254,13 @@ impl<'a> Leaving<'a> {
         inode: &Arc<dyn Inode>,
     ) -> Result<u32, Why> {
         let known = self.known(filesystem)?;
-        if known.is_elsewhere {
-            push(&mut self.elsewhere, (known.number, inode.clone()))?;
-            return Ok(known.number);
-        }
-        if !known.keeps_numbers {
-            return Err(Why::Value(MADE));
-        }
-        if filesystem.layer(0).is_some() {
-            push(&mut self.in_layers, (known.number, inode.clone()))?;
-        }
+        let list = match filesystem.layer(0) {
+            Some(_) => &mut self.in_layers,
+            None if known.is_elsewhere => &mut self.elsewhere,
+            None if known.keeps_numbers => return Ok(known.number),
+            None => return Err(Why::Value(MADE)),
+        };
+        push(list, (known.number, inode.clone()))?;
         Ok(known.number)
     }
 

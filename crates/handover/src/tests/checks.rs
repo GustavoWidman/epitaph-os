@@ -4030,12 +4030,12 @@ fn an_overlay_has_its_layers() {
                 record.mounts[7].root = 4;
             },
         ),
-        // Of NFS, where only the files are found that the record has.
+        // Of FUSE, whose server is a program that the next kernel has later.
         (
             "overlay: a layer whose files are not found again",
             |record| {
-                record.mounts[7].mounted = 40;
-                record.mounts[7].root = 60;
+                record.mounts[7].mounted = 39;
+                record.mounts[7].root = 50;
             },
         ),
         ("overlay: an overlay before its layers", |record| {

@@ -29,7 +29,7 @@ use crate::{
     eventfd::EventFd,
     exec::HOST_PERSONALITY,
     fs::{
-        self, nsfs, places,
+        self, nsfs, overlays, places,
         written::{self, Arriving},
     },
     inet::{
@@ -680,10 +680,7 @@ fn at_place(
         view => view,
     };
     let file = OpenFile::go_on(path, ops, flags, opener, left);
-    opened(file.map(|file| match view {
-        Some(view) => file.through(view),
-        None => file,
-    }))
+    opened(file.map(|file| overlays::through(file, flags, view)))
 }
 
 fn opener(left: &Node, credentials: &Numbered<Arc<Cred>>) -> Made<Option<Arc<Cred>>> {

@@ -35,8 +35,8 @@ pub trait Files {
     /// files are [elsewhere](Files::are_elsewhere).
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>>;
 
-    /// Whether a server has the files of the filesystem, and is not to be asked
-    /// for their names.
+    /// Whether a server has the files of the filesystem or of a layer of it, and
+    /// is not to be asked for their names.
     fn are_elsewhere(&self, filesystem: u32) -> bool;
 
     /// The file of the namespace whose number is `inode`. Those of mounts are

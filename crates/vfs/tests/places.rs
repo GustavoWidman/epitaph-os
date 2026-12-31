@@ -19,7 +19,7 @@ use handover::{Bytes, Record, Why};
 use record::empty_record;
 use vfs::notify::Identity;
 use vfs::places::{
-    rule_in_the_way, Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM,
+    self, rule_in_the_way, Arrived, Files, Gone, Known, Leaving, Mounts, Trees, NO_FILESYSTEM,
 };
 use vfs::tmpfs::{self, Keeper, Tmpfs, Tree};
 use vfs::{
@@ -1037,43 +1037,81 @@ impl Files for SameAgain {
     }
 }
 
-/// The next kernel finds only those files of another machine that the record
-/// has, and an overlay asks for others.
+/// The files of a filesystem that has a layer on another machine are found by
+/// their numbers, and the machine is asked for no name.
 #[test]
-fn no_filesystem_goes_on_with_a_layer_of_another_machine() {
-    let mut kernel = Kernel::new();
+fn a_layer_of_another_machine_is_not_asked_for_names() {
+    let kernel = Kernel::new();
     kernel.directories(&["/a", "/b"]);
-    kernel.mount("/a", 7, MountFlags::default());
-    let remote = Arc::new(Remote {
-        at: Arc::default(),
-        number: 1,
-    });
+    let machine = Arc::new(Machine::default());
+    let remote = |number| Remote {
+        at: machine.clone(),
+        number,
+    };
     let (mounts, flags) = (&kernel.world.mounts, MountFlags::default());
-    mounts.mount(&kernel.at("/b"), remote, flags).unwrap();
-    let layer = |path: &str| {
-        let own = mounts.layer(&kernel.at(path), &vfs::Cred::root());
-        own.unwrap()
-    };
-    let number_with = |layers: &[&str]| {
-        let filesystem: Arc<dyn FileSystem> = Arc::new(Layers {
-            root: kernel.world.tmpfs(9),
-            layers: layers.iter().map(|path| layer(path)).collect(),
-        });
-        let mut know = |filesystem: &Arc<dyn FileSystem>, _: bool| {
-            let is_elsewhere = filesystem.name() == "remote";
-            Ok(Known {
-                number: 1,
-                is_made: false,
-                keeps_numbers: !is_elsewhere,
-                is_elsewhere,
-            })
+    let own: Arc<dyn FileSystem> = Arc::new(remote(1));
+    mounts.mount(&kernel.at("/a"), own, flags).unwrap();
+    let layer = mounts.layer(&kernel.at("/a"), &vfs::Cred::root());
+    let filesystem: Arc<dyn FileSystem> = Arc::new(OnRemote {
+        own: remote(1),
+        layer: layer.unwrap(),
+    });
+    let above = filesystem.clone();
+    mounts.mount(&kernel.at("/b"), above, flags).unwrap();
+    let kept = kernel.at("/b/d/kept");
+    machine.is_silent.store(true, Relaxed);
+
+    let mut know = |filesystem: &Arc<dyn FileSystem>, _: bool| {
+        let (number, is_elsewhere) = match filesystem.name() {
+            "remote" => (1, true),
+            "on remote" => (2, true),
+            _ => (3, false),
         };
-        Leaving::new(&mut know).known(&filesystem).map(drop)
+        Ok(Known {
+            number,
+            is_made: false,
+            keeps_numbers: number != 1,
+            is_elsewhere,
+        })
     };
-    assert_eq!(number_with(&["/a"]), Ok(()));
-    let refused = Err(Why::Value(vfs::places::LAYER_ELSEWHERE));
-    assert_eq!(number_with(&["/b"]), refused);
-    assert_eq!(number_with(&["/a", "/b"]), refused);
+    let mut leaving = Leaving::new(&mut know);
+    leaving.add_tree(mounts, INITIAL).unwrap();
+    leaving.place(&kept).unwrap();
+    assert_eq!(leaving.number_of(&filesystem, kept.inode()), Ok(2));
+    let mut record = empty_record();
+    let mut users = LeavingUsers::default();
+    let held = leaving.finish(&mut record, &mut users, 77).unwrap();
+    let numbers = |files: &places::HeldFiles| -> Vec<_> {
+        let all = files.iter().map(|(of, file)| (*of, file.kept_number()));
+        all.collect()
+    };
+    // The root of the layer, which the other files are on.
+    assert_eq!(numbers(&held.elsewhere), [(1, 1)]);
+    assert_eq!(numbers(&held.in_layers), [(2, 3), (2, 1), (2, 2), (2, 3)]);
+}
+
+/// A filesystem on a layer that another machine has, with the same files.
+struct OnRemote {
+    own: Remote,
+    layer: Path,
+}
+
+impl FileSystem for OnRemote {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.own.root()
+    }
+    fn name_lock(&self) -> Option<&NameLock> {
+        None
+    }
+    fn dev(&self) -> Dev {
+        Dev::new(0, 2)
+    }
+    fn name(&self) -> &'static str {
+        "on remote"
+    }
+    fn layer(&self, at: usize) -> Option<&Path> {
+        (at == 0).then_some(&self.layer)
+    }
 }
 
 /// Those below come first, and what somebody has of the filesystem on them is

@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 use super::{
     each, exists, find, list_of,
     mounts::{filesystem_of, inode_at},
-    nets, rising,
+    nets,
+    overlay::{check_layer, data_at},
+    rising,
     tmpfs::LONGEST_NAME,
     Checked, NO_CREDENTIALS, NO_FILE,
 };
@@ -16,7 +18,7 @@ use crate::{
     parts::{
         Credentials, File, FileTime, KernelFilesystem, NamedFile, NfsBackSlot, NfsClient, NfsFile,
         NfsFiles, NfsLockOwner, NfsLockedThrough, NfsLocks, NfsMount, NfsOpen, NfsOpening,
-        NfsOpens, NfsSession, To, Watches, NFS,
+        NfsOpens, NfsSession, OverlayFiles, To, Watches, NFS,
     },
     section::Section,
     Error, Record, Why,
@@ -68,6 +70,15 @@ pub fn check(record: &Record) -> Result<(), Error> {
     each(&record.watches, |own: &Watches| {
         let mut watches = own.watches.iter();
         watches.try_for_each(|watch| is_there(watch.filesystem, Some(watch.inode)))
+    })?;
+    each(&record.overlay_files, |own: &OverlayFiles| {
+        let overlay = find(&record.overlays, |at| at.filesystem, own.filesystem);
+        let layers = &overlay.ok_or(NO_MOUNT)?.layers;
+        let mut below = own.files.iter().flat_map(|file| &file.lower);
+        below.try_for_each(|file| {
+            let layer = layers.get(file.layer as usize).ok_or("no such layer")?;
+            is_there(check_layer(record, layer)?, Some(file.inode))
+        })
     })?;
     all.check_opens().map_err(|why| why.of(NfsOpens::NAME))?;
     all.check_owners().map_err(|why| why.of(NfsLocks::NAME))?;
@@ -129,6 +140,14 @@ struct All<'a> {
     openings: Vec<(u32, &'a NfsOpening)>,
     owners: Vec<(u32, &'a NfsLockOwner)>,
     through: Vec<(u32, &'a NfsLockedThrough)>,
+}
+
+/// A file on NFS.
+struct At {
+    filesystem: u32,
+    number: u64,
+    /// The open one is of an overlay, and this is in a layer.
+    is_of_layer: bool,
 }
 
 /// The things of all sections, each with the number of its filesystem.
@@ -288,21 +307,24 @@ impl<'a> All<'a> {
             return Err("open for more than the server has it open for");
         }
         let file = find(&self.record.files, |at| at.number, opening.file).ok_or(NO_FILE)?;
+        let at = self.at(file)?.ok_or(NOT_OPEN)?;
         let wanted = match file.flags & ACCESS {
+            // An overlay only reads its layers below.
+            _ if at.is_of_layer => READ,
             0 => READ,
             ONLY_WRITE => WRITE,
             _ => BOTH,
         };
-        let at = self.at(file)?.filter(|_| opening.access & wanted == wanted);
-        match at == Some((filesystem, open.file)) {
+        let is_it = (at.filesystem, at.number) == (filesystem, open.file);
+        match is_it && opening.access & wanted == wanted {
             true => Ok(()),
             false => Err(NOT_OPEN),
         }
     }
 
-    /// The mount and the number of the file, if it is on NFS and stands for
-    /// more than its place.
-    fn at(&self, file: &File) -> Result<Option<(u32, u64)>, &'static str> {
+    /// Where on NFS the file is, or what has its data in a layer of an overlay,
+    /// if it is there and stands for more than its place.
+    fn at(&self, file: &File) -> Result<Option<At>, &'static str> {
         let To::Node(node) = &file.to else {
             return Ok(None);
         };
@@ -310,16 +332,24 @@ impl<'a> All<'a> {
             return Ok(None);
         }
         // One that the kernel makes itself has no number.
-        let Ok((filesystem, inode)) = inode_at(self.record, &node.place) else {
+        let Ok(place) = inode_at(self.record, &node.place) else {
             return Ok(None);
         };
+        let (filesystem, number) = data_at(self.record, &node.place, node.is_from_below)?;
         let is_there = find_mount(self.record, filesystem).is_ok();
-        Ok(is_there.then_some((filesystem, inode)))
+        Ok(is_there.then_some(At {
+            filesystem,
+            number,
+            is_of_layer: place != (filesystem, number),
+        }))
     }
 
     /// Whether `file` is open at the server if it is of a kind that is.
     fn check_opened(&self, file: &File) -> Checked {
-        let Some((filesystem, number)) = self.at(file)? else {
+        let Some(At {
+            filesystem, number, ..
+        }) = self.at(file)?
+        else {
             return Ok(());
         };
         let own = self.file(filesystem, number).ok_or(NO_FILE)?;
@@ -381,7 +411,10 @@ impl<'a> All<'a> {
     fn is_open_as(&self, filesystem: u32, file: u32, wanted: u64) -> Checked {
         let opening = self.opening(filesystem, file).ok_or(NOT_OPEN)?;
         let open = self.open(filesystem, opening.open).ok_or(NO_OPEN)?;
-        match open.file == wanted {
+        let file = find(&self.record.files, |at| at.number, file).ok_or(NO_FILE)?;
+        // An overlay keeps locks to itself.
+        let is_of_layer = self.at(file)?.is_some_and(|at| at.is_of_layer);
+        match open.file == wanted && !is_of_layer {
             true => Ok(()),
             false => Err("locks on another file"),
         }
