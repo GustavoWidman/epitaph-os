@@ -8,12 +8,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 
-use paged::Pieces;
+use sorted::{Sorted, Turn};
 
-use super::{
-    queue::{Task, LOOKS_AT},
-    TASK_SHARES,
-};
+use super::{queue::Task, TASK_SHARES};
 
 /// Whether position `a` is behind `b`.
 pub(super) fn behind(a: u64, b: u64) -> bool {
@@ -146,168 +143,131 @@ impl Default for Standing {
     }
 }
 
-struct Entry<T> {
-    position: u64,
-    /// Sets those at one position in the order they came.
-    order: u64,
-    task: Arc<T>,
+/// How far the looks for a task to move have come.
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    All,
+    /// Those whose turn is before this one.
+    Before(Turn),
+    Nothing,
 }
 
-impl<T> Entry<T> {
-    fn goes_before(&self, other: &Entry<T>) -> bool {
-        match self.position == other.position {
-            true => self.order < other.order,
-            false => behind(self.position, other.position),
-        }
-    }
-}
-
-/// The tasks that wait on a timeline: a binary heap, in which no entry goes
-/// before the one at half its place.
-pub(super) struct Waiting<T> {
-    entries: Pieces<Entry<T>>,
+/// Tasks that wait, by their turns.
+pub(super) struct Waiting<T: Task> {
+    tasks: Sorted<T>,
     /// How many have come so far.
     came: u64,
-    /// How many places, from the first on, a [look](Waiting::look) has yet to
-    /// go over.
-    left: usize,
-    /// The CPUs of those that went from there to a place behind.
-    crossed: u64,
+    /// What a [look](Waiting::look) has yet to go over.
+    left: Left,
+    /// The last one of [`Waiting::next_of_some`], behind which the next look
+    /// goes on.
+    some: Option<Turn>,
 }
 
 impl<T: Task> Waiting<T> {
     pub(super) const fn new() -> Waiting<T> {
         Waiting {
-            entries: Pieces::new(),
+            tasks: Sorted::new(),
             came: 0,
-            left: 0,
-            crossed: 0,
+            left: Left::Nothing,
+            some: None,
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.tasks.is_empty()
     }
 
     /// The position of the one furthest behind.
     pub(super) fn first(&self) -> Option<u64> {
-        self.entries.get(0).map(|entry| entry.position)
+        self.tasks.first().map(|turn| turn.position)
     }
 
-    pub(super) fn push(&mut self, task: Arc<T>) {
-        self.entries.push(Entry {
-            position: task.standing().position(),
-            order: self.came,
-            task,
-        });
+    /// Adds `task`, which waits nowhere, behind those at `position`.
+    pub(super) fn push(&mut self, task: Arc<T>, position: u64) {
+        let came = self.came;
         self.came += 1;
-        self.rise(self.entries.len() - 1);
+        self.tasks.push(task, Turn { position, came });
     }
 
     pub(super) fn pop(&mut self) -> Option<Arc<T>> {
-        (!self.is_empty()).then(|| self.take(0))
+        self.tasks.pop()
     }
 
-    /// The tasks with their places, in no order but that the last ones are
-    /// not next.
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = (usize, &T)> {
-        let places = 0..self.entries.len();
-        places.map(|place| (place, &*self.entries[place].task))
+    /// Takes the task whose turn it is at `turn`.
+    pub(super) fn take(&mut self, turn: Turn) -> Option<Arc<T>> {
+        self.tasks.take(turn)
     }
 
-    /// The part of [`Waiting::iter`] that is the turn of this `look`, of up to
-    /// [`LOOKS_AT`] tasks.
-    pub(super) fn some(&self, look: usize) -> impl Iterator<Item = (usize, &T)> {
-        let parts = self.entries.len().div_ceil(LOOKS_AT).max(1);
-        let first = look % parts * LOOKS_AT;
-        let places = first..self.entries.len().min(first + LOOKS_AT);
-        places.map(|place| (place, &*self.entries[place].task))
+    /// Takes `task` if it waits here.
+    pub(super) fn remove(&mut self, task: &T) -> Option<Arc<T>> {
+        self.tasks.remove(task)
     }
 
-    /// Has the next look start with the last place.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.tasks.iter().map(|(_, task)| task)
+    }
+
+    /// Goes from the last task to the first, up to [`LOOKS_AT`] with each
+    /// `look`, which begins with [`Waiting::some`] and ends with
+    /// [`Waiting::end_some`].
+    pub(super) fn next_of_some(&self, look: &mut Option<Turn>) -> Option<(Turn, &T)> {
+        let next = self.tasks.before(*look);
+        *look = next.map(|(turn, _)| turn);
+        next
+    }
+
+    pub(super) fn some(&self) -> Option<Turn> {
+        self.some
+    }
+
+    pub(super) fn end_some(&mut self, look: Option<Turn>) {
+        // Past the first task the next look starts with the last again.
+        self.some = look.filter(|&turn| self.tasks.first() != Some(turn));
+    }
+
+    /// Has the next look start with the last task.
     pub(super) fn look_anew(&mut self) {
-        self.left = self.entries.len();
-        self.crossed = 0;
+        self.left = Left::All;
     }
 
-    /// Goes on from the last place to the first, for as many tasks as `looks`
-    /// says, which goes down with each. Stops at one that `fits`, whose place
-    /// it returns, and adds the CPUs of the others to `seen`.
+    /// Goes on from the last task to the first, for as many tasks as `looks`
+    /// says, which goes down with each. Stops at one that `fits`, whose turn it
+    /// returns, and adds the CPUs of the others to `seen`.
     ///
-    /// Tasks come and go between two looks. Once a look has come to the first
-    /// place, `seen` has the CPUs of all that were there when it began and
-    /// still are, whatever place they have by then. One that is taken only
-    /// moves others towards the first place, but for the last one, and that was
-    /// looked at before any other. One that comes may move another away from
-    /// it, which `crossed` is for.
+    /// Tasks come and go between two looks, but none that waits gets another
+    /// turn. So once a look has come to the first one, `seen` has the CPUs of all
+    /// that were there when it began and still are.
     pub(super) fn look(
         &mut self,
         looks: &mut usize,
         seen: &mut u64,
         fits: impl Fn(&T) -> bool,
-    ) -> Option<usize> {
-        self.left = self.left.min(self.entries.len());
-        while self.left > 0 {
+    ) -> Option<Turn> {
+        loop {
+            let next = match self.left {
+                Left::All => self.tasks.before(None),
+                Left::Before(turn) => self.tasks.before(Some(turn)),
+                Left::Nothing => None,
+            };
+            let Some((turn, task)) = next else {
+                self.left = Left::Nothing;
+                return None;
+            };
             if *looks == 0 {
                 return None;
             }
             *looks -= 1;
-            self.left -= 1;
-            let task = &self.entries[self.left].task;
+            self.left = Left::Before(turn);
             if fits(task) {
-                return Some(self.left);
+                return Some(turn);
             }
             *seen |= task.cpus();
         }
-        *seen |= self.crossed;
-        None
     }
 
-    /// Whether the looks have come to the first place.
+    /// Whether the looks have come to the first task.
     pub(super) fn is_looked_through(&self) -> bool {
-        self.left == 0
-    }
-
-    /// Takes the task at `place`.
-    pub(super) fn take(&mut self, place: usize) -> Arc<T> {
-        let entry = self.entries.swap_remove(place);
-        if place < self.entries.len() {
-            self.sink(place);
-            self.rise(place);
-        }
-        entry.task
-    }
-
-    fn rise(&mut self, mut place: usize) {
-        while place > 0 {
-            let above = (place - 1) / 2;
-            if !self.entries[place].goes_before(&self.entries[above]) {
-                return;
-            }
-            if above < self.left && self.left <= place {
-                self.crossed |= self.entries[above].task.cpus();
-            }
-            self.entries.swap(place, above);
-            place = above;
-        }
-    }
-
-    fn sink(&mut self, mut place: usize) {
-        loop {
-            let below = 2 * place + 1;
-            let Some(left) = self.entries.get(below) else {
-                return;
-            };
-            let right = self.entries.get(below + 1);
-            let first = match right.is_some_and(|right| right.goes_before(left)) {
-                true => below + 1,
-                false => below,
-            };
-            if !self.entries[first].goes_before(&self.entries[place]) {
-                return;
-            }
-            self.entries.swap(place, first);
-            place = first;
-        }
+        matches!(self.left, Left::Nothing)
     }
 }

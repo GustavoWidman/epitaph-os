@@ -44,7 +44,7 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// The real-time tasks that wait on a CPU.
 pub(super) struct Realtime {
-    queue: Queue<Arc<Task>>,
+    queue: Queue<Task>,
     relief: Relief,
 }
 
@@ -120,7 +120,7 @@ impl CpuSched {
     #[cold]
     pub(super) fn find_waiting(&self, is: impl Fn(&Task) -> bool) -> Option<&Task> {
         let realtime = self.realtime.queue.find(|task| is(task));
-        realtime.map(|task| &**task).or_else(|| self.queue.find(is))
+        realtime.or_else(|| self.queue.find(is))
     }
 
     /// Whether a task waits that goes before one of `rank`.

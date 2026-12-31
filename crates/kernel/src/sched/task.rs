@@ -16,6 +16,7 @@ use ::{
         waiters::{Link, Waiter},
         Rank, Scheduling,
     },
+    sorted::Turn,
     vfs::OpenFile,
 };
 
@@ -181,6 +182,8 @@ pub struct Task {
     pub(super) held_back: AtomicU64,
     /// Its place among those that wait for a lock; see `sched::locks`.
     link: Link<Task>,
+    /// Its place in the queue that it waits in for a CPU.
+    queue_place: sorted::Place<Task, Turn>,
     /// Its place among those that sleep until a time.
     pub(super) sleeps: sleepers::Place<Task, Due>,
     /// The control group the task is in, if not the root.
@@ -216,6 +219,15 @@ unsafe impl Sleeper for Task {
 
     fn place(&self) -> &sleepers::Place<Task, Due> {
         &self.sleeps
+    }
+}
+
+// SAFETY: the place is the task's own.
+unsafe impl sorted::Member for Task {
+    type Key = Turn;
+
+    fn place(&self) -> &sorted::Place<Task, Turn> {
+        &self.queue_place
     }
 }
 
@@ -301,6 +313,7 @@ impl Task {
             #[cfg(feature = "ktest")]
             held_back: AtomicU64::new(0),
             link: Link::new(),
+            queue_place: sorted::Place::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
@@ -357,6 +370,7 @@ impl Task {
             #[cfg(feature = "ktest")]
             held_back: AtomicU64::new(0),
             link: Link::new(),
+            queue_place: sorted::Place::new(),
             sleeps: sleepers::Place::new(),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),

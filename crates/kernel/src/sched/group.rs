@@ -24,7 +24,7 @@ use core::{
 
 use ::pressure::{Cpu as Pressure, Watch};
 use cgroup::{
-    cpu::{self, Pool, Settings, Share, SLICE as PORTION},
+    cpu::{self, Pool, Room, Settings, Share, Slot, Slots, SLICE as PORTION},
     Id,
 };
 
@@ -37,7 +37,7 @@ use super::{
 use crate::{
     percpu::{self, PerCpu},
     process::signal,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
     time::{self, Instant},
 };
 
@@ -47,6 +47,7 @@ const KEEP: i64 = 1_000_000;
 
 pub struct Group {
     id: Id,
+    slot: OwnSlot,
     /// The group above, unless that is the root.
     above: Option<Arc<Group>>,
     share: Share,
@@ -77,6 +78,44 @@ struct Part {
     left: AtomicI64,
     /// The pressure of the group and those below it here.
     pressure: Pressure,
+}
+
+/// The slots of all groups, and those that are free.
+static SLOTS: IrqSpinLock<Slots> = IrqSpinLock::new(Slots::new());
+
+/// The slot of a group, for as long as that is there.
+struct OwnSlot(Slot);
+
+impl OwnSlot {
+    /// Has every CPU make room for more groups if there is no free slot.
+    fn take() -> OwnSlot {
+        static GROWS: Mutex<()> = Mutex::new(());
+        if let Some(slot) = SLOTS.lock().take() {
+            return OwnSlot(slot);
+        }
+        let _grows = GROWS.lock();
+        loop {
+            let blocks = {
+                let mut slots = SLOTS.lock();
+                if let Some(slot) = slots.take() {
+                    return OwnSlot(slot);
+                }
+                slots.blocks()
+            };
+            for cpu in percpu::all() {
+                let mut room = Room::new(blocks);
+                cpu.sched.lock().queue.grow(&mut room);
+            }
+            let mut room = Room::new(blocks);
+            SLOTS.lock().grow(&mut room);
+        }
+    }
+}
+
+impl Drop for OwnSlot {
+    fn drop(&mut self) {
+        SLOTS.lock().give(self.0);
+    }
 }
 
 struct Budget {
@@ -124,6 +163,7 @@ impl Group {
         };
         Arc::new(Group {
             id,
+            slot: OwnSlot::take(),
             above,
             share: Share::new(Settings::DEFAULT.shares),
             parts: (0..cpus).map(part).collect(),
@@ -281,7 +321,7 @@ impl Group {
             above.gone.lock().add(self.time());
         }
         for cpu in percpu::all() {
-            cpu.sched.lock().queue.forget(self.id);
+            cpu.sched.lock().queue.forget(self);
         }
     }
 
@@ -374,6 +414,10 @@ impl cgroup::cpu::Group for Group {
         self.id
     }
 
+    fn slot(&self) -> Slot {
+        self.slot.0
+    }
+
     fn above(&self) -> Option<&Arc<Group>> {
         self.above.as_ref()
     }
@@ -458,10 +502,9 @@ impl CpuSched {
 
     /// Takes `task`, which waits here, out of the queue.
     pub(super) fn remove(&mut self, task: &Arc<Task>) -> Option<Arc<Task>> {
-        let is = |other: &Task| ptr::eq(other, Arc::as_ptr(task));
         match task.rank().is_realtime() {
-            true => self.take_realtime(is),
-            false => task.in_place(|place| self.queue.remove(weighed(place), is)),
+            true => self.take_realtime(|other| ptr::eq(other, Arc::as_ptr(task))),
+            false => task.in_place(|place| self.queue.remove(weighed(place), task)),
         }
     }
 

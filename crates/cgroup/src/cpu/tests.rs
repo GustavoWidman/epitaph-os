@@ -10,6 +10,8 @@ use std::{
 
 use abi::Errno;
 
+use sorted::{Member, Place, Turn};
+
 use super::{Task as _, *};
 use crate::Id;
 
@@ -24,6 +26,11 @@ type G = Arc<Shared>;
 impl Group for Shared {
     fn id(&self) -> Id {
         self.id
+    }
+
+    /// No two groups of a test have one ID, and the first is 2.
+    fn slot(&self) -> Slot {
+        Slot::new(self.id as u32 - 1).unwrap()
     }
 
     fn above(&self) -> Option<&Arc<Shared>> {
@@ -57,6 +64,16 @@ struct Task {
     standing: Standing,
     /// The CPUs it may run on, a bit for each.
     cpus: AtomicU64,
+    place: Place<Task, Turn>,
+}
+
+// SAFETY: the place is the task's own.
+unsafe impl Member for Task {
+    type Key = Turn;
+
+    fn place(&self) -> &Place<Task, Turn> {
+        &self.place
+    }
 }
 
 impl super::Task for Task {
@@ -91,6 +108,7 @@ fn busy(group: Option<&G>, number: usize) -> Task {
         shares: TASK_SHARES,
         standing: Standing::new(),
         cpus: AtomicU64::new(u64::MAX),
+        place: Place::new(),
     }
 }
 
@@ -121,7 +139,17 @@ fn fits(cpu: usize) -> impl Fn(&Task) -> bool {
     move |task| task.cpus.load(Ordering::Relaxed) & 1 << cpu != 0
 }
 
+/// Makes room in `queue` for `groups`.
+fn grow<'a>(queue: &mut Queue, groups: impl IntoIterator<Item = &'a G>) {
+    let most = groups.into_iter().map(|group| group.slot()).max();
+    while let Some(blocks) = most.and_then(|most| queue.lacks(most)) {
+        queue.grow(&mut Room::new(blocks));
+    }
+}
+
 fn add(queue: &mut Queue, task: Arc<Task>) {
+    let groups = core::iter::successors(task.group.as_ref(), |group| group.above.as_ref());
+    grow(queue, groups);
     queue.join(task.group.as_ref(), &task);
     queue.push(task.group.clone().as_ref(), task);
 }
@@ -255,7 +283,7 @@ fn groups_decide_who_goes_first_between_their_tasks() {
     let other = Arc::new(busy(Some(&a), 1));
     for task in [&hog, &other] {
         add(&mut queue, task.clone());
-        queue.remove(task.group.as_ref(), |_| true).unwrap();
+        queue.remove(task.group.as_ref(), task).unwrap();
         queue.join(task.group.as_ref(), task);
     }
     queue.charge(Some(&low), &hog, 10 * MS);
@@ -285,7 +313,7 @@ fn a_task_takes_its_lead_to_another_queue() {
     queues[1].charge(None, &hog, 7 * MS);
     assert!(queues[1].lag((None, &first), (None, &hog)) >= 0);
     // Half the weight makes the lead twice as long.
-    let first = queues[1].remove(None, |task| task.number == 0).unwrap();
+    let first = queues[1].remove(None, &first).unwrap();
     queues[0].join(None, &first);
     queues[0].charge(None, &first, 4 * MS);
     queues[0].leave(None, &first);
@@ -499,13 +527,16 @@ fn an_idle_cpu_takes_tasks_that_give_way_last() {
 fn a_task_is_found_in_its_group_and_a_group_is_let_go() {
     let (a, b) = (group(2, None, 100), group(3, None, 100));
     let mut queue = Queue::new(0);
-    add(&mut queue, Arc::new(busy(Some(&a), 7)));
-    assert!(queue.remove(Some(&b), |_| true).is_none());
-    let found = queue.remove(Some(&a), |task| task.number == 7);
+    let task = Arc::new(busy(Some(&a), 7));
+    add(&mut queue, task.clone());
+    grow(&mut queue, [&b]);
+    assert!(queue.remove(Some(&b), &task).is_none());
+    let found = queue.remove(Some(&a), &task);
+    drop(task);
     assert_eq!(found.map(|task| task.number), Some(7));
     assert!(queue.is_empty());
-    queue.forget(a.id());
-    queue.forget(b.id());
+    queue.forget(&a);
+    queue.forget(&b);
     assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
 }
 
@@ -686,13 +717,14 @@ fn a_group_can_be_deeper_than_a_stack_would_hold() {
         groups.push(deeper);
     }
     let mut queue = Queue::new(0);
-    add(&mut queue, Arc::new(busy(groups.last(), 7)));
+    let task = Arc::new(busy(groups.last(), 7));
+    add(&mut queue, task.clone());
     let found = queue.find(|task| task.number == 7);
     assert_eq!(found.map(|task| task.number), Some(7));
-    let task = queue.remove(groups.last(), |task| task.number == 7);
-    assert_eq!(task.map(|task| task.number), Some(7));
+    let found = queue.remove(groups.last(), &task);
+    assert_eq!(found.map(|task| task.number), Some(7));
     // The deepest first, as the groups of this test hold those above them.
-    drop(queue);
+    drop((queue, task));
     while groups.pop().is_some() {}
 }
 
@@ -844,6 +876,7 @@ fn a_queue_knows_where_its_tasks_may_run() {
     for round in 0..200 {
         let groups = tree(1 + round % 12, &mut random);
         let mut queue = Queue::new(0);
+        grow(&mut queue, &groups);
         let mut list: Vec<Arc<Task>> = Vec::new();
         let some = [0b1, 0b1, 0b1, 0b1, 0b11, 0b1100, 0b10_0000, u64::MAX];
         // Few that may run anywhere, or none, as those hide what is wrong.
@@ -883,8 +916,7 @@ fn a_queue_knows_where_its_tasks_may_run() {
                 }
                 9 if !list.is_empty() => {
                     let task = random.pick(&list).clone();
-                    let is = |it: &Task| it.number == task.number;
-                    queue.remove(task.group.as_ref(), is)
+                    queue.remove(task.group.as_ref(), &task)
                 }
                 10 => queue.take_lighter(u64::MAX, fits(2 + random.below(5) as usize)),
                 11..14 => queue.steal(fits(1 + random.below(6) as usize)),
@@ -1020,4 +1052,29 @@ fn busy_tasks_that_may_not_move_hide_none_that_may() {
         assert!(taken.is_none());
     }
     assert_eq!(seen.borrow().len(), queue.len());
+}
+
+#[test]
+fn a_slot_is_of_one_group_at_a_time() {
+    let mut slots = Slots::new();
+    let mut given = BTreeSet::new();
+    let mut random = Random(5);
+    for _ in 0..10_000 {
+        if random.below(2) == 0 {
+            let slot = slots.take().unwrap_or_else(|| {
+                // Only once none is free.
+                assert_eq!(given.len(), slots.blocks() * 8);
+                slots.grow(&mut Room::new(slots.blocks()));
+                slots.take().unwrap()
+            });
+            assert!(given.insert(slot));
+        } else if !given.is_empty() {
+            let slots_given: Vec<_> = given.iter().copied().collect();
+            let slot = *random.pick(&slots_given);
+            given.remove(&slot);
+            slots.give(slot);
+        }
+        let least = given.last().map_or(0, |last| last.get() as usize);
+        assert!(least <= slots.blocks() * 8);
+    }
 }
