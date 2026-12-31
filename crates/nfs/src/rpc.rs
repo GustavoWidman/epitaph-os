@@ -2,7 +2,7 @@
 //! both ends may call: a server of NFS 4.1 calls its client back that way.
 
 use crate::{
-    xdr::{Reader, View, Writer},
+    xdr::{Reader, View, Writer, UNIT},
     Error, Result,
 };
 
@@ -35,6 +35,12 @@ pub const MOST_MACHINE_NAME: usize = 255;
 /// does not hear of the others.
 pub const MOST_GROUPS: usize = 16;
 
+/// What is wrong with the credential or the verifier of a call.
+pub mod denied {
+    pub const BAD_CREDENTIAL: u32 = 1;
+    pub const BAD_VERIFIER: u32 = 3;
+}
+
 /// Which procedure of which program a call is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -58,6 +64,56 @@ pub struct Identity<'a> {
     pub uid: u32,
     pub gid: u32,
     pub groups: &'a [u32],
+}
+
+/// The numbers of a user as a client claims them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    pub uid: u32,
+    pub gid: u32,
+    /// Zeros behind the first `count`.
+    groups: [u32; MOST_GROUPS],
+    count: usize,
+}
+
+impl Caller {
+    /// `None` if there are more groups than a credential has room for.
+    pub fn new(uid: u32, gid: u32, groups: &[u32]) -> Option<Caller> {
+        let mut caller = Caller {
+            uid,
+            gid,
+            groups: [0; MOST_GROUPS],
+            count: groups.len(),
+        };
+        let places = caller.groups.get_mut(..groups.len())?;
+        places.copy_from_slice(groups);
+        Some(caller)
+    }
+
+    /// The groups besides the first.
+    pub fn groups(&self) -> &[u32] {
+        &self.groups[..self.count]
+    }
+
+    /// Reads the numbers as a credential has them.
+    pub fn read(reader: &mut Reader<'_>) -> Result<Caller> {
+        // A number of the client's choice, and the name of its machine.
+        reader.u32()?;
+        reader.opaque(MOST_MACHINE_NAME)?;
+        let (uid, gid) = (reader.u32()?, reader.u32()?);
+        let count = reader.count(UNIT)?;
+        let mut groups = [0; MOST_GROUPS];
+        let places = groups.get_mut(..count).ok_or(Error::Garbled)?;
+        for place in places {
+            *place = reader.u32()?;
+        }
+        Ok(Caller {
+            uid,
+            gid,
+            groups,
+            count,
+        })
+    }
 }
 
 /// Writes all of a call that comes before its arguments.
@@ -158,6 +214,79 @@ impl<'a> Auth<'a> {
     }
 }
 
+impl Auth<'_> {
+    /// Who it says makes the call. `None` if it says nobody.
+    pub fn caller(&self) -> Result<Option<Caller>> {
+        match self.flavor {
+            AUTH_NONE => Ok(None),
+            AUTH_SYS => {
+                let mut body = Reader::from(self.body);
+                let caller = Caller::read(&mut body)?;
+                body.finish()?;
+                Ok(Some(caller))
+            }
+            _ => Err(Error::Garbled),
+        }
+    }
+}
+
+/// What a record says to a server.
+#[derive(Clone, Debug)]
+pub enum Heard<'a> {
+    Call(Call<'a>),
+    /// A call with this number, to which only this can be said.
+    Refused(u32, Refusal),
+    /// A reply to a call back.
+    Reply(Reply<'a>),
+}
+
+impl<'a> Heard<'a> {
+    /// An error if it is too short to be answered, or neither of the two.
+    pub fn read(mut reader: Reader<'a>) -> Result<Heard<'a>> {
+        let xid = reader.u32()?;
+        match reader.u32()? {
+            CALL => Heard::read_call(xid, reader),
+            REPLY => Reply::read(xid, reader).map(Heard::Reply),
+            _ => Err(Error::Garbled),
+        }
+    }
+
+    fn read_call(xid: u32, mut reader: Reader<'a>) -> Result<Heard<'a>> {
+        let refused = |why| Ok(Heard::Refused(xid, why));
+        if reader.u32()? != VERSION {
+            return refused(Refusal::RpcMismatch {
+                low: VERSION,
+                high: VERSION,
+            });
+        }
+        let target = Target::read(&mut reader)?;
+        let Ok(credential) = Auth::read(&mut reader) else {
+            return refused(Refusal::Auth(denied::BAD_CREDENTIAL));
+        };
+        // Neither kind of credential that is known comes with a verifier.
+        match Auth::read(&mut reader) {
+            Ok(verifier) if verifier.flavor == AUTH_NONE && verifier.body.is_empty() => {}
+            _ => return refused(Refusal::Auth(denied::BAD_VERIFIER)),
+        }
+        Ok(Heard::Call(Call {
+            xid,
+            target,
+            credential,
+            arguments: reader,
+        }))
+    }
+}
+
+impl Target {
+    fn read(reader: &mut Reader<'_>) -> Result<Target> {
+        Ok(Target {
+            program: reader.u32()?,
+            version: reader.u32()?,
+            procedure: reader.u32()?,
+        })
+    }
+}
+
 impl<'a> Message<'a> {
     pub fn read(mut reader: Reader<'a>) -> Result<Message<'a>> {
         let xid = reader.u32()?;
@@ -174,11 +303,7 @@ impl<'a> Call<'a> {
         if reader.u32()? != VERSION {
             return Err(Error::Garbled);
         }
-        let target = Target {
-            program: reader.u32()?,
-            version: reader.u32()?,
-            procedure: reader.u32()?,
-        };
+        let target = Target::read(&mut reader)?;
         let credential = Auth::read(&mut reader)?;
         Auth::read(&mut reader)?;
         Ok(Call {

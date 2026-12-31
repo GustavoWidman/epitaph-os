@@ -159,6 +159,15 @@ fn long_pieces_are_not_copied() {
 }
 
 #[test]
+fn a_fragment_says_its_length() {
+    assert_eq!(record::last_fragment(3), None);
+    assert_eq!(record::last_fragment(4), Some(1 << 31));
+    assert_eq!(record::last_fragment(104), Some(1 << 31 | 100));
+    assert_eq!(record::last_fragment(3 + (1 << 31)), Some(u32::MAX));
+    assert_eq!(record::last_fragment(4 + (1 << 31)), None);
+}
+
+#[test]
 fn noise_ends_or_is_refused() {
     let mut noise = Noise::new(5);
     let (mut whole, mut refused) = (0, 0);

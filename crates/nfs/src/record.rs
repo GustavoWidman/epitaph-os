@@ -31,11 +31,16 @@ pub fn begin(writer: &mut Writer) -> Place {
 /// Ends a message that began at the start of `writer`.
 pub fn end(mut writer: Writer, place: Place) -> Result<Written> {
     // Not even the length is there if there was no memory for it.
-    let len = writer.len().checked_sub(UNIT);
-    let len = len.and_then(|len| u32::try_from(len).ok());
-    let len = len.filter(|len| len & LAST == 0).ok_or(Error::NoMemory)?;
-    writer.fill(place, len | LAST);
+    let head = last_fragment(writer.len()).ok_or(Error::NoMemory)?;
+    writer.fill(place, head);
     writer.finish()
+}
+
+/// What goes in front of a message of one fragment. `len` counts that, too.
+/// `None` if a fragment cannot be as long.
+pub fn last_fragment(len: usize) -> Option<u32> {
+    let len = u32::try_from(len.checked_sub(UNIT)?).ok()?;
+    (len & LAST == 0).then_some(len | LAST)
 }
 
 /// A whole record, in the buffers that it arrived in.
