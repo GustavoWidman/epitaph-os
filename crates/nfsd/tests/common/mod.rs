@@ -48,7 +48,7 @@ pub fn address(last: u8) -> Address {
 /// A number of a connection that no other one has.
 pub fn connection() -> ConnectionId {
     thread_local! {
-        static ALL: RefCell<Connections> = const { RefCell::new(Connections::new()) };
+        static ALL: RefCell<Connections> = const { RefCell::new(Connections::new(usize::MAX)) };
         static NEXT: Cell<u32> = const { Cell::new(0) };
     }
     let number = NEXT.replace(NEXT.get() + 1);

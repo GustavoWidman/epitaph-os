@@ -8,7 +8,8 @@ use crate::{
     table::Table,
 };
 
-/// Connections without a client that has a session.
+/// Connections without a client that has a session. They are half of all at
+/// most.
 pub const STRANGERS: usize = 64;
 /// Of those, the ones that come from one place.
 pub const STRANGERS_BESIDE: usize = 16;
@@ -25,6 +26,14 @@ pub const IDLE: u64 = 360_000_000_000;
 pub struct ConnectionId {
     place: u32,
     serial: u32,
+}
+
+impl ConnectionId {
+    /// Less than any other number of a place, and no other connection that is
+    /// there has it.
+    pub fn place(&self) -> usize {
+        usize::try_from(self.place).unwrap_or(usize::MAX)
+    }
 }
 
 #[derive(Debug)]
@@ -53,19 +62,16 @@ pub enum Admission {
 pub struct Connections {
     table: Table<Connection>,
     serial: u32,
-}
-
-impl Default for Connections {
-    fn default() -> Connections {
-        Connections::new()
-    }
+    most: usize,
 }
 
 impl Connections {
-    pub const fn new() -> Connections {
+    /// No more than `most` at a time.
+    pub const fn new(most: usize) -> Connections {
         Connections {
             table: Table::new(),
             serial: 0,
+            most,
         }
     }
 
@@ -83,14 +89,17 @@ impl Connections {
     }
 
     /// Takes in a connection. The limit of its place counts before that of all,
-    /// so a place that has many makes room by its own.
+    /// so a place that has many makes room by its own. One of a client never
+    /// goes for another.
     pub fn admit(&mut self, from: Address, now: u64) -> Admission {
         let place = from.place();
         let beside = |one: &Connection| one.from.place() == place;
         let count = self.strangers().filter(|(_, one)| beside(one)).count();
         let gone = if count >= STRANGERS_BESIDE {
             self.oldest(beside)
-        } else if self.strangers().count() >= STRANGERS {
+        } else if self.strangers().count() >= STRANGERS.min(self.most >> 1)
+            || self.len() >= self.most
+        {
             self.oldest(|_| true)
         } else {
             return self.add(from, now, None);

@@ -18,7 +18,7 @@ use crate::{
     limits::Limits,
     request::{
         check_comparison, Arguments, Claim, Introduction, Name, NewSession, Opening, Request,
-        NAME_MAX, NEWEST_MINOR,
+        NAME_MAX,
     },
     state::{is_special, Peer, Random, Shape, Started, State, Ticket, CLOSED},
     Outcome, Status,
@@ -163,7 +163,7 @@ impl<H: Host> Work<'_, H> {
     /// Goes through the operations up to the first that fails.
     fn carry_out(&mut self, call: &Call<'_>) -> Option<Again> {
         let mut request = call.request.clone();
-        if !(1..=NEWEST_MINOR).contains(&request.minor) {
+        if !self.limits.speaks(request.minor) {
             self.answer.refuse(Status::MINOR_VERS_MISMATCH);
             return None;
         }
