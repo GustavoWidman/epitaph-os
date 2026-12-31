@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod control;
 pub mod cpuid;
+pub mod events;
 pub mod msr;
 pub mod slots;
 
