@@ -161,6 +161,7 @@
           qemu-utils
           runc
           shadow
+          tcpdump
           util-linux
           valkey
         ]);
