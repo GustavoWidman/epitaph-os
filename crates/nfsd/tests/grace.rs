@@ -12,7 +12,10 @@ use nfs::{
     ops::{Claim, Compound, Locker, Open, Operation, Taking},
     status::Status,
 };
-use nfsd::cld::{self, Answer, Command};
+use nfsd::{
+    cld::{self, Answer, Command},
+    serve::write_list,
+};
 
 fn open(client: &mut Client, handle: &Handle, claim: Claim<'_>) -> Result<StateId, Status> {
     let open = Open {
@@ -172,6 +175,24 @@ fn nobody_is_waited_for_without_end() {
         seconds += 10;
     }
     assert_eq!(seconds, 280);
+}
+
+/// The time is not over before the list says so, whoever is asked for that.
+#[test]
+fn a_list_that_says_nothing_is_asked_again() {
+    let (files, handle) = one_file();
+    let mut client = Client::new(&files, "client", 1);
+    files.restart();
+    client.come_back();
+    files.is_list_silent.set(true);
+    assert_eq!(complete(&mut client), Status::OK);
+    let early = open(&mut client, &handle, Claim::Current);
+    assert_eq!(early, Err(Status::GRACE));
+    assert_eq!(files.before.borrow().len(), 1);
+    files.is_list_silent.set(false);
+    write_list(&files, &files);
+    assert!(files.before.borrow().is_empty());
+    open(&mut client, &handle, Claim::Current).unwrap();
 }
 
 /// A second restart during that time takes nothing from those who had not come

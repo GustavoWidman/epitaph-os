@@ -37,6 +37,7 @@ use super::{
     list::ClientList,
     losses::Losses,
     patience::{Patience, Seats},
+    rest::{Halt, Work},
     traffic::{Bell, Load, Traffic},
     Nfsd,
 };
@@ -124,6 +125,8 @@ pub struct Server {
     /// Those of before, for the next server.
     pub list: Arc<ClientList>,
     seats: Arc<Seats>,
+    /// For all threads.
+    pub halt: Halt,
     /// How many workers there are, and how many there should be.
     running: AtomicUsize,
     wanted: AtomicUsize,
@@ -173,6 +176,7 @@ impl Server {
             listed: WaitQueue::new(),
             list: ClientList::new(),
             seats: Arc::default(),
+            halt: Halt::default(),
             running: AtomicUsize::new(0),
             wanted: AtomicUsize::new(0),
             threads: AtomicUsize::new(0),
@@ -284,7 +288,9 @@ impl Server {
     /// What the clerk does.
     fn write_down(self: &Arc<Self>) {
         loop {
+            let work = self.halt.wait_to_work();
             write_list(&**self, &*self.list);
+            drop(work);
             self.rounds.fetch_add(1, Ordering::AcqRel);
             self.listed.wake_all();
             if self.is_over() {
@@ -306,11 +312,8 @@ impl Server {
             if self.with_state(|state| state.is_listed()) {
                 return;
             }
-            let is_done = || (self.rounds.load(Ordering::Acquire) != rounds).then_some(());
-            let done = self
-                .listed
-                .wait_until_deadline(Some(patience.until), is_done);
-            if done.is_none() {
+            let is_done = || self.rounds.load(Ordering::Acquire) != rounds;
+            if !patience.wait(&self.listed, is_done) {
                 return;
             }
         }
@@ -406,13 +409,52 @@ impl Server {
     }
 
     /// The next connection to look at. `None` for a worker that is to end.
-    fn next(&self) -> Option<Arc<Connection>> {
+    fn next(&self) -> Option<(Arc<Connection>, Work<'_>)> {
         self.row.workers.wait_until(|| {
             if self.is_over() || self.is_one_too_many() {
                 return Some(None);
             }
-            self.row.pop().map(Some)
+            let work = self.halt.work()?;
+            let connection = self.row.pop()?;
+            Some(Some((connection, work)))
         })
+    }
+
+    /// Has all threads stand still once they are done with what they do. They
+    /// wait for no program any more.
+    pub fn call_halt(&self) {
+        self.halt.call();
+        self.seats.close();
+        self.nfsd.caches.wake_waiting();
+        self.list.set_rests(true);
+        self.listed.wake_all();
+    }
+
+    pub fn end_halt(&self) {
+        self.list.set_rests(false);
+        self.seats.open();
+        self.halt.end();
+        // What came meanwhile has woken nobody who could do it.
+        self.row.workers.wake_all();
+    }
+
+    /// Whether any connection has yet to take an answer.
+    pub fn has_answers_left(&self) -> bool {
+        let mut all = self.connections();
+        all.any(|one| one.flush(now()).is_ok() && one.has_answers_left())
+    }
+
+    /// Ends the connections that have yet to take an answer.
+    pub fn end_the_slow(&self) {
+        let slow = self.connections().filter(|one| one.has_answers_left());
+        slow.for_each(|one| self.end(&one));
+    }
+
+    /// The programs that have yet to answer something.
+    pub fn asks(&self) -> impl Iterator<Item = &'static str> {
+        let mountd = self.nfsd.caches.are_asked().then_some("rpc.mountd");
+        let nfsdcld = self.list.is_asked().then_some("nfsdcld");
+        mountd.into_iter().chain(nfsdcld)
     }
 
     /// Whether the calling worker is, who does not count from then on.
@@ -426,10 +468,11 @@ impl Server {
     }
 
     fn work(self: &Arc<Self>) {
-        while let Some(connection) = self.next() {
+        while let Some((connection, work)) = self.next() {
             if self.look_at(&connection).is_err() {
                 self.end(&connection);
             }
+            drop(work);
             sched::reschedule_if_needed();
         }
         // What woke this one may have been for another.
@@ -560,6 +603,7 @@ impl Server {
         // When those that wait for less traffic have their turn.
         let mut pause = None;
         while !self.is_over() {
+            let work = self.halt.wait_to_work();
             for listener in &listeners {
                 self.accept(&listener.socket);
             }
@@ -575,6 +619,7 @@ impl Server {
                 self.traffic.was_awaited();
                 self.look_after_waiting();
             }
+            drop(work);
             self.keeper.wait(pause.map_or(round, |end| end.min(round)));
         }
         drop(watches);

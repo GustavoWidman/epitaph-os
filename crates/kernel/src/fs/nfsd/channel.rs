@@ -127,11 +127,10 @@ impl<T: Topic> Channel<T> {
                 Found::Asked => {}
             }
             let _seat = patience.sit()?;
-            let is_news = || (self.told.load(Ordering::Acquire) != told).then_some(());
-            let news = self
-                .waits
-                .wait_until_deadline(Some(patience.until), is_news);
-            news.ok_or(Status::DELAY)?;
+            let is_news = || self.told.load(Ordering::Acquire) != told;
+            if !patience.wait(&self.waits, is_news) {
+                return Err(Status::DELAY);
+            }
         }
     }
 
@@ -180,6 +179,10 @@ pub trait Files: Send + Sync {
     fn forget(&self);
     /// See [`Channel::flushed`].
     fn flushed(&self) -> i64;
+    /// Has those look up who wait, whether they have reason to go on.
+    fn wake_waiting(&self);
+    /// Whether the program has yet to answer something.
+    fn is_asked(&self) -> bool;
     /// All that is known, for the file `content`.
     fn content(&self) -> Result<Vec<u8>>;
 }
@@ -204,6 +207,14 @@ impl<T: Topic> Files for Channel<T> {
 
     fn flushed(&self) -> i64 {
         self.flushed.load(Ordering::Acquire)
+    }
+
+    fn wake_waiting(&self) {
+        self.waits.wake_all();
+    }
+
+    fn is_asked(&self) -> bool {
+        self.has_listener() && self.cache.lock().is_asked()
     }
 
     fn content(&self) -> Result<Vec<u8>> {

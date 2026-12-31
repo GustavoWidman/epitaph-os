@@ -3,17 +3,19 @@
 //! them may.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nfsd::{Outcome, Status};
 
-use crate::time::Instant;
+use crate::{sched::WaitQueue, time::Instant};
 
 /// Places for those who wait.
 #[derive(Default)]
 pub struct Seats {
     taken: AtomicUsize,
     all: AtomicUsize,
+    /// All programs rest, and none will say anything.
+    are_closed: AtomicBool,
 }
 
 /// One of them, until this is dropped.
@@ -25,7 +27,19 @@ impl Seats {
         self.all.store(workers / 2, Ordering::Relaxed);
     }
 
+    /// Nobody waits from here on. Those who do have to be woken.
+    pub fn close(&self) {
+        self.are_closed.store(true, Ordering::Release);
+    }
+
+    pub fn open(&self) {
+        self.are_closed.store(false, Ordering::Release);
+    }
+
     fn take(self: &Arc<Self>) -> Option<Seat> {
+        if self.are_closed.load(Ordering::Acquire) {
+            return None;
+        }
         let all = self.all.load(Ordering::Relaxed);
         let more = |taken: usize| (taken < all).then_some(taken + 1);
         let taken = &self.taken;
@@ -59,5 +73,13 @@ impl Patience {
     /// A place to wait at. Without one the client has to ask again.
     pub fn sit(&self) -> Outcome<Seat> {
         self.seats.take().ok_or(Status::DELAY)
+    }
+
+    /// Waits among `others` for something to happen. Returns whether it did.
+    pub fn wait(&self, others: &WaitQueue, has_happened: impl Fn() -> bool) -> bool {
+        let is_over = || self.seats.are_closed.load(Ordering::Acquire);
+        let ends = || (has_happened() || is_over()).then_some(());
+        others.wait_until_deadline(Some(self.until), ends);
+        has_happened()
     }
 }

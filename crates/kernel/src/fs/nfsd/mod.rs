@@ -25,6 +25,7 @@ pub(super) mod list;
 mod losses;
 pub(super) mod nodes;
 mod patience;
+pub mod rest;
 pub mod rpc;
 mod server;
 mod traffic;

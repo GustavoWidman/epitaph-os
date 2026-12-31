@@ -85,6 +85,8 @@ struct Talk {
     /// Something went wrong since the last thing that did not, and the log says
     /// so.
     has_failed: bool,
+    /// The program rests, and nobody waits for it.
+    rests: bool,
     is_over: bool,
 }
 
@@ -212,6 +214,7 @@ impl ClientList {
                 openings: 0,
                 heard: time::now(),
                 has_failed: false,
+                rests: false,
                 is_over: false,
             }),
             news: AtomicU64::new(0),
@@ -263,6 +266,19 @@ impl ClientList {
         self.waits.wake_all();
     }
 
+    /// Whether the program has yet to answer something.
+    pub fn is_asked(&self) -> bool {
+        let talk = self.talk.lock();
+        !talk.is_over && talk.is_awaited()
+    }
+
+    /// Says whether the program rests. Whoever waits for it comes back then, and
+    /// has to ask again.
+    pub fn set_rests(&self, rests: bool) {
+        self.talk.lock().rests = rests;
+        self.tell_news();
+    }
+
     /// Waits for `find` to find something, or up to `until`.
     fn wait_for<T>(&self, until: Instant, find: impl Fn(&mut Talk) -> Option<T>) -> Option<T> {
         loop {
@@ -285,6 +301,7 @@ impl ClientList {
             let until = until.map_or(silent, |until| until.min(silent));
             let answer = self.wait_for(until, |talk| match talk.take_answer(number) {
                 None if talk.is_over => Some(Err(Errno::EPIPE)),
+                None if talk.rests => Some(Err(Errno::EINTR)),
                 None if talk.is_silent() => Some(Err(Errno::ETIMEDOUT)),
                 answer => answer,
             });
@@ -323,7 +340,7 @@ impl ClientList {
             Err(_) => time::now(),
         };
         match self.ask(&Command::Create(name), Some(until)) {
-            Err(Errno::EAGAIN | Errno::ENOMEM) => Err(Status::DELAY),
+            Err(Errno::EAGAIN | Errno::ENOMEM | Errno::EINTR) => Err(Status::DELAY),
             written => {
                 self.check(written);
                 Ok(())
@@ -331,20 +348,26 @@ impl ClientList {
         }
     }
 
-    fn write(&self, command: &Command<'_>) {
-        if !self.is_over() {
-            self.check(self.ask(command, None));
+    /// Returns whether that is done, or no use.
+    fn write(&self, command: &Command<'_>) -> bool {
+        if self.is_over() {
+            return true;
         }
+        match self.ask(command, None) {
+            Err(Errno::EINTR) => return false,
+            written => self.check(written),
+        }
+        true
     }
 }
 
 impl List for ClientList {
-    fn forget(&self, name: &[u8]) {
-        self.write(&Command::Remove(name));
+    fn forget(&self, name: &[u8]) -> bool {
+        self.write(&Command::Remove(name))
     }
 
-    fn end_grace(&self) {
-        self.write(&Command::EndGrace);
+    fn end_grace(&self) -> bool {
+        self.write(&Command::EndGrace)
     }
 }
 

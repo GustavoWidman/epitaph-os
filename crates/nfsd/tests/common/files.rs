@@ -113,6 +113,8 @@ pub struct Files {
     /// of those of before the last one.
     pub listed: RefCell<Vec<Vec<u8>>>,
     pub before: RefCell<Vec<Vec<u8>>>,
+    /// Whoever keeps the list says nothing for now.
+    pub is_list_silent: Cell<bool>,
     /// Nobody may change a file who has it not open to write.
     pub is_read_only: Cell<bool>,
     /// What the next look at a file comes to.
@@ -131,6 +133,7 @@ impl Files {
             locks: RefCell::new(Vec::new()),
             listed: RefCell::new(Vec::new()),
             before: RefCell::new(Vec::new()),
+            is_list_silent: Cell::new(false),
             is_read_only: Cell::new(false),
             failure: Cell::new(None),
         }
@@ -266,12 +269,20 @@ impl Home for Files {
 }
 
 impl List for Files {
-    fn forget(&self, name: &[u8]) {
+    fn forget(&self, name: &[u8]) -> bool {
+        if self.is_list_silent.get() {
+            return false;
+        }
         self.listed.borrow_mut().retain(|one| one != name);
+        true
     }
 
-    fn end_grace(&self) {
+    fn end_grace(&self) -> bool {
+        if self.is_list_silent.get() {
+            return false;
+        }
         self.before.borrow_mut().clear();
+        true
     }
 }
 

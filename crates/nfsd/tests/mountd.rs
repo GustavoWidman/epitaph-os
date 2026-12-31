@@ -227,6 +227,7 @@ fn a_question_is_asked_once() {
     let cache = &mut cache();
     let place = address(1).place();
     let now = START.steady;
+    assert!(!cache.is_asked());
     assert_eq!(cache.look_up(now, 1, place), Found::Asked);
     assert_eq!(cache.look_up(now, 1, place), Found::Asked);
     assert_eq!(cache.look_up(now, 2, place), Found::Asked);
@@ -238,7 +239,9 @@ fn a_question_is_asked_once() {
     cache
         .tell(START, 1, place, START.wall + 100, Some("one"))
         .unwrap();
+    assert!(cache.is_asked());
     cache.tell(START, 2, place, START.wall + 100, None).unwrap();
+    assert!(!cache.is_asked());
     assert_eq!(cache.look_up(now, 1, place), Found::Is("one"));
     assert_eq!(cache.look_up(now, 2, place), Found::Nothing);
     let known: Vec<_> = cache.iter(now).collect();

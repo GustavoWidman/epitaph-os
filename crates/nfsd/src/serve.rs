@@ -47,13 +47,14 @@ pub trait Home {
 }
 
 /// The list of those who may have something back after the server restarted.
+/// Both come back when that is written, or with `false` if it is to be asked for
+/// again later.
 pub trait List {
-    /// Takes a client from it. Comes back when that is written.
-    fn forget(&self, name: &[u8]);
+    /// Takes a client from it.
+    fn forget(&self, name: &[u8]) -> bool;
 
-    /// Has those of before the last restart not have anything back any more, and
-    /// comes back when that is written.
-    fn end_grace(&self);
+    /// Has those of before the last restart not have anything back any more.
+    fn end_grace(&self) -> bool;
 }
 
 /// Lets go of what is gone, while nobody waits for the state.
@@ -72,9 +73,12 @@ pub fn let_go<H: Home>(home: &H) {
 /// Writes all that is new for the list. Only one at a time does.
 pub fn write_list<H: Home>(home: &H, list: &impl List) {
     while let Some(news) = home.with_state(|state| state.news()) {
-        match &news {
+        let is_written = match &news {
             News::Gone(name) => list.forget(name),
             News::Over => list.end_grace(),
+        };
+        if !is_written {
+            return;
         }
         home.with_state(|state| state.is_written(&news));
     }

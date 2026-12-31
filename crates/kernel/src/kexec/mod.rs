@@ -40,7 +40,7 @@ use crate::{
     fs::{
         self,
         fuse::gate::{self, Gate},
-        nfs,
+        nfs, nfsd,
         rest::{self, Rest},
     },
     inet, kprintln, log,
@@ -341,6 +341,8 @@ fn say_how_long(held_from: Option<Instant>) {
 struct Still {
     network: Option<Quiet>,
     files: Option<Rest>,
+    /// That of this machine, for others.
+    server: Option<nfsd::rest::Rest>,
     servers: Option<nfs::Rest>,
     clock: Option<wall::Held>,
     disks: Option<zram::record::Held>,
@@ -420,8 +422,16 @@ fn find_programs(still: &mut Still, takes: &Takes) -> Result<Holding, Errno> {
     // As long as there is a way to them.
     match &still.servers {
         Some(servers) => servers.check(&mut still.in_the_way)?,
-        None => still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?),
+        None => {
+            still.servers = Some(
+                nfs::Rest::begin(&mut still.in_the_way)
+                    .inspect_err(|_| nfsd::rest::name_the_asked(&mut still.in_the_way))?,
+            )
+        }
     }
+    // Those may be of this machine, which has answered them by then.
+    still.server = Some(nfsd::rest::Rest::begin(&mut still.in_the_way)?);
+    steps::end("NFS server at rest");
     let rest = still.files.insert(rest::begin_after(starts)?);
     steps::end("files at rest");
     // Swap may have a page on its way there, which stays where it is then.
