@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 use core::{
     iter::Sum,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use vfs::{
@@ -56,6 +56,12 @@ pub static DIRTY_LIMITS: Limits = Limits::new();
 
 /// The settings of how long pages stay dirty.
 pub static DIRTY_PERIODS: Periods = Periods::new();
+
+/// `/proc/sys/vm/vfs_cache_pressure`: how often a look for memory comes by
+/// inodes and names for a hundred times that it does by pages of files.
+pub static PRESSURE: AtomicU32 = AtomicU32::new(EVEN);
+/// As often.
+const EVEN: u32 = 100;
 
 /// Has every flusher go by [`DIRTY_PERIODS`] as they are now.
 pub fn periods_changed() {
@@ -123,27 +129,53 @@ impl Everything {
             from: LOOKED_AT.fetch_add(visits as u64, Ordering::Relaxed),
             visits: visits as u64,
             all: self.count().max(1) as u64,
+            pressure: PRESSURE.load(Ordering::Relaxed),
         };
         let dropped = sweep_files(choice, visits, &mut share.of(self.files))
             + ext4::sweep_disks(choice, visits, &share);
-        vfs::forget_idle_names(share.of(vfs::name_buckets()));
+        vfs::forget_idle_names(share.of_known(vfs::name_buckets()));
         dropped + ext4::forget_idle(choice, &share) + cairn::forget_idle(choice, &share)
     }
 }
 
 /// A part of all that there is, which a look goes over next: `visits` of
 /// `all`, after `from` of them.
-pub(super) struct Share {
+pub(crate) struct Share {
     from: u64,
     visits: u64,
     all: u64,
+    /// [`PRESSURE`]
+    pressure: u32,
 }
 
 impl Share {
+    #[cfg(feature = "ktest")]
+    pub(crate) fn new([from, visits, all]: [u64; 3], pressure: u32) -> Share {
+        Share {
+            from,
+            visits,
+            all,
+            pressure,
+        }
+    }
+
     /// How many of `count` things, which are among all, are in it. Of few
     /// things that is none most of the time.
-    pub(super) fn of(&self, count: usize) -> usize {
-        let before = |at: u64| u128::from(at) * count as u128 / u128::from(self.all);
+    pub(crate) fn of(&self, count: usize) -> usize {
+        self.part(count, 1, 1)
+    }
+
+    /// The same for inodes and names, as often as [`PRESSURE`] says, but for
+    /// none twice.
+    pub(crate) fn of_known(&self, count: usize) -> usize {
+        self.part(count, self.pressure, EVEN).min(count)
+    }
+
+    /// [`Self::of`], `times` in `each` times.
+    fn part(&self, count: usize, times: u32, each: u32) -> usize {
+        let (times, each) = (u128::from(times), u128::from(each));
+        let all = u128::from(self.all) * each;
+        let before = |at: u64| u128::from(at) * count as u128 * times / all;
         (before(self.from + self.visits) - before(self.from)) as usize
     }
 }
@@ -229,6 +261,7 @@ pub fn drop_all_unused(choice: &Choice, want: usize) -> usize {
             // same time take a part of each turn. What this says of nothing has
             // a process end.
             0 => drop_the_rest(choice, want),
+            dropped if PRESSURE.load(Ordering::Relaxed) == 0 => dropped,
             dropped => dropped + drop_names(want - dropped),
         },
     };
@@ -312,7 +345,9 @@ pub fn drop_unused(choice: &Choice, want: usize) -> usize {
     if !is_due {
         let all = Everything::now();
         let want = want.min(MOST_SWEPT);
-        let visits = match inodes().unused_pages() * VISITS >= all.count() {
+        let pressure = PRESSURE.load(Ordering::Relaxed).min(EVEN) as usize;
+        let unused = inodes().unused_pages() * pressure / EVEN as usize;
+        let visits = match unused > 0 && unused * VISITS >= all.count() {
             true => 2 * all.count(),
             false => want * VISITS,
         };

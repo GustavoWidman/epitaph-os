@@ -36,6 +36,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pages_of_a_few_files", pages_of_a_few_files),
     ("files_from_the_hand_on", files_from_the_hand_on),
     ("inodes_in_turn", inodes_in_turn),
+    ("inodes_at_a_pressure", inodes_at_a_pressure),
     ("pieces_of_a_page", pieces_of_a_page),
     ("nothing_goes_but_stuck_pages", nothing_goes_but_stuck_pages),
 ];
@@ -316,6 +317,28 @@ fn inodes_in_turn() -> TestResult {
         forget_any(&files, 10) == 1 && is_there(FULL) && !is_there(HELD),
         "one that nobody holds is left",
     )
+}
+
+/// `vm.vfs_cache_pressure` has looks come by inodes more or less often, and
+/// changes nothing for pages.
+fn inodes_at_a_pressure() -> TestResult {
+    /// Of 1000 things, 400 inodes and 500 pages of files.
+    const ALL: u64 = 1000;
+    let looked_at = |pressure| {
+        let looks = (0..10).map(|look| caches::Share::new([look * 7, 7, ALL], pressure));
+        looks.fold((0, 0), |(inodes, pages), share| {
+            (inodes + share.of_known(400), pages + share.of(500))
+        })
+    };
+    let expected = [(0, 0), (50, 14), (100, 28), (1000, 280)];
+    for (pressure, inodes) in expected {
+        check(
+            looked_at(pressure) == (inodes, 35),
+            "a look did not go over its part",
+        )?;
+    }
+    let share = caches::Share::new([0, 7, ALL], i32::MAX as u32);
+    check(share.of_known(400) == 400, "a look goes over some twice")
 }
 
 /// Looks that free less than a page each add up to all that went.

@@ -1109,7 +1109,7 @@ pub(super) fn inodes() -> Inodes {
 pub(super) fn forget_idle(choice: &Choice, share: &Share) -> usize {
     static FORGOTTEN: Pieces = Pieces::new();
     let forget = |shared: &Arc<Shared>| {
-        let visits = share.of(shared.nodes.lock().len());
+        let visits = share.of_known(shared.nodes.lock().len());
         shared.clock.forget(&shared.nodes, choice, visits)
     };
     FORGOTTEN.pages(mounted().iter().map(forget).sum(), NODES_PER_PAGE)

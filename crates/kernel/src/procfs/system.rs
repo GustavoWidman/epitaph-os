@@ -1272,6 +1272,13 @@ static SYS_VM: Table = Table {
                 |text| set_policy(&mm::swap::SWAPPINESS, 0..=Swappiness::MOST, text),
             ),
         ),
+        (
+            "vfs_cache_pressure",
+            Entry::Control(
+                || limit(&caches::PRESSURE),
+                |text| set_policy(&caches::PRESSURE, 0..=i32::MAX as u32, text),
+            ),
+        ),
     ],
 };
 
