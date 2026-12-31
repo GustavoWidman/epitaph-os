@@ -6,6 +6,9 @@ let
   cfg = config.boot.epitaph;
   efi = config.boot.loader.efi.efiSysMountPoint;
   root = config.fileSystems."/" or { };
+  # The names of an opened LUKS device, and the devices that NixOS uses.
+  volume = name: [ "/dev/mapper/${name}" "/dev/disk/by-id/dm-name-${name}" ];
+  used = map (it: toString it.device) (lib.attrValues config.fileSystems ++ config.swapDevices);
 
   # The machine again, with its units and activation built for Epitaph. It
   # belongs to the generation, so what does not build here fails the whole
@@ -483,11 +486,13 @@ in
         assertion = (root.fsType or null) == "ext4" && lib.hasPrefix "/dev/" (toString (root.device or ""));
         message = "boot.epitaph.enable needs fileSystems.\"/\" to be ext4 on a device under /dev.";
       }
-      {
-        assertion = config.boot.initrd.luks.devices == { };
-        message = "Epitaph cannot open the LUKS devices of boot.initrd.luks.devices.";
-      }
-    ];
+    ] ++ map (name: {
+      # What is on it stays closed on Epitaph. unsupported.nix refuses that of
+      # a file system that Epitaph's half needs.
+      assertion = lib.any (device: lib.elem device (volume name)) used;
+      message = ''
+        Epitaph cannot open the LUKS device ${name} of boot.initrd.luks.devices, and no file system or swap of this machine says that it is on /dev/mapper/${name}. If it holds nothing that Epitaph needs, name what is on it by that path in fileSystems or swapDevices.'';
+    }) (lib.attrNames config.boot.initrd.luks.devices);
 
     boot.epitaph.confirm = lib.mkBefore (''
       systemctl start network-online.target

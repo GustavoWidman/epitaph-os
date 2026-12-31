@@ -60,13 +60,15 @@ The result is the same system. The [releases](https://github.com/GustavoWidman/e
 
 ## Requirements
 
-The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses LUKS devices in the initrd, `xbootldrMountPoint`, NixOS's own `bootCounting` and a `configurationLimit` of 1, with which a switch that is cut short may leave no entry of NixOS. It also looks at Epitaph's half of the configuration for what Epitaph has not:
+The machine needs systemd-boot 260 or newer, an ext4 root under `/dev`, and an ESP with room for the kernel, about as much as for one of Linux. The module refuses `xbootldrMountPoint`, NixOS's own `bootCounting` and a `configurationLimit` of 1, with which a switch that is cut short may leave no entry of NixOS. It also looks at Epitaph's half of the configuration for what Epitaph has not:
 
 | Configuration | What the module does |
 | --- | --- |
 | The root on an LVM, RAID or LUKS volume, `/dev/mapper` or `/dev/md` | Refuses it: nothing in the initramfs sets them up |
 | A filesystem of its own for `/nix`, `/etc`, `/usr`, `/var`, `/var/lib` or `/var/lib/nixos`, or one with `neededForBoot` | Refuses it: the initramfs mounts the root alone, and activation reads these before the service manager mounts the others |
 | Another filesystem on an LVM, RAID or LUKS volume, which nothing sets up at boot, or of a type other than ext4, vfat, cairn, overlay and those without a disk | Refuses it, unless it has the option `nofail` or `noauto`: a local one that is required ends the boot in [emergency mode](nixos.md#default-boot-ordering) |
+| Swap on an LVM, RAID or LUKS volume | Refuses it, unless it has the option `nofail` or `noauto`: the boot would wait for it |
+| A LUKS device in `boot.initrd.luks.devices` | Refuses it, unless a filesystem or a swap of the configuration names it by `/dev/mapper`. The rows above then say whether Epitaph can do without what is on it |
 | A swap file with a `size` and `randomEncryption` | Refuses it: its volume needs a loop disk, and Epitaph takes no swap on one. The file without encryption works, and so does a partition with it |
 | ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages`, `services.nfs.server`, `virtualisation.libvirtd` | Warns, as the machine runs without them |
 

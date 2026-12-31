@@ -15,12 +15,13 @@ let
   # activation reads have to be there.
   early = [ "/nix" "/nix/store" "/etc" "/usr" "/var" "/var/lib" "/var/lib/nixos" ];
 
-  has = fs: option: lib.elem option fs.options;
+  has = it: option: lib.elem option it.options;
   filesystems = lib.attrValues config.fileSystems;
   others = lib.filter (fs: fs.mountPoint != "/") filesystems;
-  required = lib.filter (fs: !has fs "noauto" && !has fs "nofail") others;
+  isRequired = it: !has it "noauto" && !has it "nofail";
+  required = lib.filter isRequired others;
   isBound = fs: has fs "bind" || has fs "rbind";
-  isMapped = fs: lib.any (prefix: lib.hasPrefix prefix (toString fs.device))
+  isMapped = it: lib.any (prefix: lib.hasPrefix prefix (toString it.device))
     [ "/dev/mapper/" "/dev/dm-" "/dev/md" "/dev/disk/by-id/dm-" "/dev/disk/by-id/md-" ];
   at = fs: ''fileSystems."${fs.mountPoint}"'';
 
@@ -52,6 +53,8 @@ in
       "Nothing in Epitaph's initramfs sets up LVM, RAID or LUKS volumes, so it cannot mount ${at fs} from ${fs.device}.")
     ++ refuse (lib.filter isMapped required) (fs:
       "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so it cannot mount ${at fs} from ${fs.device}. ${optional}")
+    ++ refuse (lib.filter (it: isMapped it && isRequired it) config.swapDevices) (it:
+      "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, which would wait for the swap on ${it.device}. ${optional}")
     ++ refuse (lib.filter (fs: !isBound fs && !isKnown fs.fsType) required) (fs:
       "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}")
     ++ refuse loops (it:
