@@ -14,6 +14,7 @@ use super::CpuSched;
 use crate::{
     irq,
     percpu::{self, PerCpu},
+    smp,
     sync::IrqSpinLockGuard,
     time::Instant,
 };
@@ -196,6 +197,20 @@ pub(super) fn init_cpu(cpu: &PerCpu) {
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
     let (sched, key) = insert(percpu::this, deadline, expiry);
     super::let_go(sched);
+    key
+}
+
+/// [`arm`] on `cpu`, which is up.
+pub fn arm_on(cpu: usize, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+    let own = percpu::this();
+    if cpu == own.id {
+        return arm(deadline, expiry);
+    }
+    let cpu = percpu::get(cpu).expect("a CPU that is up");
+    let (sched, key) = insert(|| cpu, deadline, expiry);
+    drop(sched);
+    // It sets its own timer for that.
+    smp::kick(cpu);
     key
 }
 
