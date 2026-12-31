@@ -28,7 +28,7 @@ use crate::installed;
 use crate::linux_modules::{self, FILTER, USER};
 use crate::nix_store;
 use crate::nixos::{self, System};
-use crate::platform::Target;
+use crate::platform::{Board, Target};
 use crate::products::{self, Part};
 use crate::utils::{
     build_dir, copy_file, copy_program, run_command, run_for_output, share_file, side_by_side,
@@ -42,6 +42,8 @@ enum KernelBuild {
     /// One that says that programs can go on under it, with its functions in
     /// another order than the default, so that each is at another address.
     Other,
+    /// One that has `/dev/kvm`.
+    Guests,
 }
 
 impl KernelBuild {
@@ -50,6 +52,7 @@ impl KernelBuild {
             Self::Default => "default",
             Self::Ktest => "ktest",
             Self::Other => "other",
+            Self::Guests => "guests",
         }
     }
 
@@ -58,6 +61,7 @@ impl KernelBuild {
             Self::Default => &[],
             Self::Other => &["handover"],
             Self::Ktest => &["ktest"],
+            Self::Guests => &["kvm"],
         }
     }
 
@@ -158,11 +162,20 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
 pub(crate) fn paths_of(boot: &Boot) -> (PathBuf, PathBuf) {
     let image = image_path(boot.target, boot.kind);
     let kernel = kernel_path(boot.target, boot.kind);
+    if has_guests(boot) {
+        let kernel = build_path(boot.target, KernelBuild::Guests);
+        return (kernel, beside(&image, "guests"));
+    }
     match (boot.variant.rests, boot.variant.handover) {
         (true, _) => (other_kernel_path(boot.target), resting(&image)),
         (false, Some(_)) => (kernel, changing(&image)),
         (false, None) => (kernel, image),
     }
+}
+
+/// Whether programs in `boot` have virtual machines of their own.
+fn has_guests(boot: &Boot) -> bool {
+    boot.variant.board == Some(Board::Guests) && boot.kind == BootKind::Image(Image::User)
 }
 
 /// The builds of the kernel that run in `boot`. The second one, if there is
@@ -439,6 +452,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             }
             assemble(target, &kernel, initramfs.as_deref(), &image)?;
         }
+        if let Some(boot) = boots.iter().find(|boot| has_guests(boot)) {
+            let (kernel, image) = paths_of(boot);
+            let initramfs = initramfs_path(target, Kernel::Epitaph, boot.kind);
+            assemble(target, &kernel, initramfs.as_deref(), &image)?;
+        }
     }
     Ok(())
 }
@@ -469,9 +487,11 @@ fn kernels_of(boots: &[&Boot]) -> Vec<KernelBuild> {
     let kexec = kinds().any(|kind| kind == BootKind::Image(Image::Kexec));
     let own = kinds().filter(|_| !rests || kexec);
     let mut kernels = Vec::new();
+    let guests = boots.iter().any(|boot| has_guests(boot));
     for kernel in own
         .map(|kind| parts(Kernel::Epitaph, kind).0)
         .chain((kexec || rests || changes).then_some(KernelBuild::Other))
+        .chain(guests.then_some(KernelBuild::Guests))
     {
         if !kernels.contains(&kernel) {
             kernels.push(kernel);
