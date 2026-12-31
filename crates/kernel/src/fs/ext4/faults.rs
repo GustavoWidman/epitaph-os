@@ -145,6 +145,11 @@ impl Found {
         self.has_ended.load(Ordering::Acquire)
     }
 
+    /// Whether damage was found that the superblock does not tell of yet.
+    pub(super) fn has_untold(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
     pub(super) fn is_due(&self) -> bool {
         self.is_due.load(Ordering::Acquire)
     }
