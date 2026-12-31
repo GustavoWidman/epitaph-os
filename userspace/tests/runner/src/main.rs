@@ -468,8 +468,10 @@ impl Wanted {
     fn read() -> Self {
         let line = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
         let filters = |name| {
-            let mut options = line.split_whitespace();
-            let filters = options.find_map(|option| option.strip_prefix(name))?;
+            // The last one counts, as in the kernel: a console script has its own.
+            let options = line.split_whitespace();
+            let mut filters = options.filter_map(|option| option.strip_prefix(name));
+            let filters = filters.next_back()?;
             Some(filters.split(',').map(segments).collect())
         };
         Self {

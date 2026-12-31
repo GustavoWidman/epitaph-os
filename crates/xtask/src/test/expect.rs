@@ -102,6 +102,13 @@ impl Script {
         self.options.is_some() || self.board.is_some() || self.disks.is_some()
     }
 
+    /// Whether its options have the guest run the test `name`.
+    pub(crate) fn runs(&self, name: &str) -> bool {
+        let options = self.options.iter().flat_map(|text| text.split(' '));
+        let mut filters = options.filter_map(|option| option.strip_prefix("tests="));
+        filters.any(|names| names.split(',').any(|named| named == name))
+    }
+
     /// Whether the machine ends in it, which a panic may bring about.
     pub(crate) fn resets(&self) -> bool {
         matches!(self.steps.last(), Some(Step::Reset { .. }))

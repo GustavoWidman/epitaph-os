@@ -402,6 +402,7 @@ mod tests {
                 let is_user = |boot: &&Boot| {
                     boot.kind == BootKind::Image(Image::User)
                         && boot.variant.alone.is_none()
+                        && !boot.scripts.iter().any(|script| script.is_alone())
                         && boot.target == target
                 };
                 let mut user = boots.iter().filter(is_user);

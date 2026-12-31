@@ -1338,12 +1338,15 @@ const REPLAY_PROGRAMS: [&str; 2] = ["crash", "replay"];
 const FEW: usize = 8;
 
 /// The tests the user boots run. A shard packs just its tests so the
-/// command line need not list them. A few build faster as separate programs,
-/// but the products have the one with all of them.
+/// command line need not list them. One that a console script asks for is
+/// among them, and the shard's other boots run it as well. A few build faster
+/// as separate programs, but the products have the one with all of them.
 fn user_tests(boots: &[&Boot], all: &[UserTest]) -> Vec<UserTest> {
     let wanted = |test: &&UserTest| {
         let name = format!("{}::{}", Image::User.as_str(), test.name());
-        boots.iter().any(|boot| boot.expected.contains(&name))
+        boots.iter().any(|boot| {
+            boot.expected.contains(&name) || boot.scripts.iter().any(|script| script.runs(&name))
+        })
     };
     let wanted: Vec<&UserTest> = all.iter().filter(wanted).collect();
     if wanted.len() > FEW || products::in_use() {
