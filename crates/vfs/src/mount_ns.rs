@@ -65,8 +65,10 @@ impl Family {
         let mut room = Vec::new();
         let mut all = self.0.lock();
         if all.len() == all.capacity() {
-            all.retain(|one| one.strong_count() != 0);
             loop {
+                // Also after a wait for the lock, as others may have come and
+                // gone meanwhile.
+                all.retain(|one| one.strong_count() != 0);
                 let wanted = 2 * all.len().max(2);
                 if all.capacity() >= wanted {
                     break;
