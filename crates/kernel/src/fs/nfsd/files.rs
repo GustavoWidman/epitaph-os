@@ -7,9 +7,9 @@ use abi::{Errno, OpenFlags, Timespec};
 use buffer::{Buffer, Bytes};
 use cred::Cred;
 use nfs::{
-    attr::{Attribute, Attributes, Bitmap, Filesystem, Fsid, Kind, Owner, Time},
+    attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Fsid, Kind, Owner, Time},
     handle::Handle,
-    ops::{access, share},
+    ops::{access, share, New},
     rpc::{Caller, AUTH_NONE, AUTH_SYS},
 };
 use nfsd::{
@@ -647,6 +647,26 @@ impl Host for Files<'_> {
                 return Ok(true);
             }
         }
+    }
+
+    fn create(&self, _: &File, _: &[u8], _: New<'_>, _: &Changes) -> Outcome<(File, Bitmap)> {
+        Err(Status::ROFS)
+    }
+
+    fn link(&self, _: &File, _: &File, _: &[u8]) -> Outcome<()> {
+        Err(Status::ROFS)
+    }
+
+    fn remove(&self, _: &File, _: &[u8]) -> Outcome<()> {
+        Err(Status::ROFS)
+    }
+
+    fn rename(&self, _: (&File, &[u8]), _: (&File, &[u8])) -> Outcome<()> {
+        Err(Status::ROFS)
+    }
+
+    fn set(&self, _: &File, _: Option<&Arc<OpenFile>>, _: &Changes) -> Outcome<()> {
+        Err(Status::ROFS)
     }
 
     fn takes(&self, file: &File, flavor: u32) -> bool {

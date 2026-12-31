@@ -28,6 +28,10 @@ pub fn status(errno: Errno) -> Status {
         // The client asks again after a while.
         Errno::ETIMEDOUT | Errno::EINTR | Errno::EAGAIN | Errno::ENOMEM => Status::DELAY,
         Errno::EOPNOTSUPP => Status::NOTSUPP,
+        // Something is mounted there.
+        Errno::EBUSY => Status::FILE_OPEN,
+        // Somebody runs the file, so nobody may write to it.
+        Errno::ETXTBSY => Status::SHARE_DENIED,
         Errno::ENFILE => Status::SERVERFAULT,
         _ => Status::IO,
     }

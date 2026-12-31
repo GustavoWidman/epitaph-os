@@ -7,8 +7,9 @@ use std::{
 
 use buffer::Bytes;
 use nfs::{
-    attr::{Attributes, Bitmap, Filesystem, Fsid as Id, Kind, Owner, Time},
+    attr::{Attributes, Bitmap, Changes, Filesystem, Fsid as Id, Kind, Owner, Time},
     handle::Handle,
+    ops::New,
     rpc::AUTH_SYS,
 };
 use nfsd::{
@@ -24,9 +25,18 @@ pub const ROOT: usize = 0;
 
 pub struct Node {
     pub kind: Kind,
-    pub parent: usize,
-    pub name: String,
     pub data: Vec<u8>,
+    pub mode: u32,
+    pub owner: u32,
+    pub change: u64,
+}
+
+/// A file with its name in a directory.
+#[derive(Clone)]
+struct Named {
+    directory: usize,
+    name: Vec<u8>,
+    node: usize,
 }
 
 /// Counts how many are open.
@@ -38,6 +48,9 @@ pub struct Opened {
 
 pub struct Files {
     pub nodes: RefCell<Vec<Node>>,
+    /// Those that are gone leave a hole, so that the others stay where they
+    /// are.
+    names: RefCell<Vec<Option<Named>>>,
     pub state: RefCell<State<Opened>>,
     pub now: Cell<u64>,
     random: Cell<u64>,
@@ -48,14 +61,9 @@ pub struct Files {
 
 impl Files {
     pub fn new(limits: Limits) -> Files {
-        let root = Node {
-            kind: Kind::Directory,
-            parent: ROOT,
-            name: String::new(),
-            data: Vec::new(),
-        };
         Files {
-            nodes: RefCell::new(vec![root]),
+            nodes: RefCell::new(vec![node(Kind::Directory, b"")]),
+            names: RefCell::new(Vec::new()),
             state: RefCell::new(State::new(limits, 77, Random([3, 4]))),
             now: Cell::new(1_000_000_000_000),
             random: Cell::new(0x1234_5678_9abc_def1),
@@ -65,14 +73,35 @@ impl Files {
     }
 
     pub fn add(&self, parent: usize, name: &str, kind: Kind, data: &[u8]) -> usize {
-        let mut nodes = self.nodes.borrow_mut();
-        nodes.push(Node {
-            kind,
-            parent,
+        self.nodes.borrow_mut().push(node(kind, data));
+        let node = self.nodes.borrow().len() - 1;
+        self.name(parent, name.as_bytes(), node);
+        node
+    }
+
+    fn name(&self, directory: usize, name: &[u8], node: usize) {
+        self.names.borrow_mut().push(Some(Named {
+            directory,
             name: name.into(),
-            data: data.into(),
-        });
-        nodes.len() - 1
+            node,
+        }));
+        self.nodes.borrow_mut()[directory].change += 1;
+    }
+
+    /// The place of a name.
+    fn place(&self, directory: usize, name: &[u8]) -> Outcome<usize> {
+        let names = self.names.borrow();
+        let is_it = |one: &Named| one.directory == directory && one.name == name;
+        let place = names.iter().position(|one| one.as_ref().is_some_and(is_it));
+        place.ok_or(Status::NOENT)
+    }
+
+    /// All names of a directory, or of a file, are here.
+    fn names(&self, is_it: impl Fn(&Named) -> bool) -> Vec<(usize, Named)> {
+        let names = self.names.borrow();
+        let all = names.iter().cloned().enumerate();
+        let all = all.filter_map(|(place, one)| Some((place, one?)));
+        all.filter(|(_, one)| is_it(one)).collect()
     }
 
     pub fn wait(&self, time: u64) {
@@ -86,6 +115,16 @@ impl Files {
 
     pub fn handle_of(&self, node: usize) -> Handle {
         self.handle(&node).unwrap()
+    }
+}
+
+fn node(kind: Kind, data: &[u8]) -> Node {
+    Node {
+        kind,
+        data: data.into(),
+        mode: 0o755,
+        owner: 1000,
+        change: 100,
     }
 }
 
@@ -154,16 +193,18 @@ impl Host for Files {
     }
 
     fn look_up(&self, directory: &usize, name: &[u8]) -> Outcome<usize> {
-        let nodes = self.nodes.borrow();
-        let is_it = |node: &Node| node.parent == *directory && node.name.as_bytes() == name;
-        let found = nodes.iter().skip(1).position(is_it);
-        found.map(|at| at + 1).ok_or(Status::NOENT)
+        let place = self.place(*directory, name)?;
+        let names = self.names.borrow();
+        Ok(names[place].as_ref().unwrap().node)
     }
 
     fn parent(&self, directory: &usize) -> Outcome<usize> {
         match *directory {
             ROOT => Err(Status::NOENT),
-            node => Ok(self.nodes.borrow()[node].parent),
+            node => {
+                let names = self.names(|one| one.node == node);
+                Ok(names.first().ok_or(Status::STALE)?.1.directory)
+            }
         }
     }
 
@@ -195,14 +236,14 @@ impl Host for Files {
             file: Attributes {
                 has: self.supported(),
                 kind: node.kind,
-                change: 100 + *file as u64,
+                change: node.change,
                 size: node.data.len() as u64,
                 fsid: Id { major: 1, minor: 2 },
                 handle: self.handle(file)?,
                 fileid: *file as u64 + 1,
-                mode: 0o755,
-                links: 1,
-                owner: Owner::Number(1000),
+                mode: node.mode,
+                links: self.names(|one| one.node == *file).len() as u32,
+                owner: Owner::Number(node.owner),
                 group: Owner::Number(0),
                 modified: time,
                 ..Attributes::NONE
@@ -252,22 +293,90 @@ impl Host for Files {
         wanted: Bitmap,
         add: &mut dyn FnMut(&Entry<'_>) -> bool,
     ) -> Outcome<bool> {
-        let nodes = self.nodes.borrow();
-        for (at, node) in nodes.iter().enumerate().skip(1) {
-            let place = at as u64 + 10;
-            if node.parent != *directory || place <= cookie {
+        for (at, one) in self.names(|one| one.directory == *directory) {
+            let place = at as u64 + 11;
+            if place <= cookie {
                 continue;
             }
             let entry = Entry {
                 cookie: place,
-                name: node.name.as_bytes(),
-                details: self.details(&at, wanted),
+                name: &one.name,
+                details: self.details(&one.node, wanted),
             };
             if !add(&entry) {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    fn create(
+        &self,
+        directory: &usize,
+        name: &[u8],
+        new: New<'_>,
+        changes: &Changes,
+    ) -> Outcome<(usize, Bitmap)> {
+        if self.place(*directory, name).is_ok() {
+            return Err(Status::EXIST);
+        }
+        let made = match new {
+            New::Directory => node(Kind::Directory, b""),
+            New::Link(target) => node(Kind::Link, target),
+            New::Fifo => node(Kind::Fifo, b""),
+            _ => return Err(Status::PERM),
+        };
+        self.nodes.borrow_mut().push(made);
+        let node = self.nodes.borrow().len() - 1;
+        self.set(&node, None, changes)?;
+        self.name(*directory, name, node);
+        Ok((node, changes.bitmap()))
+    }
+
+    fn link(&self, file: &usize, directory: &usize, name: &[u8]) -> Outcome<()> {
+        if self.place(*directory, name).is_ok() {
+            return Err(Status::EXIST);
+        }
+        self.name(*directory, name, *file);
+        Ok(())
+    }
+
+    fn remove(&self, directory: &usize, name: &[u8]) -> Outcome<()> {
+        let node = self.look_up(directory, name)?;
+        if !self.names(|one| one.directory == node).is_empty() {
+            return Err(Status::NOTEMPTY);
+        }
+        let place = self.place(*directory, name)?;
+        self.names.borrow_mut()[place] = None;
+        self.nodes.borrow_mut()[*directory].change += 1;
+        Ok(())
+    }
+
+    fn rename(&self, from: (&usize, &[u8]), to: (&usize, &[u8])) -> Outcome<()> {
+        let node = self.look_up(from.0, from.1)?;
+        if self.place(*to.0, to.1).is_ok() {
+            self.remove(to.0, to.1)?;
+        }
+        self.name(*to.0, to.1, node);
+        let place = self.place(*from.0, from.1)?;
+        self.names.borrow_mut()[place] = None;
+        self.nodes.borrow_mut()[*from.0].change += 1;
+        Ok(())
+    }
+
+    fn set(&self, file: &usize, _open: Option<&Opened>, changes: &Changes) -> Outcome<()> {
+        let mut nodes = self.nodes.borrow_mut();
+        let node = &mut nodes[*file];
+        if let Some(size) = changes.size {
+            if size > 1 << 20 {
+                return Err(Status::FBIG);
+            }
+            node.data.resize(size as usize, 0);
+        }
+        node.mode = changes.mode.unwrap_or(node.mode);
+        node.owner = changes.owner.unwrap_or(node.owner);
+        node.change += 1;
+        Ok(())
     }
 
     fn takes(&self, _file: &usize, flavor: u32) -> bool {
