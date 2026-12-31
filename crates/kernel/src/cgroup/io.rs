@@ -36,7 +36,7 @@ fn disks() -> impl Iterator<Item = Arc<BlockDevice>> {
     devices.filter(|device| device.is_whole())
 }
 
-fn number(device: &BlockDevice) -> Disk {
+pub(super) fn number(device: &BlockDevice) -> Disk {
     (device.dev.major, device.dev.minor)
 }
 

@@ -1565,6 +1565,13 @@ pub fn device(dev: Dev) -> Option<Arc<BlockDevice>> {
     DEVICES.lock().get(&dev).map(|entry| entry.device.clone())
 }
 
+/// Has `look` see each disk, as a whole. All of them are locked meanwhile.
+pub(crate) fn for_each_disk(look: &mut dyn FnMut(&Arc<BlockDevice>)) {
+    let devices = DEVICES.lock();
+    let disks = devices.values().map(|entry| &entry.device);
+    disks.filter(|device| device.is_whole()).for_each(look);
+}
+
 /// The disk that `device` is a partition of, or is itself.
 pub(crate) fn whole_of(device: &BlockDevice) -> Option<Arc<BlockDevice>> {
     let is_it =
