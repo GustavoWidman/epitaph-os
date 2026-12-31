@@ -76,6 +76,8 @@ pub(super) const TESTS: &[Test] = &[
     ("control_registers", control_registers),
     #[cfg(target_arch = "x86_64")]
     ("refused_microcode", refused_microcode),
+    #[cfg(target_arch = "x86_64")]
+    ("temperature", crate::arch::x86_64::heat::asks_the_bridge),
     ("value_made_twice", value_made_twice),
     #[cfg(target_arch = "x86_64")]
     ("guarded_branches", guarded_branches),

@@ -110,10 +110,15 @@ fn is_disabled() -> bool {
     is_told || cpu::feature_ecx() & CPUID_HYPERVISOR != 0
 }
 
+/// What the register `msr` says, or 0 if the CPU does not have it.
+pub(super) fn try_read_msr(msr: u32) -> u64 {
+    // SAFETY: a read has no effect.
+    unsafe { x86_64_try_read_msr(msr) }
+}
+
 /// What this CPU runs, or 0 if it does not say, as under some hypervisors.
 pub(super) fn revision() -> u32 {
-    // SAFETY: a read has no effect.
-    let read = || unsafe { x86_64_try_read_msr(REVISION) };
+    let read = || try_read_msr(REVISION);
     match cpu::identity().vendor {
         Vendor::Intel => {
             // SAFETY: nothing but this looks at the register.
