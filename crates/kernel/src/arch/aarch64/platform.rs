@@ -100,6 +100,16 @@ impl Platform for Aarch64 {
         timer::arm(time::ticks_at(deadline));
     }
 
+    fn let_only_timer_in(deadline: Instant) {
+        gic::let_only_timer_in();
+        Self::arm_timer(deadline);
+    }
+
+    #[cfg(feature = "ktest")]
+    fn let_all_in() {
+        gic::let_all_in();
+    }
+
     fn rtc_unix_seconds() -> Option<u64> {
         timer::rtc_unix_seconds()
     }

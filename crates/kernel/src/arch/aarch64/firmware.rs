@@ -1,11 +1,15 @@
 //! One call to a runtime service, which takes its arguments as any function
 //! does.
 
-use core::{arch::asm, sync::atomic::AtomicU64};
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::uaccess::KernelFrame;
 
-/// The stack pointer to go back to when the service is done or has failed.
+/// The stack pointer to go back to when the service is done or has failed, or
+/// 0 while none runs.
 #[unsafe(no_mangle)]
 static AARCH64_FIRMWARE_STACK: AtomicU64 = AtomicU64::new(0);
 
@@ -35,9 +39,10 @@ aarch64_firmware_call:
 // Where a service that raised an exception ends too, with a status in x0.
     .global aarch64_firmware_return
 aarch64_firmware_return:
-    adrp x8, AARCH64_FIRMWARE_STACK
-    ldr x8, [x8, :lo12:AARCH64_FIRMWARE_STACK]
+    adrp x9, AARCH64_FIRMWARE_STACK
+    ldr x8, [x9, :lo12:AARCH64_FIRMWARE_STACK]
     mov sp, x8
+    str xzr, [x9, :lo12:AARCH64_FIRMWARE_STACK]
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
@@ -74,8 +79,13 @@ pub(crate) unsafe fn call(service: u64, arguments: &[u64; 5]) -> u64 {
     }
 }
 
-/// Has the call that raised the exception in `frame` return `status`. The
-/// stack pointer comes back once it does.
+/// Whether a service runs that [`end_call`] can end.
+pub(super) fn is_called() -> bool {
+    AARCH64_FIRMWARE_STACK.load(Ordering::Relaxed) != 0
+}
+
+/// Has the call return `status` that raised the exception in `frame` or that
+/// its interrupt came in. The stack pointer comes back once it does.
 pub(super) fn end_call(frame: &mut KernelFrame, status: u64) {
     frame.x[0] = status;
     frame.elr = aarch64_firmware_return as *const () as u64;

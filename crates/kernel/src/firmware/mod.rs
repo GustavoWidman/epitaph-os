@@ -7,6 +7,7 @@
 //! and the address space is made with the first call.
 
 mod call;
+pub mod crash;
 
 use alloc::{format, string::String, vec::Vec};
 
@@ -18,9 +19,9 @@ use efi::{
 use epitaph_boot::{memory_type_is_ram, BootInfo, EfiMemoryDescriptor};
 use spin::Once;
 
-pub(crate) use self::call::fault;
 #[cfg(feature = "ktest")]
 pub(crate) use self::call::mend;
+pub(crate) use self::call::{fault, makes_last_calls, overdue};
 use crate::{
     cmdline, log,
     mm::{self, PhysAddr},
@@ -161,6 +162,23 @@ unsafe fn ask(
         Status::SUCCESS => Ok(()),
         status => Err(status),
     }
+}
+
+/// Has the firmware run what is at `address` as the last call of a machine
+/// that stops, for a test. It has `patience` to return.
+#[cfg(feature = "ktest")]
+pub(crate) fn run_last(address: u64, patience: core::time::Duration) -> Status {
+    use crate::arch::{Arch, Cpu, CurrentArch};
+
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    let mut status = Status::SUCCESS;
+    call::until(crate::time::now() + patience, || {
+        // SAFETY: nothing is there that takes arguments, and no program runs
+        // beside the tests.
+        status = unsafe { call::make_last(address, [0; 5]) };
+    });
+    CurrentArch::cpu().restore_interrupts(enabled);
+    status
 }
 
 /// Has the firmware run what is at `address`, for a test.
@@ -322,7 +340,7 @@ fn get_variable(variable: &Variable, data: &mut [u8]) -> (u32, usize, Result<(),
 /// variable.
 pub fn set_variable(variable: &Variable, attributes: u32, data: &[u8]) -> Result<(), Status> {
     // SAFETY: a name with its end, a GUID, and as many bytes as it says.
-    unsafe {
+    let result = unsafe {
         ask(
             Supported::SET_VARIABLE,
             |services| services.set_variable,
@@ -337,7 +355,9 @@ pub fn set_variable(variable: &Variable, attributes: u32, data: &[u8]) -> Result
                 },
             ],
         )
-    }
+    };
+    crash::measure();
+    result
 }
 
 /// [`set_variable`], if the firmware has enough room left after that.

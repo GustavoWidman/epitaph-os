@@ -1,14 +1,24 @@
 //! Calls to the firmware's runtime services, which `xtask` always has.
 
+use core::time::Duration;
+
 use efi::{variable::Variable, Guid, Status};
 
 use super::{check, Test, TestResult};
 use crate::{
-    firmware::{self, mend, run},
-    time,
+    arch::{Arch, Cpu, CurrentArch},
+    console,
+    firmware::{self, crash, mend, run, run_last},
+    log, sched, time,
 };
 
-pub(super) const TESTS: &[Test] = &[("clock", clock), ("variables", variables), ("fault", fault)];
+pub(super) const TESTS: &[Test] = &[
+    ("clock", clock),
+    ("variables", variables),
+    ("fault", fault),
+    ("hang", hang),
+    ("last_lines", last_lines),
+];
 
 /// The firmware's clock agrees with the one that the kernel read at boot.
 fn clock() -> TestResult {
@@ -50,4 +60,58 @@ fn fault() -> TestResult {
         "a service called after a failure",
     )?;
     check(firmware::time().is_ok(), "no calls after a repair")
+}
+
+/// A service that never returns ends at the deadline of the last calls, with
+/// none after it. Interrupts come again afterwards.
+fn hang() -> TestResult {
+    extern "C" fn hangs() {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    const PATIENCE: Duration = Duration::from_millis(50);
+    // The report goes past what still waits for the port.
+    while console::port::is_sending() {
+        sched::sleep(Duration::from_millis(1));
+    }
+    let start = time::now();
+    let result = run_last(hangs as *const () as u64, PATIENCE);
+    let took = time::now().saturating_duration_since(start);
+    let next = run_last(hangs as *const () as u64, PATIENCE);
+    mend();
+    check(result == Status::ABORTED, "a hang without an error")?;
+    check(took >= PATIENCE, "a service had less than its time")?;
+    check(next == Status::ABORTED, "a service called after a hang")?;
+    check(firmware::time().is_ok(), "no calls after a repair")?;
+    sched::sleep(Duration::from_millis(1));
+    Ok(())
+}
+
+/// What a kernel that fails leaves is there for the next one, newest first,
+/// until somebody removes it.
+fn last_lines() -> TestResult {
+    crash::wait_until_ready();
+    let before = crash::left().len();
+    for number in 0..100 {
+        log!(Debug, "ktest: line {number} before a failure");
+    }
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    let kept = crash::keep_within(Duration::from_secs(60));
+    CurrentArch::cpu().restore_interrupts(enabled);
+    check(kept == Ok(()), "the firmware keeps no lines")?;
+    let mut left = crash::left();
+    left.sort_unstable_by_key(|it| it.record.id());
+    let newest = left.first().ok_or("no records")?;
+    let text = newest.read().map_err(|_| "a record without text")?;
+    let text = text.map_err(|_| "a record that is compressed")?;
+    let text = core::str::from_utf8(&text).map_err(|_| "a record of other bytes")?;
+    let is_right = text.starts_with("Panic#1 Part1\n<")
+        && text.ends_with("] ktest: line 99 before a failure\n");
+    check(is_right, "other lines than the last")?;
+    check(left.len() == before + 8, "another number of parts")?;
+    for record in &left {
+        record.remove().map_err(|_| "a record that stays")?;
+    }
+    check(crash::left().is_empty(), "a record after its removal")
 }

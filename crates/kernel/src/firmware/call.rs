@@ -1,7 +1,10 @@
 //! The thread that makes the calls, and how one ends that fails.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use efi::{
     memory::{rights, Attributes},
@@ -16,8 +19,8 @@ use spin::Once;
 
 use super::{Firmware, FIRMWARE};
 use crate::{
-    arch::{firmware as arch, Arch, Cpu, CurrentArch, User},
-    calls, irq, log,
+    arch::{firmware as arch, Arch, Cpu, CurrentArch, Platform, User},
+    calls, console, irq, log,
     mm::{
         paging::{self, MapError, PageFlags},
         tlb::{self, Root},
@@ -25,6 +28,7 @@ use crate::{
     },
     percpu, sched,
     sync::{IrqSpinLock, Mutex},
+    time::{self, Instant},
 };
 
 struct Request {
@@ -52,6 +56,11 @@ static CALLING: AtomicUsize = AtomicUsize::new(0);
 /// Whether a service raised an exception. Nobody knows what it left undone,
 /// so there is no other call.
 static IS_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// The CPU that is in [`until`], plus one, or 0, and the nanoseconds of the
+/// monotonic clock at which its calls end.
+static LAST: AtomicUsize = AtomicUsize::new(0);
+static DEADLINE: AtomicU64 = AtomicU64::new(0);
 
 /// Has the thread call `service`, and sleeps until that is done.
 ///
@@ -125,6 +134,60 @@ pub(super) unsafe fn make_last(service: u64, arguments: [u64; 5]) -> Status {
     Status(status)
 }
 
+/// Whether [`make_last`] would call a service without a need for memory.
+pub(super) fn is_ready() -> bool {
+    let is_free = CALLING.load(Ordering::Acquire) == 0;
+    ROOT.is_completed() && is_free && !IS_BROKEN.load(Ordering::Relaxed)
+}
+
+/// Runs `calls` on a machine that is about to stop. A service that they call
+/// with [`make_last`] and that still runs at `deadline` ends as if it had
+/// failed, and the later ones do nothing. A firmware that masks interrupts
+/// before it hangs is not to be helped.
+///
+/// Interrupts are masked before and after that. Between, only the timer's is
+/// served, and it does nothing else.
+pub(super) fn until(deadline: Instant, calls: impl FnOnce()) {
+    DEADLINE.store(deadline.as_nanos(), Ordering::Relaxed);
+    LAST.store(percpu::this().id + 1, Ordering::Relaxed);
+    CurrentArch::let_only_timer_in(deadline);
+    CurrentArch::cpu().enable_interrupts();
+    calls();
+    CurrentArch::cpu().disable_interrupts();
+    #[cfg(feature = "ktest")]
+    {
+        LAST.store(0, Ordering::Relaxed);
+        CurrentArch::let_all_in();
+        // What came meanwhile was not served.
+        CurrentArch::send_kick(percpu::this().hardware_id);
+        sched::rearm_timers();
+    }
+}
+
+/// Whether this CPU is in [`until`], and its interrupts are for [`overdue`].
+#[inline]
+pub(crate) fn makes_last_calls() -> bool {
+    LAST.load(Ordering::Relaxed) == percpu::this().id + 1
+}
+
+/// What the service returns that the timer interrupted, if its time is up.
+/// `is_called` says whether one runs: the time may be up between two of them,
+/// and then the timer comes again soon.
+pub(crate) fn overdue(is_called: bool) -> Option<u64> {
+    const SOON: Duration = Duration::from_millis(1);
+    let deadline = Instant::from_nanos(DEADLINE.load(Ordering::Relaxed));
+    let now = time::now();
+    if now < deadline || !is_called {
+        CurrentArch::arm_timer(deadline.max(now + SOON));
+        return None;
+    }
+    IS_BROKEN.store(true, Ordering::Relaxed);
+    console::print_unlocked(format_args!(
+        "efi: a runtime service hangs, so none is called again\n"
+    ));
+    Some(Status::ABORTED.0)
+}
+
 /// Whether no service runs, so that this CPU may call one.
 fn take_turn() -> bool {
     let caller = percpu::this().id + 1;
@@ -171,10 +234,14 @@ pub(crate) fn fault(address: u64, what: &dyn core::fmt::Display) -> Option<u64> 
         return None;
     }
     IS_BROKEN.store(true, Ordering::Relaxed);
-    log!(
-        Error,
+    let report = format_args!(
         "efi: a runtime service failed at {address:#x}, so none is called again: {what}"
     );
+    match makes_last_calls() {
+        // A CPU that stopped may have the console.
+        true => console::print_unlocked(format_args!("{report}\n")),
+        false => log!(Error, "{report}"),
+    }
     Some(Status::ABORTED.0)
 }
 

@@ -12,7 +12,7 @@ use core::{
 
 use crate::{
     arch::{kexec, Arch, Cpu, CurrentArch},
-    cmdline, console, display, log, percpu, power, smp, time, trial,
+    cmdline, console, display, firmware, log, percpu, power, smp, time, trial,
 };
 
 /// Seconds until the machine resets: never if 0, at once if below.
@@ -176,14 +176,16 @@ fn stop() -> ! {
     }
 }
 
-/// What comes after the report of a failure: the machine stands still or
-/// resets. With its devices stopped for the next kernel it resets at once.
+/// What comes after the report of a failure: the firmware gets the last lines
+/// for the next kernel, and then the machine stands still or resets. With its
+/// devices stopped for a hot restart it resets at once.
 pub(crate) fn end() -> ! {
     if !has_notes() {
         power::reset()
     }
     console::finish_report();
     display::show_log();
+    firmware::crash::keep();
     let seconds = reset_after();
     if seconds == 0 {
         CurrentArch::cpu().halt()

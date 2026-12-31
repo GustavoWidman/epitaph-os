@@ -26,7 +26,7 @@ use core::{
 };
 
 use crate::{
-    cmdline, console, fatal, percpu, power,
+    cmdline, console, fatal, firmware, percpu, power,
     sched::timer::{self, Expiry, TimerKey},
     time::{self, Instant},
 };
@@ -179,8 +179,12 @@ pub(crate) fn look() {
 #[cold]
 fn end(reason: &str) {
     fatal::stop_others();
-    let _console = console::hold();
-    console::print_unlocked(format_args!("Epitaph resets, as {reason}\n"));
+    {
+        let _console = console::hold();
+        console::print_unlocked(format_args!("Epitaph resets, as {reason}\n"));
+    }
+    console::finish_report();
+    firmware::crash::keep();
     power::reset()
 }
 

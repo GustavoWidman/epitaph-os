@@ -14,7 +14,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
-use super::{gicv2m, its, timer, uaccess::KernelFrame};
+use super::{firmware, gicv2m, its, timer, uaccess::KernelFrame};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     irq::{self, LineHandler, SLOTS},
@@ -28,6 +28,8 @@ use crate::{
 pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
 const KICK_INTID: u32 = 0;
 const PRIORITY: u8 = 0xa0;
+/// More urgent than all others.
+const URGENT: u8 = 0x80;
 /// INTIDs 1020 to 1023 are special: no interrupt to handle.
 const SPECIAL_INTIDS: Range<u32> = 1020..1024;
 
@@ -65,6 +67,7 @@ const GICR_IGROUPR0: usize = GICR_FRAME + 0x0080;
 const GICR_ISENABLER0: usize = GICR_FRAME + 0x0100;
 const GICR_ICENABLER0: usize = GICR_FRAME + 0x0180;
 const GICR_ICPENDR0: usize = GICR_FRAME + 0x0280;
+const GICR_ISACTIVER0: usize = GICR_FRAME + 0x0300;
 const GICR_ICACTIVER0: usize = GICR_FRAME + 0x0380;
 pub(super) const GICR_CTLR: usize = 0x0000;
 pub(super) const GICR_CTLR_RWP: u32 = 1 << 3;
@@ -78,6 +81,10 @@ static CONSOLE_INTID: AtomicU32 = AtomicU32::new(0);
 static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, u64, usize)>> = IrqSpinLock::new(Vec::new());
 /// Where each CPU's own is mapped.
 static FRAMES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+/// The interrupt that a CPU took and leaves after [`let_only_timer_in`], or
+/// [`NO_INTID`].
+static LEFT: AtomicU32 = AtomicU32::new(NO_INTID);
+const NO_INTID: u32 = 1023;
 
 pub(super) fn init(madt: &Madt) {
     let gicd = map_mmio(
@@ -362,7 +369,14 @@ fn write8(address: usize, value: u8) {
 
 /// An interrupt of the kernel, whose frame pointer was `frame_pointer`.
 #[unsafe(no_mangle)]
-extern "C" fn aarch64_irq_entry(frame: &KernelFrame, frame_pointer: u64) {
+extern "C" fn aarch64_irq_entry(frame: &mut KernelFrame, frame_pointer: u64) {
+    if crate::firmware::makes_last_calls() {
+        take_last();
+        if let Some(status) = crate::firmware::overdue(firmware::is_called()) {
+            firmware::end_call(frame, status);
+        }
+        return;
+    }
     let from = Interrupted::Kernel {
         pc: frame.elr,
         link: Some(frame.lr),
@@ -374,14 +388,23 @@ extern "C" fn aarch64_irq_entry(frame: &KernelFrame, frame_pointer: u64) {
 /// Acknowledges, handles and ends one pending interrupt. `user` says
 /// whether it came in user mode.
 pub(super) fn handle_irq(user: bool) {
+    if let Some(intid) = acknowledge() {
+        serve(intid, user);
+    }
+}
+
+/// Takes a pending interrupt, if there is one.
+fn acknowledge() -> Option<u32> {
     let intid: u64;
     unsafe {
         asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nomem, nostack, preserves_flags))
     };
     let intid = (intid & 0xff_ffff) as u32;
-    if SPECIAL_INTIDS.contains(&intid) {
-        return;
-    }
+    (!SPECIAL_INTIDS.contains(&intid)).then_some(intid)
+}
+
+/// Handles and ends an interrupt that was taken.
+fn serve(intid: u32, user: bool) {
     match intid {
         VIRTUAL_TIMER_INTID => {
             timer::disarm();
@@ -412,6 +435,46 @@ pub(super) fn handle_irq(user: bool) {
         }
     }
     end(intid);
+}
+
+/// Makes the timer's interrupt more urgent than the others, of which this CPU
+/// then takes no more than one and leaves it at that. If it is the timer's that
+/// this CPU serves, that ends, as it would not come again before.
+pub(super) fn let_only_timer_in() {
+    let gicr = FRAMES[percpu::this().id].load(Ordering::Relaxed);
+    if read32(gicr + GICR_ISACTIVER0) & 1 << VIRTUAL_TIMER_INTID != 0 {
+        end(VIRTUAL_TIMER_INTID);
+    }
+    write8(
+        gicr + GICR_IPRIORITYR + VIRTUAL_TIMER_INTID as usize,
+        URGENT,
+    );
+}
+
+/// Takes an interrupt that came after [`let_only_timer_in`]. One that is not
+/// the timer's stays unserved, which keeps the others away.
+fn take_last() {
+    match acknowledge() {
+        Some(VIRTUAL_TIMER_INTID) => {
+            timer::disarm();
+            end(VIRTUAL_TIMER_INTID);
+        }
+        Some(intid) => LEFT.store(intid, Ordering::Relaxed),
+        None => {}
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub(super) fn let_all_in() {
+    let gicr = FRAMES[percpu::this().id].load(Ordering::Relaxed);
+    write8(
+        gicr + GICR_IPRIORITYR + VIRTUAL_TIMER_INTID as usize,
+        PRIORITY,
+    );
+    let left = LEFT.swap(NO_INTID, Ordering::Relaxed);
+    if left != NO_INTID {
+        serve(left, false);
+    }
 }
 
 fn end(intid: u32) {

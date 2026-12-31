@@ -96,6 +96,17 @@ pub trait Platform {
     /// it has passed.
     fn arm_timer(deadline: Instant);
 
+    /// Arms the timer for `deadline` on a CPU that is to take no interrupt but
+    /// the timer's from here on, even while it serves one, be it the timer's.
+    /// Interrupts are masked until this is done. Each that comes then is for
+    /// [`overdue`](crate::firmware::overdue).
+    fn let_only_timer_in(deadline: Instant);
+
+    /// Undoes [`Platform::let_only_timer_in`], for a test that goes on. Those
+    /// that had to wait come now.
+    #[cfg(feature = "ktest")]
+    fn let_all_in();
+
     /// The wall clock, read from the real-time clock. `None` on a machine
     /// without one that the kernel is to read itself.
     fn rtc_unix_seconds() -> Option<u64>;
