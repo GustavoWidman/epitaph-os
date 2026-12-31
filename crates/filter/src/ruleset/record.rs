@@ -424,7 +424,7 @@ impl<'a> Reader<'a> {
             name: [0; 16],
         };
         let mut batch = Batch::new(&Ruleset::default(), &nobody, host, limits, false);
-        batch.limits.memory = usize::MAX;
+        batch.limits = Limits::NONE;
         Box::new(Reader {
             batch,
             generation: None,

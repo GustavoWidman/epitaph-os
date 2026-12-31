@@ -459,7 +459,10 @@ fn a_packet_is_dropped_when_its_address_finds_no_memory() {
         ..RECENT
     };
     let mut world = World::new();
-    world.limits = Limits { memory: 700 << 10 };
+    world.limits = Limits {
+        memory: 700 << 10,
+        ..common::LIMITS
+    };
     let passes = [REMEMBER, many].map(|recent| Recent {
         inverted: !recent.inverted,
         ..recent

@@ -123,7 +123,10 @@ fn measure<T>(what: &str, work: impl FnOnce() -> T) -> T {
 
 fn world() -> World {
     let mut world = World::new();
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     world
 }
 
@@ -268,7 +271,10 @@ fn measure_set(what: &str, flags: u32, fields: usize) {
         }
     });
     world.load(&batch.end());
-    world.limits = Limits { memory: 1 << 30 };
+    world.limits = Limits {
+        memory: 1 << 30,
+        ..common::LIMITS
+    };
     let batch = elements(NEW_ELEMENTS, flags, fields, 0..COUNT);
     run(&format!("new {what}"), &mut world, &batch);
     let batch = elements(NEW_ELEMENTS, flags, fields, COUNT..COUNT + 2);
