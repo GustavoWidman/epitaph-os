@@ -20,6 +20,7 @@ use crate::{
         },
         VirtAddr, PAGE_SIZE,
     },
+    netdev::packet,
     process::{self, current, may_lock_more, translation::within_reach, with_mm, Mm},
     uring,
 };
@@ -212,7 +213,10 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     {
         return Err(Errno::EACCES);
     }
-    let object = uring::map(&file, offset)?;
+    let object = match uring::map(&file, offset)? {
+        None => packet::map(&file, offset, len)?,
+        object => object,
+    };
     #[cfg(all(feature = "kcov", target_arch = "x86_64"))]
     let object = match object {
         None => crate::kcov::map(&file, offset)?,

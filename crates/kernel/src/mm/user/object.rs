@@ -12,11 +12,13 @@ use super::{arrive::KeptPages, Fault};
 use crate::{
     cgroup::memory::{self, Charge, Kind},
     mm::{
+        asked,
         frame::{self, Purpose},
         PhysAddr, PAGE_SIZE,
     },
     native::pool::Pool,
     process::work::DropInTask,
+    sched::reschedule_if_needed,
     sync::IrqSpinLock,
 };
 
@@ -401,6 +403,28 @@ impl KernelPages {
             pages.frames.push(frame);
         }
         Some(pages)
+    }
+
+    /// [`KernelPages::new_ring`] for as many pages as a program likes. It leaves
+    /// others what the memory of a program does, and stops once the group of the
+    /// caller, who holds nothing, has no more.
+    pub fn asked_ring(count: usize) -> Result<KernelPages, Errno> {
+        /// How many pages come between two looks at the limits.
+        const SOME: usize = 256;
+        if count as u64 > memory::available() {
+            return Err(Errno::ENOMEM);
+        }
+        let mut pages = KernelPages::arrived_ring(asked::room(count)?);
+        while pages.frames.len() < count {
+            for _ in 0..SOME.min(count - pages.frames.len()) {
+                let frame = frame::alloc_zeroed_frame(Purpose::Program).ok_or(Errno::ENOMEM)?;
+                memory::charge_block(frame, Kind::Buffer, 1);
+                pages.frames.push(frame);
+            }
+            memory::settle(memory::Holds::Nothing)?;
+            reschedule_if_needed();
+        }
+        Ok(pages)
     }
 
     /// The ring that has these `frames`, with a reference to each.

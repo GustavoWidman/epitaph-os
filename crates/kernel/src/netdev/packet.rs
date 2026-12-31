@@ -11,9 +11,13 @@
 //! receive buffer of the card, and is charged to `SO_RCVBUF` with what it
 //! costs besides: a flood fills the queue and then counts as dropped.
 //!
+//! With a [`Ring`] the frame is copied into that instead, under the socket's
+//! lock, and nothing is allocated for it.
+//!
 //! Lock order: the configuration's writer, the hooks' writer, a socket.
 
 pub mod record;
+pub mod ring;
 
 use alloc::{
     collections::{LinkedList, VecDeque},
@@ -42,6 +46,7 @@ use net::{
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
+use self::ring::{Arrival, Layout, Ring, Version};
 use super::{
     config::{Change, Config, Link, Membership},
     ethernet as link_layer, ioctl,
@@ -52,14 +57,15 @@ use super::{
 use crate::{
     fs::nameless::socket_inode,
     inet::filter::{Filter, Seen},
-    mm::asked,
+    mm::{asked, user::KernelPages, PAGE_SIZE},
     namespace::{Net, NetNs},
     poll::Head,
-    process::cred,
+    process::{cred, work::DropInTask},
     procfs::Piece,
+    sched::timer::{self, Expiry, TimerKey},
     stamp::{self, Last},
     sync::{IrqSpinLock, Mutex, Published},
-    uaccess,
+    time, uaccess,
 };
 
 /// `ETH_P_ALL`: frames of every protocol, sent ones too.
@@ -80,11 +86,14 @@ const VLAN_TAG: usize = 4;
 pub const SOL_PACKET: u32 = 263;
 const PACKET_ADD_MEMBERSHIP: u32 = 1;
 const PACKET_DROP_MEMBERSHIP: u32 = 2;
+const PACKET_RX_RING: u32 = 5;
 const PACKET_STATISTICS: u32 = 6;
 const PACKET_AUXDATA: u32 = 8;
 const PACKET_VERSION: u32 = 10;
 pub const PACKET_HDRLEN: u32 = 11;
+const PACKET_RESERVE: u32 = 12;
 const PACKET_VNET_HDR: u32 = 15;
+const PACKET_TIMESTAMP: u32 = 17;
 const PACKET_FANOUT: u32 = 18;
 const PACKET_ROLLOVER_STATS: u32 = 21;
 const PACKET_IGNORE_OUTGOING: u32 = 23;
@@ -108,6 +117,8 @@ const STATUS_CSUM_NOT_READY: u32 = 1 << 3;
 const STATUS_CSUM_VALID: u32 = 1 << 7;
 /// The tag and its protocol are there.
 const STATUS_VLAN_VALID: u32 = 1 << 4 | 1 << 6;
+/// The time is the software's, for who asked for that.
+const STATUS_TIME_SOFTWARE: u32 = 1 << 29;
 
 /// Where a socket is bound and what it takes there.
 #[derive(Clone)]
@@ -263,7 +274,15 @@ fn deliver(
         if keep == 0 {
             continue;
         }
-        socket.queue(|at, want_vnet| {
+        let arrival = Arrival {
+            data: seen.view.slice(0..keep),
+            length: seen.view.len(),
+            link: offset,
+            from: address(protocol, Some(interface), direction as u8, header.src),
+            checksum: checksum_status(interface, packet, direction),
+            tag: header.tag,
+        };
+        socket.queue(&arrival, |at, want_vnet| {
             // Describing offload can change the partial checksum in the
             // packet. Only the copy for this reader may change.
             let (vnet, data) = if want_vnet {
@@ -271,17 +290,17 @@ fn deliver(
                 let header = vnet::Header::describe(offset, &mut copy).unwrap_or_default();
                 (header, View::new(&link_header[..offset], &copy).copy(keep))
             } else {
-                (vnet::Header::default(), seen.view.copy(keep))
+                (vnet::Header::default(), arrival.data.copy(keep))
             };
             Frame {
                 at,
                 vnet,
                 data,
-                length: seen.view.len(),
-                from: address(protocol, Some(interface), direction as u8, header.src),
-                checksum: checksum_status(interface, packet, direction),
+                length: arrival.length,
+                from: arrival.from,
+                checksum: arrival.checksum,
                 network_offset: offset as u16,
-                tag: header.tag,
+                tag: arrival.tag,
                 mark,
                 priority: packet.transmit.priority,
                 lost: 0,
@@ -412,13 +431,47 @@ struct State {
     /// The frames dropped since the socket is there.
     lost: u32,
     auxdata: bool,
-    /// `PACKET_VERSION`, the layout of the statistics.
-    version: i32,
+    /// `PACKET_VERSION`, the layout of the statistics and of a ring.
+    version: Version,
+    /// `PACKET_RESERVE` and `PACKET_TIMESTAMP`, for a ring.
+    reserve: u32,
+    times: u32,
+    /// Where the frames go instead of `frames`.
+    ring: Option<Ring>,
+    /// How often that had no block for the kernel, since last read.
+    freezes: u32,
     /// `PACKET_VNET_HDR_SZ`: the length of the virtio header before each
     /// frame, zero for none.
     vnet: usize,
     settings: Settings,
     error: Option<Errno>,
+}
+
+impl State {
+    /// Counts a frame that there was no room for.
+    fn lose(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+        self.lost = self.lost.wrapping_add(1);
+    }
+
+    /// Puts `frame` in the ring, if there is one. True if the program has
+    /// something new to read there.
+    fn fill(&mut self, frame: &Arrival, arm: impl Fn(time::Instant) -> TimerKey) -> bool {
+        let Some(ring) = &mut self.ring else {
+            return false;
+        };
+        let status = match stamp::is_of_software(self.times) {
+            true => STATUS_TIME_SOFTWARE,
+            false => 0,
+        };
+        let outcome = ring.put(frame, time::realtime(), status, self.dropped > 0, arm);
+        self.freezes = self.freezes.saturating_add(outcome.is_frozen.into());
+        match outcome.is_kept {
+            true => self.queued = self.queued.saturating_add(1),
+            false => self.lose(),
+        }
+        outcome.is_ready
+    }
 }
 
 pub struct PacketSocket {
@@ -448,6 +501,11 @@ pub struct Shown {
     /// `SO_RCVBUF` and `SO_SNDBUF`.
     pub buffers: (usize, usize),
     pub drops: u32,
+    /// `PACKET_VERSION`, `PACKET_RESERVE` and `PACKET_TIMESTAMP`.
+    pub version: Version,
+    pub reserve: u32,
+    pub times: u32,
+    pub ring: Option<Layout>,
 }
 
 /// Goes through the packet sockets of `net`, from that with the inode number
@@ -471,6 +529,10 @@ pub fn visit(net: &Net, next: &mut u64, mut visit: impl FnMut(Shown) -> bool) ->
             queued: state.bytes,
             buffers: (state.settings.receive_buffer, state.settings.send_buffer),
             drops: state.lost,
+            version: state.version,
+            reserve: state.reserve,
+            times: state.times,
+            ring: state.ring.as_ref().map(|ring| *ring.layout()),
         };
         drop(state);
         if !visit(shown) {
@@ -592,14 +654,30 @@ impl PacketSocket {
         for (member, _) in core::mem::take(&mut *self.members.lock()) {
             let _ = member.ask(&self.net, false);
         }
+        // Freed without the lock.
+        let ring = self.state.lock().ring.take();
+        drop(ring);
     }
 
-    fn queue(&self, frame: impl FnOnce(Option<Duration>, bool) -> Frame) {
+    /// Takes what came: `arrival` into the ring, or what `frame` makes of it
+    /// into the queue.
+    fn queue(
+        self: &Arc<Self>,
+        arrival: &Arrival,
+        frame: impl FnOnce(Option<Duration>, bool) -> Frame,
+    ) {
         let (at, vnet, lost) = {
             let mut state = self.state.lock();
+            if state.ring.is_some() {
+                let is_ready = state.fill(arrival, |due| timer::arm(due, self.clone()));
+                drop(state);
+                if is_ready {
+                    self.head.notify(READABLE);
+                }
+                return;
+            }
             if state.bytes >= state.settings.receive_buffer {
-                state.dropped = state.dropped.saturating_add(1);
-                state.lost = state.lost.wrapping_add(1);
+                state.lose();
                 return;
             }
             let tells = state.settings.extra.is_on(SocketOption::SO_RXQ_OVFL);
@@ -619,6 +697,66 @@ impl PacketSocket {
             state.frames.push_back(frame);
         }
         self.head.notify(READABLE);
+    }
+
+    /// `PACKET_RX_RING`: gives the socket the ring of the `request`, or takes
+    /// away what it has. A ring that is mapped stays.
+    fn set_ring(&self, request: &[u8]) -> Result<(), Errno> {
+        let layout = {
+            let state = self.state.lock();
+            if state.vnet > 0 {
+                return Err(Errno::EINVAL);
+            }
+            let layout = Layout::parse(state.version, state.reserve, request);
+            match &state.ring {
+                Some(ring) if ring.area().is_mapped() => return Err(Errno::EBUSY),
+                Some(_) if !matches!(layout, Ok(Layout { blocks: 0, .. })) => {
+                    return Err(Errno::EBUSY);
+                }
+                _ => layout?,
+            }
+        };
+        let mut ring = match layout.blocks {
+            0 => None,
+            _ => Some(Ring::new(layout)?),
+        };
+        let mut frames = VecDeque::new();
+        {
+            let mut state = self.state.lock();
+            let is_mapped = state
+                .ring
+                .as_ref()
+                .is_some_and(|own| own.area().is_mapped());
+            if is_mapped || (ring.is_some() && state.ring.is_some()) {
+                return Err(Errno::EBUSY);
+            }
+            if let Some(ring) = &mut ring {
+                // Another thread may have changed what the layout is made
+                // after, but not how much memory the request asks for.
+                if state.vnet > 0 {
+                    return Err(Errno::EINVAL);
+                }
+                ring.lay_out(Layout::parse(state.version, state.reserve, request)?);
+            }
+            if ring.is_some() {
+                core::mem::swap(&mut state.frames, &mut frames);
+                state.bytes = 0;
+            }
+            core::mem::swap(&mut state.ring, &mut ring);
+        }
+        // What the socket had is freed here, without the lock.
+        Ok(())
+    }
+
+    /// Runs `change` on what a ring is made after, which stays as it is while
+    /// there is one.
+    fn before_ring(&self, change: impl FnOnce(&mut State)) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if state.ring.is_some() {
+            return Err(Errno::EBUSY);
+        }
+        change(&mut state);
+        Ok(())
     }
 
     fn fail(&self, error: Errno) {
@@ -685,6 +823,38 @@ impl PacketSocket {
         }
         Ok(())
     }
+}
+
+/// The timer of an open block of its ring.
+impl Expiry for PacketSocket {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        // Nothing of a socket that closes meanwhile goes in an interrupt.
+        let own = DropInTask::from(self);
+        let is_ready = {
+            let state = &mut *own.state.lock();
+            let is_losing = state.dropped > 0;
+            let ring = state.ring.as_mut();
+            ring.is_some_and(|ring| ring.expire(key, is_losing))
+        };
+        if is_ready {
+            own.head.notify(READABLE);
+        }
+    }
+}
+
+/// The ring of the socket that `file` is, for a mapping of `len` bytes at
+/// `offset`, which has to be all of it; `None` if it is no packet socket.
+pub fn map(file: &OpenFile, offset: u64, len: usize) -> Result<Option<Arc<KernelPages>>, Errno> {
+    let Some(socket) = file.ops_as::<PacketSocket>() else {
+        return Ok(None);
+    };
+    let state = socket.state.lock();
+    let ring = state.ring.as_ref().ok_or(Errno::EINVAL)?;
+    let pages = ring.area().pages();
+    if offset != 0 || len.div_ceil(PAGE_SIZE) != pages.len() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(pages.clone()))
 }
 
 /// Takes sockets off a link that went down, which tells them, and puts them
@@ -1032,12 +1202,18 @@ impl LinkSocket for PacketSocket {
                 let dropped = core::mem::take(&mut state.dropped);
                 let seen = core::mem::take(&mut state.queued).saturating_add(dropped);
                 let mut data = [seen.to_ne_bytes(), dropped.to_ne_bytes()].concat();
-                if state.version == 2 {
-                    data.extend(0u32.to_ne_bytes());
+                if state.version == Version::Three {
+                    let freezes = core::mem::take(&mut state.freezes);
+                    data.extend(freezes.to_ne_bytes());
                 }
                 data
             }
-            PACKET_VERSION => self.state.lock().version.to_ne_bytes().to_vec(),
+            PACKET_VERSION => {
+                let version = self.state.lock().version;
+                version.number().to_ne_bytes().to_vec()
+            }
+            PACKET_RESERVE => self.state.lock().reserve.to_ne_bytes().to_vec(),
+            PACKET_TIMESTAMP => self.state.lock().times.to_ne_bytes().to_vec(),
             PACKET_VNET_HDR => i32::from(self.state.lock().vnet != 0)
                 .to_ne_bytes()
                 .to_vec(),
@@ -1064,19 +1240,25 @@ impl LinkSocket for PacketSocket {
             PACKET_ADD_MEMBERSHIP => self.membership(value, true),
             PACKET_DROP_MEMBERSHIP => self.membership(value, false),
             PACKET_VERSION => {
-                let version = socket::read_int(value)?;
-                if value.len() != 4 || !(0..=2).contains(&version) {
-                    return Err(Errno::EINVAL);
-                }
-                self.state.lock().version = version;
+                let version = Version::of(whole_int(value)?).ok_or(Errno::EINVAL)?;
+                self.before_ring(|state| state.version = version)
+            }
+            PACKET_RESERVE => {
+                let reserve = u32::try_from(whole_int(value)?).map_err(|_| Errno::EINVAL)?;
+                self.before_ring(|state| state.reserve = reserve)
+            }
+            PACKET_TIMESTAMP => {
+                let times = whole_int(value)? as u32;
+                self.state.lock().times = times;
                 Ok(())
             }
+            PACKET_RX_RING => self.set_ring(value),
             PACKET_VNET_HDR | PACKET_VNET_HDR_SZ => {
                 if !self.raw {
                     return Err(Errno::EINVAL);
                 }
                 let size = socket::read_int(value)?;
-                self.state.lock().vnet = match (name, size) {
+                let size = match (name, size) {
                     (_, 0) => 0,
                     (PACKET_VNET_HDR, _) => vnet::LEN,
                     (_, size) => match usize::try_from(size) {
@@ -1084,7 +1266,7 @@ impl LinkSocket for PacketSocket {
                         _ => return Err(Errno::EINVAL),
                     },
                 };
-                Ok(())
+                self.before_ring(|state| state.vnet = size)
             }
             PACKET_AUXDATA => {
                 let on = socket::read_int(value)? != 0;
@@ -1105,6 +1287,12 @@ impl LinkSocket for PacketSocket {
             _ => Err(Errno::ENOPROTOOPT),
         }
     }
+}
+
+/// The integer that is all of `value`.
+fn whole_int(value: &[u8]) -> Result<i32, Errno> {
+    let value = value.try_into().map_err(|_| Errno::EINVAL)?;
+    Ok(i32::from_ne_bytes(value))
 }
 
 impl FileOps for PacketSocket {
@@ -1133,7 +1321,7 @@ impl FileOps for PacketSocket {
         if self.buffer.is_half_free(state.settings.send_buffer) {
             ready = ready | WRITABLE;
         }
-        if !state.frames.is_empty() {
+        if !state.frames.is_empty() || state.ring.as_ref().is_some_and(Ring::is_ready) {
             ready = ready | READABLE;
         }
         if state.error.is_some() {

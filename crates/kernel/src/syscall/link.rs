@@ -23,7 +23,7 @@ use crate::{
     inet::buffers::{RECEIVE_BUFFER, SEND_BUFFER},
     netdev::{
         netlink::NetlinkSocket,
-        packet::{PacketSocket, PACKET_HDRLEN, SOL_PACKET},
+        packet::{ring::Version, PacketSocket, PACKET_HDRLEN, SOL_PACKET},
         socket::{Extra, LinkSocket, Received, Wishes},
     },
     process::capable,
@@ -99,11 +99,8 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
                 return Err(Errno::EINVAL);
             }
             let version: i32 = uaccess::read(room.address)?;
-            return room.fill(&int(match version {
-                0 | 1 => 32,
-                2 => 48,
-                _ => return Err(Errno::EINVAL),
-            }));
+            let version = Version::of(version).ok_or(Errno::EINVAL)?;
+            return room.fill(&int(version.header_len() as i64));
         }
         let (bytes, reported) = socket.option(level, name, most)?;
         return room.write(&bytes[..bytes.len().min(most)], reported);

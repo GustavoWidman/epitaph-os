@@ -71,10 +71,12 @@ pub mod netlink {
 /// `PACKET_DIAG_*` and `PACKET_SHOW_*`.
 pub mod packet {
     pub const INFO: u16 = 0;
+    pub const RECEIVE_RING: u16 = 2;
     pub const UID: u16 = 5;
     pub const MEMORY: u16 = 6;
 
     pub const SHOW_INFO: u32 = 1;
+    pub const SHOW_RINGS: u32 = 1 << 2;
     pub const SHOW_MEMORY: u32 = 1 << 4;
 }
 

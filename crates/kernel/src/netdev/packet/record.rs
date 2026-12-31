@@ -19,7 +19,7 @@ use net::{
     wire::ethernet::{Mac, Tag},
 };
 
-use super::{Frame, Hook, Member, PacketSocket, State};
+use super::{ring::Version, Frame, Hook, Member, PacketSocket, State};
 use crate::{
     inet::{
         errors::record::{error_again, number_of},
@@ -51,6 +51,16 @@ const NO_MARKS: FrameMark = FrameMark {
 };
 
 impl PacketSocket {
+    /// What the record has no place for in the socket.
+    pub fn why_not_kept(&self) -> Option<&'static str> {
+        let state = self.state.lock();
+        if state.ring.is_some() {
+            return Some("has a ring");
+        }
+        let is_for_one = (state.reserve, state.times, state.freezes) != (0, 0, 0);
+        is_for_one.then_some("has options for a ring")
+    }
+
     /// Adds the socket to `record`, with its frames. It is in the namespace
     /// with the number `net`.
     pub fn record(&self, number: u32, net: u32, record: &mut Record) -> Result<(), Errno> {
@@ -108,10 +118,17 @@ impl PacketSocket {
             lost,
             auxdata,
             version,
+            reserve,
+            times,
+            ring,
+            freezes,
             vnet,
             settings,
             error,
         } = &*state;
+        if ring.is_some() || (*reserve, *times, *freezes) != (0, 0, 0) {
+            return Err(refused(&"a packet socket with a ring"));
+        }
         let socket = parts::PacketSocket {
             number,
             net,
@@ -124,7 +141,7 @@ impl PacketSocket {
             is_running: running,
             ignores_outgoing: ignore_outgoing,
             tells_more: *auxdata,
-            version: *version as u32,
+            version: version.number() as u32,
             virtio_header: *vnet as u32,
             queued: *queued,
             dropped: *dropped,
@@ -190,7 +207,11 @@ impl PacketSocket {
                 dropped: *dropped,
                 lost: further.map_or(*dropped, |further| further.lost),
                 auxdata: *tells_more,
-                version: *version as i32,
+                version: Version::of(*version as i32).ok_or(Why::Value("no such layout"))?,
+                reserve: 0,
+                times: 0,
+                ring: None,
+                freezes: 0,
                 vnet: *virtio_header as usize,
                 settings: Settings::arrived(options, further)?,
                 error: error_again(*error)?,
