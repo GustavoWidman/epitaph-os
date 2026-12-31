@@ -36,11 +36,16 @@ impl fmt::Display for UnpackError {
     }
 }
 
+/// Where an archive in front has the microcode of the CPUs, which is for the
+/// kernel. It need not have the directories.
+const MICROCODE: &[u8] = b"kernel/x86/microcode/";
+
 /// Unpacks every entry of `archive` under the directory `root`: directories,
 /// regular files, symlinks, hard links (entries that share an inode number),
 /// device nodes, FIFOs, and sockets, with their permissions, owners, and
 /// mtimes. An entry replaces an existing one of another type; an existing
-/// directory keeps its contents and takes the entry's attributes.
+/// directory keeps its contents and takes the entry's attributes. There may be
+/// several archives, one behind the other.
 pub fn unpack_initramfs(
     root: &Arc<dyn Inode>,
     archive: &[u8],
@@ -48,14 +53,25 @@ pub fn unpack_initramfs(
     let mut links: BTreeMap<(u32, u32, u32), Arc<dyn Inode>> = BTreeMap::new();
     // Directory mtimes go last, since filling a directory changes its mtime.
     let mut dir_times: Vec<(Arc<dyn Inode>, u32)> = Vec::new();
-    for entry in Reader::new(archive) {
-        let entry = entry.map_err(UnpackError::Archive)?;
-        unpack_entry(root, &entry, &mut links, &mut dir_times).map_err(|errno| {
-            UnpackError::Entry {
-                name: entry.name.to_vec(),
-                errno,
+    let mut reader = Reader::new(archive);
+    loop {
+        for entry in &mut reader {
+            let entry = entry.map_err(UnpackError::Archive)?;
+            if entry.name.starts_with(MICROCODE) {
+                continue;
             }
-        })?;
+            unpack_entry(root, &entry, &mut links, &mut dir_times).map_err(|errno| {
+                UnpackError::Entry {
+                    name: entry.name.to_vec(),
+                    errno,
+                }
+            })?;
+        }
+        if !reader.go_on() {
+            break;
+        }
+        // Another archive counts its inodes anew.
+        links.clear();
     }
     for (dir, mtime) in dir_times {
         set_mtime(&dir, mtime).map_err(|errno| UnpackError::Entry {

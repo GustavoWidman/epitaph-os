@@ -138,8 +138,8 @@ impl fmt::Display for Error {
 /// Iterates over the entries of an archive that starts at `data[0]`.
 ///
 /// Yields each entry until the trailer, then `None`. After the first error it
-/// yields that error once and then `None`. Bytes after the trailer are
-/// ignored.
+/// yields that error once and then `None`. What comes after the trailer is for
+/// [`Reader::go_on`].
 pub struct Reader<'a> {
     data: &'a [u8],
     offset: usize,
@@ -153,6 +153,17 @@ impl<'a> Reader<'a> {
             offset: 0,
             done: false,
         }
+    }
+
+    /// Goes on with what comes after the trailer and the zeros behind that,
+    /// where an initramfs may have another archive. Returns whether there is
+    /// anything. After an error there is not.
+    pub fn go_on(&mut self) -> bool {
+        let rest = self.data.get(self.offset..).unwrap_or(&[]);
+        let zeros = rest.iter().take_while(|&&byte| byte == 0).count();
+        self.offset += zeros;
+        self.done &= zeros == rest.len();
+        !self.done
     }
 
     fn parse_next(&mut self) -> Result<Option<Entry<'a>>, ErrorKind> {
@@ -197,6 +208,7 @@ impl<'a> Reader<'a> {
             _ => return Err(ErrorKind::BadName),
         };
         if name == TRAILER {
+            self.offset = name_end;
             return Ok(None);
         }
 
@@ -243,6 +255,7 @@ impl<'a> Iterator for Reader<'a> {
             }
             Err(kind) => {
                 self.done = true;
+                self.offset = self.data.len();
                 Some(Err(Error { offset, kind }))
             }
         }
