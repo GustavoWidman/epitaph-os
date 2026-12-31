@@ -54,6 +54,7 @@ use vfs::{
 
 use crate::{
     fs::{
+        nfsd::rpc,
         nsfs,
         text::{Place, Text},
     },
@@ -150,6 +151,8 @@ enum Dir {
     NetStat(Pid),
     /// The lists of the match `recent`.
     Recent(Pid),
+    /// What the NFS server asks programs.
+    Rpc(Pid),
     /// `/proc/net/netfilter`
     NetFilter(Pid),
     /// `/proc/sys/net/ipv4/conf` and the one of IPv6, and what is in it.
@@ -473,6 +476,7 @@ impl Node {
                 | Dir::Net(pid)
                 | Dir::NetStat(pid)
                 | Dir::Recent(pid)
+                | Dir::Rpc(pid)
                 | Dir::NetFilter(pid),
             )
             | Node::File(
@@ -528,6 +532,7 @@ impl Node {
             Node::Dir(Dir::Recent(pid)) => pid_ino(pid, 10),
             Node::Dir(Dir::NetFilter(pid)) => pid_ino(pid, 11),
             Node::File(File::PacketQueues(pid)) => pid_ino(pid, 12),
+            Node::Dir(Dir::Rpc(pid)) => pid_ino(pid, 13),
             // Above those of any process.
             Node::File(File::Recent(_, number)) => 1 << 63 | number,
             Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
@@ -969,6 +974,10 @@ impl Inode for ProcInode {
                 let number = pid::net(pid)?.netfilter.recent.number(name);
                 Node::File(File::Recent(pid, number.ok_or(Errno::ENOENT)?))
             }
+            Node::Dir(Dir::Net(pid)) if name == b"rpc" => Node::Dir(Dir::Rpc(pid)),
+            node @ Node::Dir(Dir::Rpc(pid)) => {
+                return rpc::directory(&*pid::net(pid)?, node.ino()).lookup(name);
+            }
             Node::Dir(Dir::Net(pid)) if name == b"netfilter" => Node::Dir(Dir::NetFilter(pid)),
             Node::Dir(Dir::NetFilter(pid)) if name == b"nfnetlink_queue" => {
                 Node::File(File::PacketQueues(pid))
@@ -1010,6 +1019,9 @@ impl Inode for ProcInode {
             }
             Node::Dir(Dir::FdInfos(pid)) => {
                 return list_fds(pid, cookie, |fd| Node::File(File::FdInfo(pid, fd)), emit);
+            }
+            node @ Node::Dir(Dir::Rpc(pid)) => {
+                return rpc::directory(&*pid::net(pid)?, node.ino()).readdir(cookie, emit);
             }
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
@@ -1074,6 +1086,7 @@ impl Inode for ProcInode {
                 entries.push((b"netfilter".to_vec(), Node::Dir(Dir::NetFilter(pid))));
                 entries.push((b"stat".to_vec(), Node::Dir(Dir::NetStat(pid))));
                 entries.push((b"xt_recent".to_vec(), Node::Dir(Dir::Recent(pid))));
+                entries.push((b"rpc".to_vec(), Node::Dir(Dir::Rpc(pid))));
                 for (index, (name, _)) in system::NET.iter().enumerate() {
                     let node = Node::File(File::Net(pid, index));
                     entries.push((name.as_bytes().to_vec(), node));

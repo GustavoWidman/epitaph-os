@@ -216,6 +216,7 @@ remove it again.
   filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs and zfs aren't there.
 - **nfs is 4.1 and 4.2 with `sec=sys`.** kerberos, access control lists, extended attributes and
   `fallocate` on a server's files are missing, and so is every version before 4.1.
+  as a server, it only reads.
 - **the firewall has no flowtables.** `nfnetlink_queue`, connection helpers (so active ftp) and all of
   `iptables-legacy` are missing too. [docs/architecture.md](docs/architecture.md#the-packet-filter) has
   the whole list.

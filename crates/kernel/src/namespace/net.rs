@@ -26,6 +26,7 @@ use spin::Once;
 
 use super::Origin;
 use crate::{
+    fs::nfsd::{self, Nfsd},
     inet::{self, netfilter::Netfilter},
     kexec::memory::{gather, list_of},
     mm::PAGE_SIZE,
@@ -58,6 +59,8 @@ pub struct Stack {
     pub unix: unix::Sockets,
     /// What the files of its settings held before somebody changed them.
     pub settings: settings::Before,
+    /// Made when somebody looks for it.
+    pub nfsd: Once<Arc<Nfsd>>,
     /// Where it is while a thread is to take it down.
     work_place: work::Place,
 }
@@ -109,6 +112,7 @@ impl Stack {
             netfilter: Netfilter::default(),
             unix: unix::Sockets::default(),
             settings: settings::Before::default(),
+            nfsd: Once::new(),
             work_place: work::Place::new(),
         }
     }
@@ -389,6 +393,7 @@ impl Drop for NetNs {
 impl work::Work for Stack {
     fn run(self: Arc<Self>, _: work::By) {
         let net = Net(Some(self.clone()));
+        nfsd::end(&net);
         if inet::end_some(&net) {
             // There can be very many connections, and others wait for the
             // same thread.

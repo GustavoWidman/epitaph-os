@@ -41,7 +41,6 @@ host = [
     "crates/*/src/*tests/",
     "crates/*/tests/",
     "!crates/kernel/",
-    "crates/nfsd/",
     "crates/xtask/src/bench*",
     "crates/xtask/src/commands/host.rs",
     "crates/xtask/src/commands/lint.rs",
@@ -319,8 +318,10 @@ paths = [
     "crates/fuse/",
     "crates/kernel/src/fs/fuse/",
     "crates/kernel/src/fs/nfs/",
+    "crates/kernel/src/fs/nfsd/",
     "crates/kernel/src/fs/served/",
     "crates/nfs/",
+    "crates/nfsd/",
     "crates/xtask/src/test/beside.rs",
     "userspace/tests/cases/src/nfs_*.rs",
 ]
@@ -335,7 +336,7 @@ aarch64 = [
     "user::nfs_changes", "user::nfs_client", "user::nfs_deep",
     "user::nfs_files", "user::nfs_locks", "user::nfs_losses",
     "user::nfs_lost_locks", "user::nfs_random",
-    "user::nfs_requests", "user::nfs_servers",
+    "user::nfs_requests", "user::nfs_servers", "user::nfs_serves",
 ]
 
 # What a kernel leaves to the next one, on the machine whose tables and caches
