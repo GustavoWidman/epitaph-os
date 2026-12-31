@@ -328,6 +328,45 @@ pub fn parse_target(attrs: &Attrs, build: &mut Build) -> Result<Arc<dyn Expressi
     Ok(Arc::new(target))
 }
 
+/// Reads a match or target as an entry of a legacy table has it. Says with it how
+/// many bytes of its struct programs see.
+pub(crate) fn entry(
+    name: &[u8],
+    revision: u8,
+    info: &[u8],
+    target: bool,
+    build: &mut Build,
+) -> Result<(Arc<dyn Expression>, usize)> {
+    let mut bytes = asked::room(3 * net::netlink::ATTRIBUTE + LONGEST + 8 + info.len() + 8)?;
+    let revision_bytes = u32::from(revision).to_be_bytes();
+    for (kind, value) in [(NAME, name), (REVISION, &revision_bytes), (INFO, info)] {
+        let length = (net::netlink::ATTRIBUTE + value.len()) as u16;
+        bytes.extend(length.to_ne_bytes());
+        bytes.extend(kind.to_ne_bytes());
+        bytes.extend(value);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    let attrs = Attrs::new(&bytes);
+    let list = match target {
+        true => targets::KNOWN,
+        false => matches::KNOWN,
+    };
+    let known = find(list, &attrs, build.family).map_err(|refused| {
+        // Another revision of it is there.
+        let last = last_revision(name, revision.into(), build.family, target);
+        match last.is_err_and(|refused| refused.errno == Errno::EPROTONOSUPPORT) {
+            true => Errno::EPROTOTYPE.into(),
+            false => refused,
+        }
+    })?;
+    let shown = known.0.shown.unwrap_or(info.len());
+    let made = match target {
+        true => parse_target(&attrs, build)?,
+        false => parse_match(&attrs, build)?,
+    };
+    Ok((made, shown))
+}
+
 /// The last revision there is of an extension, if there is the one asked for.
 /// As in Linux, those for any family count only when the family itself has not
 /// got that one.

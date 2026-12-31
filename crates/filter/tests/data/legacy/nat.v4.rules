@@ -1,0 +1,10 @@
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:WEB - [0:0]
+-A PREROUTING -d 192.0.2.1/32 -p tcp -m tcp --dport 80 -j WEB
+-A POSTROUTING -s 10.0.0.0/24 -o out0 -j MASQUERADE
+-A WEB -p tcp -j DNAT --to-destination 10.0.0.2:8080
+COMMIT

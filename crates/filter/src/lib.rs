@@ -28,6 +28,7 @@ pub mod data;
 pub mod expr;
 pub mod hooks;
 pub mod ipset;
+pub mod legacy;
 mod listener;
 pub mod lock;
 pub mod log;

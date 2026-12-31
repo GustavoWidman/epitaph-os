@@ -183,6 +183,8 @@ pub struct Build<'a, 'b> {
     pub batch: &'a mut Batch<'b>,
     /// The place of the table in the ruleset, and its family.
     pub table: u32,
+    /// What stands for the table instead, for an entry of a legacy one.
+    pub legacy: Option<&'a Table>,
     pub family: u8,
     pub stored: Stored,
     /// The protocol of `NFTA_RULE_COMPAT`, and whether it is inverted.
@@ -196,7 +198,7 @@ pub struct Build<'a, 'b> {
 
 impl Build<'_, '_> {
     pub fn table(&self) -> &Table {
-        self.batch.table(self.table)
+        self.legacy.unwrap_or_else(|| self.batch.table(self.table))
     }
 }
 

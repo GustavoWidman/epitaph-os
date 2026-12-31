@@ -107,6 +107,7 @@ impl Ruleset {
             cost: _,
             live: _,
             hooks: _,
+            legacy: _,
         } = self;
         out.message(SUBSYSTEM, kind::NEW_GENERATION, 0, |out| {
             out.be32(attribute::GENERATION, *generation);
