@@ -165,6 +165,55 @@ pub fn decode(bytes: &[u8], code: Code) -> Result<Instruction, Unread> {
     })
 }
 
+/// An instruction that writes a register that the guest has only with the
+/// kernel's help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlWrite {
+    /// `CR0` to `CR15` gets all of a general register.
+    All { control: u8, from: u8 },
+    /// `lmsw`: the first four bits of `CR0` get those of a general register,
+    /// but nothing turns protected mode off so.
+    Word { from: u8 },
+}
+
+impl ControlWrite {
+    /// What `CR0` gets, which has `old`, with `value` in the register.
+    pub fn new_cr0(self, old: u64, value: u64) -> u64 {
+        match self {
+            Self::All { .. } => value,
+            Self::Word { .. } => old & !0b1110 | value & 0b1111,
+        }
+    }
+}
+
+/// Reads an instruction that the guest was left for as it writes a control
+/// register. Returns its length as well.
+pub fn decode_control_write(bytes: &[u8], code: Code) -> Result<(ControlWrite, u8), Unread> {
+    let mut reader = Reader {
+        bytes: &bytes[..bytes.len().min(LONGEST)],
+        at: 0,
+        may_go_on: bytes.len() < LONGEST,
+    };
+    let prefixes = Prefixes::read(&mut reader, code)?;
+    if reader.byte()? != 0x0f {
+        return Err(Unread::Unknown);
+    }
+    let above = |bit: u8| if prefixes.rex & bit != 0 { 8 } else { 0 };
+    let (opcode, operands) = (reader.byte()?, reader.byte()?);
+    let (kind, number, from) = (operands >> 6, operands >> 3 & 7, operands & 7);
+    let from = from | above(REX_B);
+    let write = match (opcode, number, kind) {
+        // It takes a register, whatever the first bits say.
+        (0x22, ..) => ControlWrite::All {
+            control: number | above(REX_R),
+            from,
+        },
+        (0x01, 6, 3) => ControlWrite::Word { from },
+        _ => return Err(Unread::Unknown),
+    };
+    Ok((write, reader.at as u8))
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -897,5 +946,29 @@ mod tests {
         assert_eq!(decode(&bytes, Code::Bits64), Err(Unread::Unknown));
         assert_eq!(decode(&bytes[..14], Code::Bits64), Err(Unread::Short));
         assert_eq!(decode(&[], Code::Bits32), Err(Unread::Short));
+    }
+
+    #[test]
+    fn writes_of_control_registers() {
+        let all = |control, from, length| Ok((ControlWrite::All { control, from }, length));
+        let read = |bytes: &[u8]| decode_control_write(bytes, Code::Bits64);
+        // `mov cr0, rax`, `mov cr4, r9`, `mov cr8, rcx` and `lmsw dx`.
+        assert_eq!(read(&[0x0f, 0x22, 0xc0]), all(0, 0, 3));
+        assert_eq!(read(&[0x41, 0x0f, 0x22, 0xe1, 0x90]), all(4, 9, 4));
+        assert_eq!(read(&[0x44, 0x0f, 0x22, 0xc1]), all(8, 1, 4));
+        let word = ControlWrite::Word { from: 2 };
+        assert_eq!(read(&[0x0f, 0x01, 0xf2]), Ok((word, 3)));
+        // `lmsw [rdx]`, `mov rax, cr0`, `nop`, and half of the first.
+        for bytes in [&[0x0f, 0x01, 0x32][..], &[0x0f, 0x20, 0xc0], &[0x90]] {
+            assert_eq!(read(bytes), Err(Unread::Unknown));
+        }
+        assert_eq!(read(&[0x0f, 0x22]), Err(Unread::Short));
+
+        assert_eq!(word.new_cr0(0x8000_0011, 0xfffe), 0x8000_001f);
+        let write = ControlWrite::All {
+            control: 0,
+            from: 0,
+        };
+        assert_eq!(write.new_cr0(0x11, 0x10), 0x10);
     }
 }
