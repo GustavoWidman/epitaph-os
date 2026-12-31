@@ -2,6 +2,7 @@
 //! `sockaddr_in` and `sockaddr_in6`, messages and options between user
 //! memory and the sockets of `inet`.
 
+mod iptables;
 mod multicast;
 mod programs;
 use multicast::{IP_MSFILTER, MCAST_JOIN_GROUP, MCAST_MSFILTER};
@@ -901,6 +902,18 @@ fn of_raw_v6(raw: &RawSocket, name: u32) -> bool {
     known && raw.family == Family::V6 && !raw.ping
 }
 
+/// Whether the options of `level` are those of the tables of IPv6, or of IPv4.
+/// Nothing if `socket` has neither there.
+fn has_tables(socket: &Socket, level: u32) -> Option<bool> {
+    let is_raw = matches!(socket, Socket::Raw(raw) if !raw.ping);
+    match (level, socket.family()) {
+        (IPPROTO_IP, Family::V4) => Some(false),
+        (IPPROTO_IP, Family::V6) if !is_raw => Some(false),
+        (IPPROTO_IPV6, Family::V6) => Some(true),
+        _ => None,
+    }
+}
+
 /// The error for an option that `socket` does not have: a raw socket of
 /// another protocol than ICMP has no filter for its messages.
 fn unknown_option(socket: &Socket, level: u32, name: u32) -> Errno {
@@ -928,6 +941,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             let peer = inet::scoped(peer_address(&socket)?, common(&socket).device);
             let (bytes, length) = encode(socket.family(), peer);
             return room.name(&bytes[..length]);
+        }
+    }
+    if let Some(v6) = has_tables(&socket, level) {
+        if let Some(done) = iptables::get(socket.net(), v6, name, room) {
+            return done;
         }
     }
     match (level, name) {
@@ -1328,6 +1346,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
     }
     if level == SocketOption::SOL_SOCKET.0 && filter::set_option(name, value, length, change)? {
         return Ok(0);
+    }
+    if let Some(v6) = has_tables(&socket, level) {
+        if let Some(done) = iptables::set(socket.net(), v6, name, value, length) {
+            return done.map(|()| 0);
+        }
     }
     let flag = || read_int(value, length).map(|value| value != 0);
     match (level, &socket) {

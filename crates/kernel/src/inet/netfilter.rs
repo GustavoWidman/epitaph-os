@@ -270,6 +270,10 @@ impl Netfilter {
 
 /// Waits until nobody else has a ruleset that is not published any more, and
 /// frees it.
+///
+/// Packets take no lock for it. A queue has it for as long as it hands on the
+/// packets that it took at once, and whoever comes later finds the new one. How
+/// long each packet may be on its way has a bound, so this ends.
 fn gone(ruleset: Arc<Ruleset>) {
     const PAUSE: Duration = Duration::from_millis(1);
     while Arc::strong_count(&ruleset) > 1 {
