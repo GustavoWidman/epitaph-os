@@ -18,7 +18,8 @@ fn returns(operand: u32) -> FilterInstruction {
     }
 }
 
-/// Gives a socket of TCP and one of UDP in `record` a filter.
+/// Gives a socket of TCP and one of UDP in `record` a filter, and a raw one a
+/// program.
 pub fn add(record: &mut Record) {
     let of_tcp = SocketFilter {
         socket: Holder::tcp(1),
@@ -37,6 +38,11 @@ pub fn add(record: &mut Record) {
         program: vec![load, returns(96)],
     };
     record.socket_filters = vec![of_tcp, of_udp];
+    record.socket_programs = vec![SocketProgram {
+        socket: Holder::raw(1),
+        is_locked: true,
+        program: 14,
+    }];
 }
 
 /// Gives a socket of TCP and one of netlink in `record` attributes.
@@ -57,6 +63,7 @@ pub fn add_attributes(record: &mut Record) {
 }
 
 type Change = fn(&mut Vec<SocketFilter>);
+type ProgramChange = fn(&mut Vec<SocketProgram>);
 
 fn after(change: Change) -> String {
     let mut record = sample::x86();
@@ -71,7 +78,7 @@ fn after(change: Change) -> String {
 fn a_filter_is_of_a_socket() {
     let order = "socket filter: sockets out of order";
     let none = "socket filter: no such socket";
-    let cases: [(&str, Change); 10] = [
+    let cases: [(&str, Change); 11] = [
         (order, |all| all.swap(0, 1)),
         (order, |all| all[1].socket = Holder::tcp(1)),
         (none, |all| all[0].socket = Holder::tcp(99)),
@@ -83,6 +90,7 @@ fn a_filter_is_of_a_socket() {
             all[0].is_locked = false
         }),
         ("fits", |all| all[1].is_locked = true),
+        ("fits", |all| all[0].socket = Holder::unix(1)),
         ("fits", |all| all.clear()),
         ("fits", |all| {
             all[1].program = vec![returns(0); SocketFilter::MOST]
@@ -106,6 +114,42 @@ fn a_socket_finds_its_filter() {
     assert_eq!(of(Holder::udp(1)), None);
     // The bytes of a connection go by another kind than its socket.
     assert_eq!(of(Holder::connection(1)), None);
+}
+
+#[test]
+fn a_program_filters_for_a_socket() {
+    let record = sample::x86();
+    let of = |holder| record.program_of(&holder);
+    assert_eq!(of(Holder::raw(1)), Some(&record.socket_programs[0]));
+    assert_eq!(of(Holder::tcp(1)), None);
+    let after = |change: ProgramChange| {
+        let mut record = sample::x86();
+        change(&mut record.socket_programs);
+        match sample::check(&record) {
+            Ok(()) => "fits".to_string(),
+            Err(error) => error.to_string(),
+        }
+    };
+    let cases: [(&str, ProgramChange); 9] = [
+        ("sockets out of order", |all| all.push(all[0].clone())),
+        ("no such socket", |all| all[0].socket = Holder::unix(99)),
+        ("one of something that has none", |all| {
+            all[0].socket = Holder::pipe(1)
+        }),
+        ("no such program", |all| all[0].program = 99),
+        ("a program for something else", |all| all[0].program = 13),
+        ("a second filter of a socket", |all| {
+            all[0].socket = Holder::tcp(1)
+        }),
+        ("fits", |all| all[0].socket = Holder::unix(1)),
+        ("fits", |all| all[0].is_locked = false),
+        ("fits", |all| all.clear()),
+    ];
+    for (wanted, change) in cases {
+        let said = after(change);
+        let said = said.trim_start_matches("BPF program of a socket: ");
+        assert_eq!(said, wanted);
+    }
 }
 
 #[test]

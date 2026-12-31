@@ -69,7 +69,7 @@ choices! {
 
     /// Where a program may run.
     pub enum BpfPurpose {
-        /// For a socket. Nothing runs these.
+        /// For the packets of a socket.
         1 => Filter,
         /// For what a control group sends or receives.
         2 => Packets,

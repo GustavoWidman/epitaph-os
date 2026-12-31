@@ -16,6 +16,16 @@ fields! {
         pub program: Vec<FilterInstruction>,
     }
 
+    /// A program of `BPF_PROG_LOAD` in that place, `SO_ATTACH_BPF`. Its socket
+    /// has no [`SocketFilter`].
+    pub struct SocketProgram {
+        pub socket: Holder,
+        /// `SO_LOCK_FILTER`.
+        pub is_locked: bool,
+        /// The number of the program.
+        pub program: u32,
+    }
+
     /// As `struct sock_filter` has it.
     pub struct FilterInstruction {
         pub code: u16,

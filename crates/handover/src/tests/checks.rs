@@ -211,7 +211,7 @@ fn files_go_on_without_a_program() {
     };
     assert_eq!(without(|_| {}), Ok(()));
     let wrong = |change| without(change).unwrap_err();
-    let of_a_program: [fn(&mut Record); 64] = [
+    let of_a_program: [fn(&mut Record); 65] = [
         |record| record.spaces = sample::x86().spaces,
         |record| record.pipes = sample::x86().pipes,
         |record| record.eventfds = sample::x86().eventfds,
@@ -259,6 +259,7 @@ fn files_go_on_without_a_program() {
         |record| record.bpf_programs = sample::x86().bpf_programs,
         |record| record.group_programs = sample::x86().group_programs,
         |record| record.socket_filters = sample::x86().socket_filters,
+        |record| record.socket_programs = sample::x86().socket_programs,
         |record| record.socket_attributes = sample::x86().socket_attributes,
         |record| record.further_options = sample::x86().further_options,
         |record| record.frame_marks = sample::x86().frame_marks,
@@ -1250,6 +1251,7 @@ fn epolls_may_be_in_one_another_so_deep() {
             record.datagrams.clear();
             record.sent_datagrams.clear();
             record.socket_filters.clear();
+            record.socket_programs.clear();
             record.socket_attributes.clear();
             record.further_options.clear();
             record.frame_marks.clear();
@@ -3042,7 +3044,7 @@ fn bpf_maps_and_programs_are_whole() {
         ),
         (
             "BPF programs of a control group: no such program",
-            |record| record.group_programs[1].programs[1] = 14,
+            |record| record.group_programs[1].programs[1] = 15,
         ),
         (MANY, |record| record.group_programs[0].programs.push(9)),
         (MANY, |record| {

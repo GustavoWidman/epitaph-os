@@ -11,8 +11,8 @@ use crate::{
     parts::{
         Attribute, Datagrams, FrameMarks, Frames, FurtherOptions, Holder, MessageQueue,
         NetlinkSocket, Notices, PacketRing, PacketSocket, Payload, Pipe, PosixQueue, RawSocket,
-        SentDatagram, SocketFilter, TcpConnection, TcpSocket, TunQueue, UdpSocket, UnixSocket,
-        Waiting,
+        SentDatagram, SocketFilter, SocketProgram, TcpConnection, TcpSocket, TunQueue, UdpSocket,
+        UnixSocket, Waiting,
     },
     section::Section,
     Error, Record, Why,
@@ -248,6 +248,11 @@ impl Record {
     /// The filter of the socket `holder`, if it has one.
     pub fn filter_of(&self, holder: &Holder) -> Option<&SocketFilter> {
         run_of(&self.socket_filters, |own| own.socket.key(), holder.key()).first()
+    }
+
+    /// The extended program that filters for the socket `holder`, if one does.
+    pub fn program_of(&self, holder: &Holder) -> Option<&SocketProgram> {
+        run_of(&self.socket_programs, |own| own.socket.key(), holder.key()).first()
     }
 
     /// The attributes of the socket `holder`, which is no UNIX socket.

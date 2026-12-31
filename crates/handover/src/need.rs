@@ -1176,8 +1176,8 @@ mod tests {
         // Two of those that are no array.
         assert_eq!(count(|costs| costs.bpf_entry = 1), 4);
         assert_eq!(count(|costs| costs.byte = 1), 32 + 2 * 11 + 2 * 16);
-        assert_eq!(count(|costs| costs.bpf_program = 1), 3);
-        assert_eq!(count(|costs| costs.bpf_instruction = 1), 7 + 2 + 2);
+        assert_eq!(count(|costs| costs.bpf_program = 1), 4);
+        assert_eq!(count(|costs| costs.bpf_instruction = 1), 7 + 2 + 2 + 2);
         assert_eq!(count(|costs| costs.bpf_check = 1), 1);
         assert_eq!(count(|costs| costs.bpf_programs = 1), 4);
         let all = |record: &Record| record.bytes_to_go_on(&Costs::of(|costs| costs.bpf_map = 1));
