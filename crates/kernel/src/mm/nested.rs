@@ -41,7 +41,7 @@ use super::{
 use crate::{
     process::{signal, Mm},
     sched,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Mutex},
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -55,6 +55,8 @@ const IN_ORDER: u64 = 64;
 pub struct Memory {
     owner: Arc<Root>,
     tables: Arc<Tables>,
+    /// Held while a slot changes, until the guest has nothing of what is gone.
+    moves: Mutex<()>,
 }
 
 /// What an access of a guest comes to.
@@ -92,6 +94,7 @@ impl Memory {
         Ok(Memory {
             owner: owner.clone(),
             tables,
+            moves: Mutex::new(()),
         })
     }
 
@@ -122,6 +125,7 @@ impl Memory {
     /// Makes, changes or removes a slot. When this returns, no CPU of the
     /// guest gets to what is gone.
     pub fn set_slot(&self, slot: Slot) -> Result<(), Errno> {
+        let _moves = self.moves.lock();
         let change = {
             let mut slots = self.tables.slots.lock();
             let change = slots.set(slot, USER_END)?;
@@ -132,6 +136,9 @@ impl Memory {
         };
         if let Change::Gone(old) | Change::Logged(old) = change {
             self.tables.clear(old.guest..old.guest + old.size);
+            // Until here whoever takes a page from the owner takes it from the
+            // guest as well.
+            self.tables.slots.lock().has_left();
             self.tables.changes.fetch_add(1, Ordering::Release);
             // Has them leave the guest, and look at the count before they go
             // back.
@@ -385,17 +392,18 @@ impl Tables {
             let _slots = self.slots.lock();
             self.changes.fetch_add(1, Ordering::Release);
         }
-        // Whoever moves a slot in between clears it, and what a fault writes
-        // from here on is what the owner has now.
+        // What a fault writes from here on is what the owner has now, in any
+        // slot.
         let mut from = 0;
         let next = |from| {
             let slots = self.slots.lock();
-            let mut guests = slots.guests_of(owner.start, owner.end - owner.start);
-            guests.find(|(guest, _)| *guest >= from)
+            let guests = slots.guests_of(owner.start, owner.end - owner.start);
+            let guests = guests.map(|(guest, size)| (guest.max(from), guest + size));
+            guests.filter(|(start, end)| start < end).min()
         };
-        while let Some((guest, size)) = next(from) {
-            from = guest + size;
-            self.clear(guest..from);
+        while let Some((start, end)) = next(from) {
+            self.clear(start..end);
+            from = end;
         }
         self.changes.fetch_add(1, Ordering::Release);
     }

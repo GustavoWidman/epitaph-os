@@ -51,16 +51,25 @@ pub enum Change {
     Logged(Slot),
 }
 
-/// In the order of the guest's addresses.
-pub struct Slots(Vec<Slot>);
+pub struct Slots {
+    /// In the order of the guest's addresses.
+    all: Vec<Slot>,
+    /// One that is gone, but the guest may still have pages of it.
+    leaving: Option<Slot>,
+}
 
 impl Slots {
     pub fn new() -> Result<Slots, Errno> {
-        asked::room(MOST).map(Slots)
+        Ok(Slots {
+            all: asked::room(MOST)?,
+            leaving: None,
+        })
     }
 
     /// Makes, changes or, with the size 0, removes a slot. `owner_end` is the
-    /// first address that no program has.
+    /// first address that no program has. After [`Change::Gone`] the caller has
+    /// to take the pages from the guest and call [`Slots::has_left`] before it
+    /// sets another.
     pub fn set(&mut self, slot: Slot, owner_end: u64) -> Result<Change, Errno> {
         let ends_by = |start: u64, end: u64| {
             start
@@ -74,11 +83,13 @@ impl Slots {
         {
             return Err(Errno::EINVAL);
         }
-        let at = self.0.iter().position(|old| old.number == slot.number);
-        let old = at.map(|at| self.0[at]);
+        let at = self.all.iter().position(|old| old.number == slot.number);
+        let old = at.map(|at| self.all[at]);
         if slot.size == 0 {
             let at = at.ok_or(Errno::EINVAL)?;
-            return Ok(Change::Gone(self.0.remove(at)));
+            let old = self.all.remove(at);
+            self.leaving = Some(old);
+            return Ok(Change::Gone(old));
         }
         if let Some(old) = old {
             let same = |slot: &Slot| (slot.size, slot.owner, slot.is_read_only);
@@ -86,44 +97,55 @@ impl Slots {
                 return Err(Errno::EINVAL);
             }
         }
-        let mut others = self.0.iter().filter(|other| other.number != slot.number);
+        let mut others = self.all.iter().filter(|other| other.number != slot.number);
         if others.any(|other| other.overlaps(&slot)) {
             return Err(Errno::EEXIST);
         }
         if let Some(at) = at {
-            self.0.remove(at);
+            self.all.remove(at);
         }
-        let at = self.0.partition_point(|other| other.guest < slot.guest);
+        let at = self.all.partition_point(|other| other.guest < slot.guest);
         // There is room, as each number is there once.
-        self.0.insert(at, slot);
+        self.all.insert(at, slot);
         Ok(match old {
-            Some(old) if old.guest != slot.guest => Change::Gone(old),
+            Some(old) if old.guest != slot.guest => {
+                self.leaving = Some(old);
+                Change::Gone(old)
+            }
             Some(old) if slot.is_logged && !old.is_logged => Change::Logged(slot),
             _ => Change::None,
         })
     }
 
+    /// The guest has nothing any more of what was gone.
+    pub fn has_left(&mut self) {
+        self.leaving = None;
+    }
+
     pub fn numbered(&self, number: u32) -> Option<&Slot> {
-        self.0.iter().find(|slot| slot.number == number)
+        self.all.iter().find(|slot| slot.number == number)
     }
 
     /// The slot that has `guest`. Where there is none, there is a device.
     pub fn at(&self, guest: u64) -> Option<&Slot> {
-        let after = self.0.partition_point(|slot| slot.guest <= guest);
-        let slot = self.0[..after].last()?;
+        let after = self.all.partition_point(|slot| slot.guest <= guest);
+        let slot = self.all[..after].last()?;
         (guest < slot.guest_end()).then_some(slot)
     }
 
     /// Each run of the guest's addresses, as start and size, that is mapped to
-    /// some of the `size` bytes at `owner`. There may be several, as slots may
-    /// have the same memory.
+    /// some of the `size` bytes at `owner`, in no order. There may be several,
+    /// as slots may have the same memory, and one that is about to leave counts.
     pub fn guests_of(&self, owner: u64, size: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         let end = owner.saturating_add(size);
-        self.0.iter().filter_map(move |slot| {
-            let first = owner.max(slot.owner);
-            let last = end.min(slot.owner + slot.size);
-            (first < last).then(|| (slot.guest + (first - slot.owner), last - first))
-        })
+        self.all
+            .iter()
+            .chain(&self.leaving)
+            .filter_map(move |slot| {
+                let first = owner.max(slot.owner);
+                let last = end.min(slot.owner + slot.size);
+                (first < last).then(|| (slot.guest + (first - slot.owner), last - first))
+            })
     }
 }
 
@@ -198,6 +220,14 @@ mod tests {
         let old = slot(1, 0x100, 0x1010, 16);
         let moved = slot(1, 0x300, 0x1010, 16);
         assert_eq!(slots.set(moved, END), Ok(Change::Gone(old)));
+        // The guest may still have the pages.
+        let guests = |slots: &Slots| -> Vec<_> {
+            let guests = slots.guests_of(old.owner, PAGE);
+            guests.map(|(guest, _)| guest / PAGE).collect()
+        };
+        assert_eq!(guests(&slots), [0x300, 0x100]);
+        slots.has_left();
+        assert_eq!(guests(&slots), [0x300]);
         assert!(slots.at(0x100 * PAGE).is_none());
         assert_eq!(slots.at(0x30f * PAGE), Some(&moved));
         let logged = Slot {
@@ -243,7 +273,7 @@ mod tests {
         ] {
             assert_eq!(slots.set(one, END), Err(wanted), "{one:x?}");
         }
-        assert_eq!(slots.0.len(), 3);
+        assert_eq!(slots.all.len(), 3);
         assert_eq!(slots.set(slot(3, 16, end - 1, 1), END), Ok(Change::None));
     }
 }
