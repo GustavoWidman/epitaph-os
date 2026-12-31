@@ -198,17 +198,22 @@ pub(crate) fn object_if_left(len: usize) -> Option<Vec<u8>> {
     Some(unsafe { Vec::from_raw_parts(start.as_ptr(), 0, len) })
 }
 
-/// `len` zeroes, or `None` as [`alloc_if_spare`] says.
-pub fn zeroes_if_spare(len: usize) -> Option<Vec<u8>> {
-    let layout = Layout::array::<u8>(len).ok().filter(|_| len > 0)?;
+/// Room for `len` values, or `None` as [`alloc_if_spare`] says.
+pub fn room_if_spare<T>(len: usize) -> Option<Vec<T>> {
+    let layout = Layout::array::<T>(len).ok();
+    let layout = layout.filter(|layout| layout.size() > 0)?;
     // SAFETY: the size is not zero.
     let start = NonNull::new(unsafe { alloc_if_spare(layout) })?;
-    // SAFETY: the memory is new, has room for `len` bytes, and is the heap's in
+    // SAFETY: the memory is new, has room for `len` values, and is the heap's in
     // the layout that a vector frees it with.
-    unsafe {
-        start.write_bytes(0, len);
-        Some(Vec::from_raw_parts(start.as_ptr(), len, len))
-    }
+    Some(unsafe { Vec::from_raw_parts(start.as_ptr().cast(), 0, len) })
+}
+
+/// `len` zeroes, or `None` as [`alloc_if_spare`] says.
+pub fn zeroes_if_spare(len: usize) -> Option<Vec<u8>> {
+    let mut zeroes = room_if_spare(len)?;
+    zeroes.resize(len, 0);
+    Some(zeroes)
 }
 
 /// An object for `layout` out of a slab made of a page that this CPU has at
