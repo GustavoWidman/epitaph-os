@@ -10,10 +10,12 @@
 
 extern crate alloc;
 
+pub mod host;
 mod identify;
 mod name;
 mod queue;
 
+pub use host::HostMemory;
 pub use identify::{active_namespaces, controller, namespace, Controller, Namespace};
 pub use name::{Identity, Names};
 pub use queue::{Completion, Pair};
@@ -55,6 +57,7 @@ const ADMIN_CREATE_CQ: u8 = 0x05;
 const ADMIN_IDENTIFY: u8 = 0x06;
 const ADMIN_SET_FEATURES: u8 = 0x09;
 const FEATURE_QUEUES: u32 = 0x07;
+const FEATURE_HOST_MEMORY: u32 = 0x0d;
 
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
@@ -63,6 +66,8 @@ const IO_DATASET: u8 = 0x09;
 
 const FUA: u32 = 1 << 30;
 const DEALLOCATE: u32 = 1 << 2;
+const HOST_MEMORY_ON: u32 = 1;
+const HOST_MEMORY_RETURNED: u32 = 1 << 1;
 
 /// What an identify command asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +122,30 @@ impl Command {
         let mut command = Command::new(ADMIN_SET_FEATURES, 0);
         command.0[10] = FEATURE_QUEUES;
         command.0[11] = count << 16 | count;
+        command
+    }
+
+    /// Lends the controller `blocks`, whose [`host::Block::entry`]s are at
+    /// `list`. `is_returned` if it had the same before its reset and nobody
+    /// changed them.
+    pub fn lend_memory(blocks: &[host::Block], list: u64, is_returned: bool) -> Command {
+        let mut command = Command::take_memory_back();
+        command.0[11] = match is_returned {
+            true => HOST_MEMORY_ON | HOST_MEMORY_RETURNED,
+            false => HOST_MEMORY_ON,
+        };
+        command.0[12] = host::pages(blocks) as u32;
+        command.0[13] = list as u32;
+        command.0[14] = (list >> 32) as u32;
+        command.0[15] = blocks.len() as u32;
+        command
+    }
+
+    /// Has the controller do without the memory it was lent, which is the
+    /// kernel's again once this ends.
+    pub fn take_memory_back() -> Command {
+        let mut command = Command::new(ADMIN_SET_FEATURES, 0);
+        command.0[10] = FEATURE_HOST_MEMORY;
         command
     }
 
