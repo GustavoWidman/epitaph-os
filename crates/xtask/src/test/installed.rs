@@ -218,6 +218,7 @@ impl Life {
                 End::Shutdown("install"),
                 End::Crash("onward"),
                 End::Shutdown("again"),
+                End::Shutdown("last"),
                 End::Failure("a check that never passes", "epitaph-root: mounted", 60),
                 End::Shutdown("rejected"),
             ],

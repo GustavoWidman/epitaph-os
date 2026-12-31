@@ -104,7 +104,12 @@ pub fn run(name: &str, arguments: &[String]) -> i32 {
             Ok(status) => return status,
             Err(problem) => Err(problem),
         },
-        // These two are for the unit alone.
+        // For the unit that a switch starts, with the seconds until a second try.
+        ["switched", later] => match later.parse() {
+            Ok(seconds) => return switched(Duration::from_secs(seconds)),
+            Err(error) => Err(format!("{later}: {error}")),
+        },
+        // These two are for the other one alone.
         ["change"] => change(),
         ["restore"] => restore(),
         ["-h" | "--help"] => {
@@ -161,9 +166,7 @@ impl Found {
     /// Has `moments` see this look too.
     fn now(moments: &mut Moments) -> Result<Self, String> {
         let mut problems = Vec::new();
-        let left = fs::read_to_string(TRIAL).unwrap_or_default();
-        let left = left.trim();
-        if !matches!(left, "" | "0") {
+        if let Some(left) = trial() {
             problems.push(format!(
                 "nobody has confirmed that the running kernel works, \
                  and the machine resets in {left} s"
@@ -423,6 +426,40 @@ fn start_again() -> Result<i32, String> {
     // The unit may have been at work already.
     let _ = fs::remove_file(AGAIN);
     status
+}
+
+/// Starts the kernel of a switch that has just ended, with another try `later`
+/// if something stands in the way, such as a session or a build that is over
+/// then. Gives an exit status.
+fn switched(later: Duration) -> i32 {
+    thread::sleep(SEEN);
+    let status = start_once_confirmed();
+    if status == 0 {
+        return 0;
+    }
+    let seconds = later.as_secs();
+    println!("The running kernel stays. One more try follows in {seconds} s.");
+    thread::sleep(later);
+    start_once_confirmed()
+}
+
+/// The switch may come right after another one. If nobody confirms the kernel of
+/// that, the machine ends this wait.
+fn start_once_confirmed() -> i32 {
+    while trial().is_some() {
+        thread::sleep(TURN);
+    }
+    start(false).unwrap_or_else(|problem| {
+        eprintln!("{problem}");
+        1
+    })
+}
+
+/// The seconds that are left to confirm the running kernel, if nobody has.
+fn trial() -> Option<String> {
+    let left = fs::read_to_string(TRIAL).ok()?;
+    let left = left.trim();
+    (!matches!(left, "" | "0")).then(|| left.to_owned())
 }
 
 fn unit_state() -> Result<String, String> {

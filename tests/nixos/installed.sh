@@ -111,6 +111,25 @@ mains() {
     done
 }
 
+# has_kernel_of GENERATION: whether the kernel of its entry runs.
+has_kernel_of() {
+    system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
+    grep -qw "epitaph.system=$system" /proc/cmdline
+}
+
+# follower PROPERTY: what the unit has that starts the kernel of a switch.
+follower() {
+    systemctl show --value --property "$1" epitaph-next-kernel-on-switch
+}
+
+# follower_said PATTERN: that the last run of that unit did.
+follower_said() {
+    journalctl --sync
+    journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$(follower InvocationID)" |
+        tee /tmp/said
+    grep -q "$1" /tmp/said
+}
+
 # onward GENERATION [--again]: starts its kernel under the running services,
 # with the word also if it is the one that runs.
 onward() {
@@ -798,11 +817,95 @@ EOF
         started epitaph newer
         confirmed
         test "$(cat /var/lib/epitaph/crashes)" = 1
+        # The kernel of a switch starts by itself once that is over. This one
+        # takes a while, as a unit stops for it.
+        sleep=$(command -v sleep)
+        slow=/run/systemd/system/slow.service
+        cat > $slow <<EOF
+[Service]
+ExecStart=$BASH -c 'exec $sleep infinity 3< /dev/disk/by-label/epitaph-root'
+ExecStop=$sleep 5
+EOF
+        systemctl daemon-reload
+        systemctl start slow
+        to follows switch
+        has_kernel_of newer
+        mains | tee /tmp/mains
+        until [ "$(systemctl is-active slow)" = deactivating ]; do sleep 0.1; done
+        # The next switch waits for it, and has a kernel of its own.
+        to overtakes switch
+        grep 'waiting for the end of another switch or of a change' /tmp/switch
+        has_kernel_of follows
+        until has_kernel_of overtakes; do sleep 0.1; done
+        until [ "$(follower ActiveState)" = inactive ]; do sleep 0.1; done
+        test "$(follower Result)" = success
+        mains | cmp - /tmp/mains
+        test "$(readlink /run/booted-system)" = "$(readlink /run/current-system)"
+        systemctl is-active slow
+        systemctl stop slow
+        rm $slow
+        systemctl daemon-reload
+        until [ "$(cat /proc/sys/kernel/epitaph_trial)" = 0 ]; do sleep 0.1; done
+        confirmed
+        until systemctl is-active epitaph-confirm; do sleep 0.1; done
+        systemctl --failed --no-legend --plain | tee /tmp/failed
+        test ! -s /tmp/failed
+        remember
+
+        # The same switch again has no other kernel, and a test starts none.
+        last=$(follower InvocationID)
+        to overtakes switch
+        until [ "$(follower InvocationID)" != "$last" ]; do sleep 0.1; done
+        until [ "$(follower ActiveState)" = inactive ]; do sleep 0.1; done
+        test "$(follower Result)" = success
+        follower_said ' runs already\.$'
+        last=$(follower InvocationID)
+        to follows test
+        to overtakes test
+        test "$(follower InvocationID)" = "$last"
+
+        # Something is in the way, also at the second try.
+        soon=/run/systemd/system/epitaph-next-kernel-on-switch.service.d
+        mkdir $soon
+        cat > $soon/soon.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/run/current-system/sw/bin/epitaph-next-kernel switched 1
+EOF
+        systemctl daemon-reload
+        admin 'exec sleep 1000 3< /dev/disk/by-label/epitaph-root' &
+        until pgrep -x sleep -a | grep -q ' 1000$'; do sleep 0.1; done
+        to follows switch
+        until [ "$(follower ActiveState)" = failed ]; do sleep 0.1; done
+        follower_said '^The running kernel stays\. One more try follows in 1 s\.$'
+        test "$(grep -c '^ *session-.*\.scope: ' /tmp/said)" = 2
+        has_kernel_of overtakes
+        test "$(cat /sys/kernel/kexec_loaded)" = 0
+        whole
+        pkill -f '^sleep 1000$'
+        wait $! || :
+        next last
+        ;;
+    last)
+        # The firmware starts what the last switch chose.
+        started epitaph follows
+        confirmed
+        test "$(cat /var/lib/epitaph/crashes)" = 1
+        # A unit as that of an older service manager, which starts a kernel that
+        # runs already and leaves the name of the booted system as it was.
+        old=/run/systemd/system/epitaph-next-kernel.service.d
+        mkdir $old
+        cat > $old/old.conf <<EOF
+[Service]
+ExecStartPre=$(command -v touch) /run/epitaph/next-kernel-again
+ExecStartPost=$(command -v ln) -sfn $(readlink /run/booted-system) /run/booted-system
+EOF
+        systemctl daemon-reload
+        runs_already
         to brief switch
         # No check passes from now on.
         : > $test/hold
-        # Only its deadline is another one.
-        onward brief --again
+        onward brief
         held
         next rejected
         # The service manager restarts the machine before the deadline, and the
@@ -812,7 +915,7 @@ EOF
     rejected)
         started linux one
         answered
-        logged again epitaph
+        logged last epitaph
         falls_back one
         grep -A 1 '^installed: ' /tmp/status | grep -q 'its boot failed'
         next end

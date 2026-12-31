@@ -1,8 +1,8 @@
 # The generations of the `nixos-installed` boots, a machine with systemd-boot.
-# `plain` is NixOS alone, `one` and `two` have Epitaph beside it. Epitaph
-# fails in each of the others in a way of its own, while NixOS starts from all
-# of them. `newer` and `hangs` have another release of Epitaph. The boots are in
-# crates/xtask/src/test/installed.rs.
+# `plain` is NixOS alone. `one`, `two`, `follows` and `overtakes` have Epitaph
+# beside it. Epitaph fails in each of the others in a way of its own, while NixOS
+# starts from all of them. `newer`, `overtakes`, `brief` and `hangs` have another
+# release of Epitaph. The boots are in crates/xtask/src/test/installed.rs.
 {
   target,
   # What `cargo xtask package` makes.
@@ -137,6 +137,10 @@ let
       [ ! -e /var/lib/installed-test/hold ]
     '';
   };
+  follows = {
+    imports = [ installed ];
+    boot.epitaph.nextKernelOnSwitch = true;
+  };
   other = { lib, ... }: { boot.epitaph.package = lib.mkForce (builtins.storePath release); };
   # Has the script stand in for the service manager.
   init = pkgs: script: ''
@@ -168,6 +172,9 @@ rec {
     # The first hang after a confirmation leads to NixOS.
     strict = machine "strict" { imports = [ installed ]; boot.epitaph = { watchdog = 30; restarts = 0; }; };
     newer = machine "newer" { imports = [ installed other ]; };
+    # A switch to either starts its kernel. Each has one of its own.
+    follows = machine "follows" follows;
+    overtakes = machine "overtakes" { imports = [ follows other ]; };
     # Its boot has to be confirmed within 40 seconds, or the service manager
     # restarts the machine.
     brief = machine "brief" ({ lib, ... }: {

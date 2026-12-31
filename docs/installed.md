@@ -56,6 +56,7 @@ The result is the same system. The [releases](https://github.com/GustavoWidman/e
 - `boot.epitaph.patience` is how many seconds those checks may fail in a row on a confirmed machine before it restarts, 1800 by default. `null` turns that off.
 - `boot.epitaph.watchdog` is how many seconds after a hang of the kernel or of the service manager a confirmed machine resets, 300 by default. `null` turns that off. A change takes effect at the next start of Epitaph.
 - `boot.epitaph.restarts` is how many times in a row the machine starts Epitaph again after a boot that was confirmed and then ended in a crash, a hang or a power cut, 3 by default. After one more it starts NixOS. With 0 [the first such end](#a-confirmed-boot-that-ends-badly) leads to NixOS.
+- `boot.epitaph.nextKernelOnSwitch`, off by default, has a switch also start [the kernel that it brings](#the-kernel-of-a-switch), under the running services.
 
 ## Requirements
 
@@ -89,7 +90,7 @@ On NixOS, `switch-to-configuration` does what it always did. It first removes a 
 
 A generation without the module can be switched to from Epitaph as well, with `switch`, `test` or `boot`. Its `switch` starts its services under the running service manager and kernel of Epitaph, and makes NixOS the default, which the next start then gets. A switch back to a generation with the module works from there and from NixOS. The switch may run in an SSH session, as deployment tools have it. The session outlives the restart of sshd and dhcpcd, but on the way to the generation without the module new connections wait for several seconds: dhcpcd then has NixOS's settings, with which it [checks its address](nixos.md) before it uses it.
 
-A generation with another release of Epitaph waits for the next start. The switch starts its services, leaves the running kernel and service manager alone and gives the new entry its one try. If the new release fails, the machine starts [the NixOS that ran last](#the-nixos-to-return-to), not the release that ran before.
+A generation with another release of Epitaph waits for the next start, or for [one of its kernel alone](#the-kernel-of-a-switch). The switch starts its services, leaves the running kernel and service manager alone and gives the new entry its one try. If the new release fails, the machine starts [the NixOS that ran last](#the-nixos-to-return-to), not the release that ran before.
 
 To tell whether a restart is due, compare the links `kernel` and `initrd` of `/run/booted-system` and `/run/current-system`. On Epitaph they name its kernel and its initramfs. They change with each release, also with one whose kernel has the same bytes. Once another kernel has started [under the running services](#without-the-firmware), `/run/booted-system` names the system of that one. `kernel-modules` is there too and always the same, as Epitaph has no modules. The links right in a generation, such as those of `/nix/var/nix/profiles/system`, are those of Linux, so on Epitaph a tool has to read them in `/nix/var/nix/profiles/system/epitaph`. The module has `system.autoUpgrade` do that. With `allowReboot` it restarts the machine for another release of Epitaph and for a generation without the module, but not for another kernel of Linux. If a release of NixOS compares in another way, the evaluation fails and names the option to turn off.
 
@@ -138,6 +139,22 @@ That NixOS stays until another takes its place, even if its generation goes, by 
 `epitaph-next-kernel start` starts the kernel of the same entry [under the running services](nixos.md#a-new-kernel-under-the-running-services). That counts as the end of one boot, in order, and the start of another. The new kernel has its own deadline, and `epitaph-confirm.service` starts again, runs its checks and confirms it. Until then the tool refuses another change. If the checks do not pass, the service manager restarts the machine before the deadline, and if the kernel panics, it resets after five seconds. In both cases the firmware starts the same entry once more, which takes the try, and NixOS after that. The kernel of before does not come back.
 
 Both commands need an entry with a try left, and each switch gives one to the entry that it installs. With `boot.epitaph.restarts = 0` a confirmed boot has none left, so they work after a switch and refuse until the next.
+
+### The kernel of a switch
+
+With this, a `nixos-rebuild switch` on Epitaph that brings another kernel also starts it under the running services:
+
+```nix
+boot.epitaph.nextKernelOnSwitch = true;
+```
+
+The switch comes to its end first, and its result does not depend on the kernel. Five seconds later `epitaph-next-kernel-on-switch.service` does what `epitaph-next-kernel start` does. So nothing happens if the kernel is the one that runs, and `journalctl -u epitaph-next-kernel-on-switch` then names the settings that the new generation has for it, if they are others. The new kernel has to be confirmed [as after any start](#without-the-firmware). Nothing starts a kernel after `boot`, `test` or `dry-activate`, at a boot, after a switch from NixOS, or if `switch` ends with an error, also with one about a single unit that failed.
+
+If something is in the way, the machine goes on with the kernel that it has, and all units are there again. The service says why, and tries once more after ten minutes, when a session or a build may be over. If that is refused too, the service has failed, which a monitor of failed units sees, and the kernel waits for the next switch or start of the machine.
+
+A switch that begins while the kernel changes waits for the end of that. One right after another is no problem either: its kernel starts once the one before it is confirmed.
+
+This needs no restart of the machine first, also not with a service manager from a release without this option. Whether there is something to start is up to the command of the new generation. Only the change itself is done by [the program of the boot](nixos.md#a-new-kernel-under-the-running-services).
 
 ### A boot that fails
 
