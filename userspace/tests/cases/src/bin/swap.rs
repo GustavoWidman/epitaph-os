@@ -174,6 +174,7 @@ fn run(case: &str, disk: &str, seed: u64, steps: Option<usize>) {
         "killed" => killed(disk),
         "low" => low(disk),
         "swappiness" => swappiness(disk),
+        "who_asks" => who_asks(),
         _ => fail(format!("no case {case}")),
     }
 }
@@ -1592,6 +1593,42 @@ fn swappiness(disk: &str) {
     set(60);
     let _ = fs::remove_file(FILE);
     area.off();
+}
+
+/// With `vm.oom_kill_allocating_task` a machine without swap that is out of memory
+/// ends who asks for more, and not a larger program that rests.
+fn who_asks() {
+    const SETTING: &str = "/proc/sys/vm/oom_kill_allocating_task";
+    must(fs::write(SETTING, "1"), SETTING);
+    must_lock();
+    let [is_held] = shared::<1>();
+    let all = pages_of(memory());
+    let large = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        let held = private(all / 2);
+        fill(&held, 0..all / 2, 9);
+        is_held.store(1, Ordering::SeqCst);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    until("the large one", || is_held.load(Ordering::SeqCst) == 1);
+    let asks = sys::spawn(|| {
+        end_with_parent();
+        unlock();
+        let more = private(all);
+        fill(&more, 0..all, 10);
+        0
+    });
+    let status = sys::wait(asks);
+    let lives = !has_ended(large);
+    // SAFETY: the process is a child that nobody waited for.
+    unsafe { sys::kill(large, SIGKILL) };
+    sys::wait(large);
+    must(fs::write(SETTING, "0"), SETTING);
+    check("the one that asks", sys::term_signal(status), Some(SIGKILL));
+    check("the larger one lives", lives, true);
 }
 
 /// A program writes a file of twice the memory that is left and reads it, while

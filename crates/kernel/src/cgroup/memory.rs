@@ -2348,6 +2348,10 @@ fn standing(process: &Process, now: Instant) -> Standing {
 /// process when it is out of memory, and 2 also when a group is at its limit.
 pub static PANIC: AtomicU32 = AtomicU32::new(0);
 
+/// `/proc/sys/vm/oom_kill_allocating_task`: whether a machine out of memory ends
+/// who asks for more, and not whose end frees the most.
+pub static END_CALLER: AtomicU32 = AtomicU32::new(0);
+
 fn panic_if_asked(short: Short) {
     match (PANIC.load(Ordering::Relaxed), short) {
         (0, _) | (1, Short::Group(_)) => {}
@@ -2384,7 +2388,13 @@ fn end_one(short: Short, pages: u64) -> Room {
         .iter()
         .filter(|(standing, process)| *standing != Standing::Lost && may_end(process));
     let scored = candidates.filter_map(|one| Some((badness(&one.1, total)?, one)));
-    let Some((_, (standing, victim))) = scored.max_by_key(|&(score, _)| score) else {
+    let ends_caller = matches!(short, Short::Machine) && END_CALLER.load(Ordering::Relaxed) != 0;
+    let caller = (ends_caller && sched::current().user().is_some())
+        .then(|| process::current().process().pid());
+    let order = |&(score, (_, process)): &(i64, &(Standing, Arc<Process>))| {
+        (caller == Some(process.pid()), score)
+    };
+    let Some((_, (standing, victim))) = scored.max_by_key(order) else {
         say_what_is_left(short, pages);
         panic_if_asked(short);
         short.count(Event::Out);
