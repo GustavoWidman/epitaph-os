@@ -85,9 +85,6 @@ pub fn perf_event_open(attr: u64, pid: Pid, on: i32, group: i32, flags: u64) -> 
         kernel: !attr.has(Flags::EXCLUDE_KERNEL),
         whole_cpu: false,
     })?;
-    if attr.has(Flags::NAMESPACES) && !perf::is_privileged() {
-        return Err(Errno::EACCES);
-    }
     if flags & OF_CGROUP != 0 {
         // Those that have a control group on a CPU to count.
         return Err(match pid == -1 || on == -1 {
@@ -112,15 +109,21 @@ pub fn perf_event_open(attr: u64, pid: Pid, on: i32, group: i32, flags: u64) -> 
         return Err(Errno::ENOENT);
     }
     let what = Software::numbered(attr.config)?;
-    if attr.samples() {
-        return Err(Errno::EOPNOTSUPP);
+    if attr.has(Flags::FREQ) {
+        perf::check_rate(attr.period)?;
     }
+    perf::check_sample(&attr)?;
     let leader = group.as_ref().filter(|_| flags & NO_GROUP == 0);
-    if group.is_some() && flags & OUTPUT != 0 {
-        return Err(Errno::EINVAL);
-    }
+    let output = group.as_ref().filter(|_| flags & OUTPUT != 0);
+    let pids = current().process().pid_ns().clone();
     let open = |target: &Target| -> Result<EventFile> {
-        Event::open(attr, what, target, leader).map(EventFile)
+        let event = Event::open(attr, what, target, leader, pids.clone())?;
+        // From here on whatever fails closes it.
+        let file = EventFile(event);
+        if let Some(output) = output {
+            file.0.follow_output(Some(output))?;
+        }
+        Ok(file)
     };
     let file = match (task, cpu) {
         // Whatever is opened for a program that is gone by then is closed again.

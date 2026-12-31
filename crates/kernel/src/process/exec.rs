@@ -19,9 +19,12 @@ use crate::{
     cgroup::memory,
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Strings},
     fs, futex,
-    mm::user::{
-        layout::{Layout, RANDOMIZE},
-        FileObject, MemoryObject,
+    mm::{
+        user::{
+            layout::{Layout, RANDOMIZE},
+            FileObject, MemoryObject,
+        },
+        USER_END,
     },
     perf,
     sched::{self, Task},
@@ -167,6 +170,8 @@ pub fn execve(
     thread.rseq.forget();
     thread.finish_vfork();
     thread.set_comm(&comm);
+    perf::named(current.task(), true);
+    perf::mapped(thread, &thread.mm(), 0..USER_END);
     let fresh = CurrentArch::new_user_context();
     unsafe { CurrentArch::restore_user_context(&fresh) };
     thread.trace().drop_breakpoints();

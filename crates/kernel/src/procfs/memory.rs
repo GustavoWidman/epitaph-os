@@ -59,7 +59,7 @@ fn offset_without_file(vma: &Vma) -> u64 {
 }
 
 /// The offset, device, inode number and name that a mapping is listed with.
-fn describe(vma: &Vma, root: &vfs::Path) -> (u64, vfs::Dev, u64, Vec<u8>) {
+pub fn describe(vma: &Vma, root: &vfs::Path) -> (u64, vfs::Dev, u64, Vec<u8>) {
     let file = match &vma.backing {
         Backing::Object { object, first_page } => object.file().map(|file| (file, *first_page)),
         Backing::Anonymous => None,

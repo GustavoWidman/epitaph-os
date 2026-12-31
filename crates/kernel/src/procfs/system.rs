@@ -1013,6 +1013,24 @@ static SYS_KERNEL: Table = Table {
         ("panic_on_oops", Entry::Control(|| line(1), ignore)),
         ("ns_last_pid", Entry::NextId(NextId::Pid)),
         (
+            "perf_event_max_sample_rate",
+            Entry::Control(
+                || line(perf::MOST_IN_A_SECOND.load(Ordering::Relaxed).into()),
+                |text| set_policy(&perf::MOST_IN_A_SECOND, 1..=i32::MAX as u32, text),
+            ),
+        ),
+        (
+            "perf_event_mlock_kb",
+            Entry::Control(
+                || line(perf::RING_KIB.load(Ordering::Relaxed).into()),
+                |text| set_policy(&perf::RING_KIB, 0..=i32::MAX as u32, text),
+            ),
+        ),
+        (
+            "perf_event_max_stack",
+            Entry::File(|| line(perf::DEEPEST as u64)),
+        ),
+        (
             "perf_event_paranoid",
             Entry::Control(
                 || format!("{}\n", perf::PARANOID.load(Ordering::Relaxed)),

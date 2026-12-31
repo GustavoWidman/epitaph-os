@@ -1475,7 +1475,7 @@ impl Mm {
         };
         resolved?;
         thread.faults.count(has_read);
-        perf::fault(thread, has_read, from);
+        perf::fault(thread, address.as_u64(), has_read, from);
         Ok(())
     }
 
