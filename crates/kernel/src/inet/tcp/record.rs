@@ -178,6 +178,7 @@ impl TcpSocket {
             order: _,
             // Nobody waits.
             head: _,
+            reads: _,
             // `before` has its number.
             net: _,
             me: _,

@@ -1469,13 +1469,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
                 SocketOption::SO_RCVLOWAT => {
                     let number = read_int(value, length)?;
-                    let size = super::net::low_water(number) as usize;
-                    let size = if matches!(socket, Socket::Tcp(_)) {
-                        size.min(buffers(&socket).1 / 2)
-                    } else {
-                        size
-                    };
-                    set_common(&socket, |options| options.low_water = size as u32);
+                    let size = super::net::low_water(number) as u32;
+                    match &socket {
+                        Socket::Tcp(socket) => socket.set_low_water(size as usize),
+                        _ => set_common(&socket, |options| options.low_water = size),
+                    }
                 }
                 _ => return Err(Errno::ENOPROTOOPT),
             },

@@ -18,7 +18,7 @@ use alloc::{
 use core::{
     net::{IpAddr, SocketAddr},
     ops::{Deref, DerefMut, Range},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -557,6 +557,15 @@ impl State {
         connection.readable().saturating_sub(start)
     }
 
+    /// Whether a program that waits for as much as `SO_RCVLOWAT` says has
+    /// something to read, be it the end.
+    fn is_worth_reading(&self, connection: &Connection) -> bool {
+        let least = self.options.common.low_water as usize;
+        connection.is_worth_reading(self.unread(connection, 0), least)
+            || connection.fin_received()
+            || self.read_shut
+    }
+
     fn room(&self) -> usize {
         self.options.receive_space()
     }
@@ -692,6 +701,8 @@ pub struct TcpSocket {
     order: order::Order,
     /// A queue of a native program serves the connection.
     is_served: AtomicBool,
+    /// Calls that wait for data. Each may want less than `SO_RCVLOWAT` says.
+    reads: AtomicU16,
     pub family: Family,
     me: Weak<TcpSocket>,
     pub net: Net,
@@ -849,6 +860,7 @@ impl TcpSocket {
             inode,
             destination: turns::Destination::default(),
             is_served: AtomicBool::new(false),
+            reads: AtomicU16::new(0),
             order: order::Order::default(),
         })
     }
@@ -1869,7 +1881,11 @@ impl TcpSocket {
             };
             let deadline = *deadline.get_or_insert_with(|| self.timeout(false));
             let restart = Restart::unless_timed(deadline);
-            match self.head.wait(READABLE, deadline, restart, ready) {
+            // Before it looks once more: from there on, any byte wakes it.
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let woken = self.head.wait(READABLE, deadline, restart, ready);
+            self.reads.fetch_sub(1, Ordering::Relaxed);
+            match woken {
                 Ok(Some(())) => {}
                 Ok(None) => {
                     return if copied > 0 {
@@ -2244,6 +2260,25 @@ impl TcpSocket {
         out.flush();
     }
 
+    /// `SO_RCVLOWAT`: programs hear of data once there are so many `bytes`, but
+    /// no more than half of what there is room for.
+    pub fn set_low_water(&self, bytes: usize) {
+        let is_enough = {
+            let state = &mut *self.state.lock();
+            let common = &mut state.options.common;
+            let room = common.receive_buffer.unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER);
+            let mark = bytes.min(room / 2).max(1) as u32;
+            let before = core::mem::replace(&mut common.low_water, mark);
+            if let Phase::Connected(connection) = &mut state.phase {
+                connection.config.low_water = mark;
+            }
+            mark < before && self.is_awaited(state)
+        };
+        if is_enough {
+            self.head.notify(READABLE);
+        }
+    }
+
     /// Takes the pending error, for `SO_ERROR`.
     pub fn take_error(&self) -> Option<Errno> {
         match &mut self.state.lock().phase {
@@ -2345,10 +2380,7 @@ impl TcpSocket {
                     if connection.urgent_pending() {
                         ready = ready | PollEvents::PRI;
                     }
-                    if state.unread(connection, 0) >= state.options.common.low_water as usize
-                        || connection.fin_received()
-                        || read_shut
-                    {
+                    if state.is_worth_reading(connection) {
                         ready = ready | READABLE;
                     }
                     if connection.fin_received() || read_shut {
@@ -2427,6 +2459,14 @@ impl TcpSocket {
         state.timer = Some(timer::arm(deadline, self.this()));
     }
 
+    /// Whether somebody may wait for no more than what there is to read.
+    fn is_awaited(&self, state: &State) -> bool {
+        let Phase::Connected(connection) = &state.phase else {
+            return true;
+        };
+        state.is_worth_reading(connection) || self.reads.load(Ordering::Relaxed) > 0
+    }
+
     /// What a change of the connection leaves to do outside the lock.
     fn after(&self, state: &mut State, mut events: Events) -> After {
         events |= self.close_if_over(state);
@@ -2434,6 +2474,11 @@ impl TcpSocket {
             notify: poll_events(events),
             ..After::default()
         };
+        let is_over = events.has(Events::ERROR) || events.has(Events::CLOSED);
+        if events.has(Events::READABLE) && !is_over && !self.is_awaited(state) {
+            let readable = READABLE | PollEvents::RDHUP;
+            after.notify = PollEvents(after.notify.0 & !readable.0);
+        }
         if events.has(Events::URGENT_POINTER) {
             after.urgent = state.notice.upgrade();
         }

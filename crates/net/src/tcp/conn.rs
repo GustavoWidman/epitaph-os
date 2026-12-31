@@ -726,6 +726,14 @@ impl Connection {
         self.ack_now
     }
 
+    /// Whether `ready` bytes are worth reading for a program that waits for
+    /// `least`: also fewer if no more come before it reads, because the window
+    /// is closed or there is no memory. `tcp_epollin_ready` of Linux.
+    pub fn is_worth_reading(&self, ready: usize, least: usize) -> bool {
+        let left = self.rcv_adv.since(self.rcv_nxt);
+        ready > 0 && (ready >= least || self.is_short || left <= self.rcv_mss as usize)
+    }
+
     /// Decides when the data that just came is acknowledged,
     /// `__tcp_ack_snd_check` of Linux. More than one segment is at once if the
     /// peer may then send as much again. If not, the program is behind, and its
@@ -2161,7 +2169,11 @@ impl Connection {
                     false => Counter::OutOfOrderDrop,
                 });
                 self.ack_now = true;
-                return Events::NONE;
+                // A program that waits for more has to read what there is.
+                return match self.receive.ready() {
+                    0 => Events::NONE,
+                    _ => Events::READABLE,
+                };
             }
             let length = payload.len();
             self.is_seen = false;
@@ -4732,7 +4744,9 @@ mod tests {
         assert_eq!(rx.input(LATER, &sent[0], &mut wire), Events::READABLE);
         assert_eq!(kept(&rx), (mss, mss));
         wire.clear();
-        assert_eq!(rx.input(LATER, &sent[1], &mut wire), Events::NONE);
+        assert!(!rx.is_worth_reading(0, 1));
+        assert!(rx.is_worth_reading(mss, 2 * mss));
+        assert_eq!(rx.input(LATER, &sent[1], &mut wire), Events::READABLE);
         assert_eq!(kept(&rx), (mss, mss));
         assert_eq!(segment(wire.pop().unwrap()).header.ack, (start + mss).0);
         assert_eq!(rx.read(mss).unwrap().len(), mss);
@@ -4745,6 +4759,23 @@ mod tests {
         assert_eq!(rx.read(mss).unwrap().len(), mss);
         rx.input(LATER, &sent[2], &mut wire);
         assert_eq!(kept(&rx), (2 * mss, 2 * mss));
+    }
+
+    #[test]
+    fn little_is_worth_reading_once_the_window_is_closed() {
+        let (mut tx, mut rx) = connected(Config {
+            receive_buffer: 32 << 10,
+            ..Config::default()
+        });
+        let window = |rx: &Connection| rx.rcv_adv.since(rx.rcv_nxt);
+        let count = window(&rx) / tx.mss();
+        for segment in burst(&mut tx, count) {
+            assert!(!rx.is_worth_reading(rx.readable(), 1 << 30));
+            rx.input(LATER, &segment, &mut Vec::new());
+            assert!(rx.is_worth_reading(rx.readable(), rx.readable()));
+        }
+        assert!(window(&rx) <= rx.rcv_mss as usize);
+        assert!(rx.is_worth_reading(rx.readable(), 1 << 30));
     }
 
     #[test]
