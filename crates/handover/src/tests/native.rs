@@ -4,7 +4,13 @@
 use alloc::{string::ToString, vec, vec::Vec};
 
 use super::sample;
-use crate::{need::Costs, parts::*, Record};
+use crate::{
+    need::Costs,
+    parts::*,
+    section::MOST_BYTES,
+    wire::{Field, Output},
+    Record,
+};
 
 const POOL: u32 = 21;
 /// The one of a queue that lends nothing.
@@ -436,6 +442,27 @@ fn events_lend_what_is_lent() {
             of(record, 0, 1).handle = 7 << 20 | 2
         }),
     ]);
+}
+
+fn len_of(section: &impl Field) -> usize {
+    let mut body = Output::default();
+    section.put(&mut body).unwrap();
+    body.len()
+}
+
+/// Whatever each of them is, a section takes that many.
+#[test]
+fn a_section_has_room_for_the_most() {
+    let mut record = sample::x86();
+    let handles = &mut record.handles[0];
+    handles.handles = vec![handles.handles[1].clone(); Handles::MOST];
+    let len = len_of(handles);
+    assert!(len <= MOST_BYTES && len + len / Handles::MOST > MOST_BYTES);
+
+    let events = &mut record.queue_events[0];
+    events.events = vec![events.events[0].clone(); QueueEvents::MOST];
+    let len = len_of(events);
+    assert!(len <= MOST_BYTES && len + len / QueueEvents::MOST > MOST_BYTES);
 }
 
 #[test]
