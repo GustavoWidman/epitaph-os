@@ -163,6 +163,13 @@ pub(crate) fn run_probe_loop() -> ! {
 extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
     if vector >= FIRST_IRQ_VECTOR {
+        if !frame.is_from_user() && crate::firmware::makes_last_calls() {
+            apic::end_last(vector);
+            if let Some(status) = crate::firmware::overdue(firmware::is_called()) {
+                firmware::end_call(frame, status);
+            }
+            return;
+        }
         let from = if frame.is_from_user() {
             uaccess::close_user_pages();
             Interrupted::User

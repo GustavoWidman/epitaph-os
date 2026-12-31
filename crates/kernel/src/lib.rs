@@ -284,6 +284,7 @@ fn finish_boot(_left: Option<Box<Record>>) {
     time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
+    firmware::crash::start();
     device::probe(&[]);
     netdev::backlog::start();
     netdev::bridge::start();
@@ -300,6 +301,7 @@ fn finish_boot(left: Option<Box<Record>>) {
     time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
+    firmware::crash::start();
     if let Some(record) = &left {
         expect_what_was_left(record);
     }

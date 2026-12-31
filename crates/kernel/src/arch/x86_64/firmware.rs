@@ -6,7 +6,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{fpu, user::TrapFrame};
 
-/// The stack pointer to go back to when the service is done or has failed.
+/// The stack pointer to go back to when the service is done or has failed, or
+/// 0 while none runs.
 #[unsafe(no_mangle)]
 static X86_64_FIRMWARE_STACK: AtomicU64 = AtomicU64::new(0);
 
@@ -40,6 +41,7 @@ x86_64_firmware_call:
     .global x86_64_firmware_return
 x86_64_firmware_return:
     mov rsp, [rip + X86_64_FIRMWARE_STACK]
+    mov qword ptr [rip + X86_64_FIRMWARE_STACK], 0
     cld
     pop r15
     pop r14
@@ -70,7 +72,13 @@ pub(crate) unsafe fn call(service: u64, arguments: &[u64; 5]) -> u64 {
     unsafe { x86_64_firmware_call(service, arguments) }
 }
 
-/// Has the call that raised the exception in `frame` return `status`.
+/// Whether a service runs that [`end_call`] can end.
+pub(super) fn is_called() -> bool {
+    X86_64_FIRMWARE_STACK.load(Ordering::Relaxed) != 0
+}
+
+/// Has the call return `status` that raised the exception in `frame` or that
+/// its interrupt came in.
 pub(super) fn end_call(frame: &mut TrapFrame, status: u64) {
     frame.rax = status;
     frame.rip = x86_64_firmware_return as *const () as u64;

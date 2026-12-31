@@ -13,7 +13,7 @@ use core::{
 
 use alloc::sync::Arc;
 pub use klog::Level;
-use klog::{Priority, Ring};
+use klog::{Priority, Ring, TEXT_MAX};
 use spin::Once;
 use vfs::PollEvents;
 
@@ -171,6 +171,28 @@ pub(crate) fn tail(text: &mut [u8]) -> usize {
             *end = b'\n';
             len += 1;
         }
+        next = after;
+    }
+    len
+}
+
+/// Fills `out` with the lines of the last messages that fit, as `syslog(2)`
+/// gives them, and returns how long they are: nothing while a hung CPU keeps
+/// the log.
+pub(crate) fn last_lines(out: &mut [u8]) -> usize {
+    let mut text = [0; TEXT_MAX];
+    let Some(log) = LOG.lock_patiently() else {
+        return 0;
+    };
+    let mut len = 0;
+    let mut next = log.last(log.first(), out.len());
+    while let Some((record, after)) = log.read(next, &mut text) {
+        record.write_lines(&text[..record.len], &mut |bytes| {
+            if let Some(place) = out.get_mut(len..len + bytes.len()) {
+                place.copy_from_slice(bytes);
+                len += bytes.len();
+            }
+        });
         next = after;
     }
     len

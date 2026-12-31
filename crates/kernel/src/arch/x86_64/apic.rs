@@ -61,6 +61,7 @@ const ICR_STARTUP: u32 = 0b110 << 8;
 const SPURIOUS: u32 = 0xf0;
 /// The first of eight registers with a bit for each interrupt being served.
 const IN_SERVICE: u32 = 0x100;
+const TASK_PRIORITY: u32 = 0x80;
 const VERSION: u32 = 0x30;
 const LVT_TIMER: u32 = 0x320;
 const LVT_THERMAL: u32 = 0x330;
@@ -454,6 +455,26 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         mask_line(vector);
     }
     acknowledge();
+}
+
+/// Has this CPU take only the interrupts with the highest vectors, which are
+/// the timer's and the one between CPUs, and forget those that it serves.
+pub(super) fn let_only_timer_in() {
+    end_served();
+    write(TASK_PRIORITY, u32::from(MSI_VECTORS.end - 1));
+}
+
+#[cfg(feature = "ktest")]
+pub(super) fn let_all_in() {
+    write(TASK_PRIORITY, 0);
+}
+
+/// Ends an interrupt that came after [`let_only_timer_in`], and does nothing
+/// else for it.
+pub(super) fn end_last(vector: u8) {
+    if matches!(vector, TIMER_VECTOR | KICK_VECTOR) {
+        acknowledge();
+    }
 }
 
 /// Says that this CPU has served the interrupt it was last sent.

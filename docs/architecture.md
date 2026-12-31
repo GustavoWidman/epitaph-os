@@ -482,6 +482,20 @@ A service that raises an exception, such as a page fault, ends that call instead
 
 `efivarfs` shows the variables as files, `Name-GUID`, with the attributes in four bytes before the contents. The machine mounts it at `/sys/firmware/efi/efivars`. The kernel asks for the names when it is mounted, not at boot, and for the contents at each read. A write replaces the variable as a whole, or adds to it with the attribute for that, and one without contents removes it. The rest is as on Linux: a file is immutable unless the kernel knows the variable as one that programs set, so `rm -rf` harms no machine; the values of the known ones have to look right; nothing can be renamed; a user other than root reads at most 100 variables a second, since a call may stop every CPU; and on `x86_64` a write must leave 5 KiB of the store free, because some machines never start again with a full one, unless `efi_no_storage_paranoia` is given. Only root of the initial user namespace can mount it.
 
+### The last lines of a failure
+
+A kernel that fails writes the end of its log into the firmware's variables, after its report and before the reset. So does one that [a trial](boot.md#a-boot-on-trial) or [the watchdog](boot.md#the-watchdog) ends, and one whose PID 1 exits. The variables have the names, the GUID and the contents of Linux's `efi_pstore`: `dump-type0-PART-1-SECONDS-D`, each with up to 1 KiB that begins with `Panic#1 PartN`, the newest lines in part 1. So a Linux that starts next reads what Epitaph left, and the other way round. Epitaph writes the text as it is, and reads what Linux compressed too.
+
+The `pstore` filesystem at `/sys/fs/pstore` has a file for each variable, `dmesg-efi_pstore-NUMBER`. Whoever removes the file removes the variable. The kernel asks the firmware for them when somebody first looks into the directory, so that the mount itself holds up neither a boot nor a hot restart. systemd's `systemd-pstore.service` does that at every start and puts the text under `/var/lib/systemd/pstore`. At boot the kernel says in its log how many parts there are.
+
+There is firmware that never starts again once its store is full. So the kernel asks at boot, and after each change of a variable, how much room there is, and a failure writes at most 8 parts and only as many as leave half of the store free. If nobody removes the parts, those of the first failures stay and later ones find no room.
+
+A failure takes no memory and no lock that a stopped CPU could have. The boot made the address space for the calls, a stack and the buffers. If a call to the firmware was under way on any CPU, or one failed before, the kernel makes none. The firmware has 10 seconds for all parts. The CPU's timer is set for that before the first call, and is the only interrupt that comes meanwhile, also if the failure was in an interrupt handler. When the time is up in the middle of a call, the call ends like one that raised an exception, and the reset comes as usual. Only a firmware that masks interrupts and then hangs is out of reach.
+
+A failure before the kernel has asked for the room leaves nothing, nor does one between the stop of the devices for [a hot restart](boot.md#starting-another-kernel) and the next kernel's own look.
+
+### The firmware's clock
+
 The firmware's clock sets the wall clock at boot on a machine without one that the kernel reads itself, which costs one call. The clock is then `/dev/rtc0`, with `rtc-efi.0` as its device, and `RTC_SET_TIME` sets it. It has no alarm and no interrupt.
 
 ## Looking into a hung machine
