@@ -534,7 +534,7 @@ pub(crate) fn ram_device_with(
         dev: Dev::new(254, 240),
         minor: None,
         start: 0,
-        sectors,
+        sectors: sectors.into(),
         partition: None,
         removed: Default::default(),
         swap: Default::default(),

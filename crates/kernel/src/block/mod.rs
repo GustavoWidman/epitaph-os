@@ -513,9 +513,10 @@ pub struct BlockDevice {
     pub dev: Dev,
     /// Its minor number, if that is an extended one.
     pub minor: Option<Taken>,
-    /// Where it starts on the disk, and its length, in sectors.
+    /// Where it starts on the disk, in sectors.
     pub start: u64,
-    pub sectors: u64,
+    /// Its length in sectors. `BLKPG` changes that of a partition in use.
+    pub sectors: AtomicU64,
     /// What the table says of it, for a partition.
     pub partition: Option<Partition>,
     /// An opener may have found this device just before its removal.
@@ -565,7 +566,7 @@ impl BlockDevice {
                 return media.sectors.load(Ordering::Acquire);
             }
         }
-        self.sectors
+        self.sectors.load(Ordering::Acquire)
     }
 
     /// Whether programs may not write to it, nor mount it to write.
@@ -1345,7 +1346,7 @@ pub(crate) fn whole_disk(disk: Disk, number: impl Into<Number>) -> Arc<BlockDevi
         dev,
         minor,
         start: 0,
-        sectors: disk.sectors,
+        sectors: disk.sectors.into(),
         partition: None,
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),
