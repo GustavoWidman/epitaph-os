@@ -191,6 +191,7 @@ numbers! {
     openat2 437 437
     personality 135 92
     pidfd_getfd 438 438
+    perf_event_open 298 241
     pidfd_open 434 434
     pidfd_send_signal 424 424
     pipe2 293 59
