@@ -10,7 +10,7 @@ use super::WRITABLE;
 use crate::{
     cgroup::memory,
     poll::Head,
-    process::{signal, Thread},
+    process::{signal, way, Thread},
     sched,
     sync::SpinLock,
 };
@@ -45,7 +45,23 @@ pub fn wait_for_changes<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) ->
 
 /// [`wait_killably`], whatever the caller owes: for what would be lost if it
 /// did not wait.
-pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
+pub fn wait_owing<T>(head: &Head, ready: impl FnMut() -> Option<T>) -> Result<T> {
+    wait(head, false, ready)
+}
+
+/// [`wait_killably`] for the answer to something that only reads. The end may
+/// also be that the caller [gives way](way) to a rest of all programs.
+pub fn wait_or_rest<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
+    if let Some(value) = ready() {
+        return Ok(value);
+    }
+    if sched::may_wait() {
+        memory::settle_holding()?;
+    }
+    wait(head, true, ready)
+}
+
+fn wait<T>(head: &Head, rests: bool, mut ready: impl FnMut() -> Option<T>) -> Result<T> {
     if let Some(value) = ready() {
         return Ok(value);
     }
@@ -68,7 +84,9 @@ pub fn wait_owing<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> Resul
         if gives_up() {
             break Err(Errno::EINTR);
         }
-        sched::sleep_until_woken(None, || task.is_woken() || gives_up());
+        if let Err(error) = way::sleep(&task, rests, || task.is_woken() || gives_up()) {
+            break Err(error);
+        }
     };
     head.unwatch(place);
     result

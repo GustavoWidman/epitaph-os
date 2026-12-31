@@ -101,6 +101,9 @@ static LIST: IrqSpinLock<List> = IrqSpinLock::new(List {
 /// another one.
 static ROUND: AtomicU64 = AtomicU64::new(0);
 
+/// When that began, in ns.
+static BEGAN: AtomicU64 = AtomicU64::new(0);
+
 /// Where the thread that asks waits for the others.
 static NEWS: WaitQueue = WaitQueue::new();
 
@@ -174,6 +177,11 @@ pub fn is_due(thread: &Thread) -> bool {
     !thread.is_helper && thread.process().membership().is_held()
 }
 
+/// When the last rest of all programs began.
+pub(super) fn began() -> Instant {
+    Instant::from_nanos(BEGAN.load(Ordering::Acquire))
+}
+
 /// Has the calling `thread` rest for as long as its process is held, after
 /// which it `goes_on`. It holds nothing. The end of the process goes before
 /// that, and signals wait.
@@ -196,6 +204,8 @@ pub fn stand(thread: &Thread, goes_on: GoesOn) {
 /// waits for one no longer than until it `is_over` or the process ends.
 pub fn finish_transfers(thread: &Thread, is_over: &dyn Fn() -> bool) -> bool {
     let process = thread.process();
+    // Its requests are no part of the call that it may be in.
+    let _no_way = thread.gives_no_way();
     let ends = || matches!(process.life(), Life::Exiting(_)) || signal::is_to_end(thread);
     let is_over = || ends() || is_over();
     uring::finish_transfers(&is_over, &|ready| process.resumed.wait_until(ready));
@@ -321,8 +331,11 @@ impl Freeze {
             list.round = Some(ROUND.fetch_add(1, Ordering::AcqRel) + 1);
             list.lacks_memory = false;
         }
+        let began = time::now();
+        // Before anybody is to rest.
+        BEGAN.store(began.as_nanos(), Ordering::Release);
         let mut freeze = Freeze {
-            began: time::now(),
+            began,
             changes: 0,
             orphans: None,
         };

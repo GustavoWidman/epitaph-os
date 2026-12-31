@@ -429,6 +429,7 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         owes_stop: _,
         may_restart: _,
         makes_again: _,
+        at: _,
         stake: _,
         end: _,
     } = thread;

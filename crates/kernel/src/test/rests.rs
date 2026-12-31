@@ -8,7 +8,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{syscall_return, Errno, Signal, Sysno};
+use abi::{syscall_return, Errno, KernelSigaction, Signal, Sysno};
 use cgroup::cpu::{Limit, Settings};
 use cred::Cred;
 
@@ -23,15 +23,22 @@ use super::{
 use crate::{
     arch::{TrapFrame, UserFrame as _},
     exec::HOST_PERSONALITY,
-    fs::fuse::test::Played,
+    fs::{
+        fuse::test::Played,
+        served::{turns::wait_or_rest, WRITABLE},
+    },
     kexec::memory::scarce,
+    mm::user::Fault,
     namespace::PidNs,
+    poll::Head,
     process::{
         current,
         rest::{self, Freeze, GoesOn},
-        signal, work,
+        signal,
+        way::{self, Unread},
+        work,
         workers::{Class, Identity, Job},
-        Life, Like, Restart, Rested,
+        FaultFrom, Life, Like, Restart, Rested,
     },
     sched::{self, Group, Place, WaitQueue},
     sync::Mutex,
@@ -55,6 +62,17 @@ pub(super) const TESTS: &[Test] = &[
     ("one_with_a_worker", one_with_a_worker),
     ("one_that_rests_later", one_that_rests_later),
     ("one_that_never_rests_later", one_that_never_rests_later),
+    ("one_that_gives_way", one_that_gives_way),
+    (
+        "one_that_moved_a_part_gives_way",
+        one_that_moved_a_part_gives_way,
+    ),
+    (
+        "one_that_gives_way_to_a_signal",
+        one_that_gives_way_to_a_signal,
+    ),
+    ("one_in_a_fault_gives_way", one_in_a_fault_gives_way),
+    ("one_that_gives_no_way", one_that_gives_no_way),
     ("one_without_time", one_without_time),
     ("no_memory_for_the_list", no_memory_for_the_list),
 ];
@@ -71,6 +89,8 @@ struct Shared {
     is_over: AtomicBool,
     /// How often one of them rested and went on.
     rests: AtomicU32,
+    /// Tells who waits for a server.
+    server: Head,
 }
 
 /// Programs that run until the test is over.
@@ -367,8 +387,13 @@ fn is_stopped() -> TestResult {
 
 /// That of a program in `epoll_pwait`, which never restarts.
 fn frame_of_wait() -> TrapFrame {
+    frame_of(Sysno::epoll_pwait)
+}
+
+/// The registers of a program in `call`.
+fn frame_of(call: Sysno) -> TrapFrame {
     let mut frame = TrapFrame::new_user(0x1000, 0x2000);
-    let number = HOST_PERSONALITY.syscall_number(Sysno::epoll_pwait);
+    let number = HOST_PERSONALITY.syscall_number(call);
     frame.set_syscall_number(number.map_or(0, u64::from));
     frame
 }
@@ -654,6 +679,175 @@ fn one_that_never_rests_later() -> TestResult {
         check(result.is_ok(), "the others wait for it")?;
         check(result == Ok(Err(Errno::EBUSY)), "all rest without one")?;
         gone_on
+    })
+}
+
+/// The registers of a program in `call`, whose third argument is a count. The
+/// calling thread has come to the kernel with them.
+fn comes_with(call: Sysno, count: u64) -> TrapFrame {
+    let mut frame = frame_of(call);
+    frame.set_syscall_args([0, 0, count, 0, 0, 0]);
+    // SAFETY: the thread never was in user mode, so nothing else has its
+    // registers there, and only it writes them.
+    unsafe { current().task().trap_frame().write_volatile(frame) };
+    frame
+}
+
+/// Waits for a server that answers once the test is over.
+fn waits_for_answer(shared: &Shared) -> Result<(), Errno> {
+    let is_over = || shared.is_over.load(Ordering::Acquire).then_some(());
+    wait_or_rest(&shared.server, is_over)
+}
+
+/// Has a program do `body`, whose result is whether all was as it is to be,
+/// while all come to rest. That has to succeed or fail as `rested` says.
+fn while_all_rest(
+    rested: Result<(), Errno>,
+    body: impl FnOnce(&Shared) -> bool + Send + 'static,
+) -> TestResult {
+    with(1, |programs| {
+        let ended = Arc::new(AtomicU32::new(0));
+        let (told, shared) = (ended.clone(), programs.shared.clone());
+        programs.add(move || {
+            let is_right = body(&shared);
+            // Nothing is left for its next call.
+            let is_clean = current().thread().take_interrupted().is_none();
+            told.store(1 + u32::from(is_right && is_clean), Ordering::Release);
+            rests(&shared);
+        })?;
+        let task = programs.all[1].task.clone();
+        soon("it does not wait", || task.sleeps())?;
+        let result = programs.freeze().map(drop);
+        programs.shared.is_over.store(true, Ordering::Release);
+        programs.shared.server.notify_all(WRITABLE);
+        check(
+            result == rested,
+            "all rest, or do not, against what is wanted",
+        )?;
+        soon("it does not go on", || ended.load(Ordering::Acquire) != 0)?;
+        check(
+            ended.load(Ordering::Acquire) == 2,
+            "it goes on in another way",
+        )
+    })
+}
+
+/// Whatever error a call that only reads makes of the end of its wait, the
+/// kernel makes it again. If it has its result all the same, that counts.
+fn one_that_gives_way() -> TestResult {
+    let again = Restart::Rested(Rested::new(Like::Always));
+    let results = [
+        (Err(Errno::EINTR), Some(again)),
+        (Err(Errno::EIO), Some(again)),
+        (Ok(0), None),
+    ];
+    for (result, wanted) in results {
+        while_all_rest(Ok(()), move |shared| {
+            let mut frame = comes_with(Sysno::statfs, 0);
+            let waited = waits_for_answer(shared);
+            let restart = syscall::interruption(&mut frame, result);
+            let goes_on = signal::deliver(&mut frame, restart).map(Restart::Rested);
+            // An error of its next call is its own.
+            let own = syscall::interruption(&mut frame, Err(Errno::EIO));
+            waited == Err(Errno::EINTR) && (restart, goes_on, own) == (wanted, wanted, None)
+        })?;
+    }
+    Ok(())
+}
+
+/// A read goes on behind what it has. One that has all does not go on, and one
+/// that sends what it reads has an error of its own.
+fn one_that_moved_a_part_gives_way() -> TestResult {
+    let calls = [
+        (Sysno::read, Ok(30), Some(30)),
+        (Sysno::read, Ok(100), None),
+        (Sysno::read, Err(Errno::EIO), Some(0)),
+        (Sysno::sendfile, Err(Errno::EINTR), Some(0)),
+        (Sysno::sendfile, Err(Errno::EPIPE), None),
+    ];
+    for (call, result, moved) in calls {
+        while_all_rest(Ok(()), move |shared| {
+            let mut frame = comes_with(call, 100);
+            if call == Sysno::sendfile {
+                frame.set_syscall_args([0, 0, 0, 100, 0, 0]);
+            }
+            let waited = waits_for_answer(shared);
+            let restart = syscall::interruption(&mut frame, result);
+            let left = match signal::deliver(&mut frame, restart) {
+                Some(call) if call.like == Like::Always => Some(call.left.done),
+                _ => None,
+            };
+            waited == Err(Errno::EINTR) && left == moved
+        })?;
+    }
+    Ok(())
+}
+
+/// The signal came while the call waited, and has a handler. The call that gives
+/// way then does not count as one that only the rest interrupted.
+fn one_that_gives_way_to_a_signal() -> TestResult {
+    while_all_rest(Ok(()), |shared| {
+        let current = current();
+        let mut frame = comes_with(Sysno::statfs, 0);
+        let handlers = current.process().signal_handlers();
+        let action = |sa_handler| KernelSigaction {
+            sa_handler,
+            sa_flags: 0,
+            sa_restorer: 0,
+            sa_mask: 0,
+        };
+        handlers.set_action(Signal::SIGURG, action(0x3000));
+        let info = signal::info_from(Signal::SIGURG, signal::SI_USER, 1, 0);
+        if signal::send_process(current.process(), info).is_err() {
+            return false;
+        }
+        let waited = waits_for_answer(shared);
+        let restart = syscall::interruption(&mut frame, Err(Errno::EIO));
+        handlers.set_action(Signal::SIGURG, action(0));
+        waited == Err(Errno::EINTR) && restart == Some(Restart::Always)
+    })
+}
+
+/// The instruction runs again. A page that is there all the same is there.
+fn one_in_a_fault_gives_way() -> TestResult {
+    for (result, wanted) in [(Err(Fault::Bus), Err(Unread::GaveWay)), (Ok(()), Ok(()))] {
+        while_all_rest(Ok(()), move |shared| {
+            // What was in the registers before is no call.
+            comes_with(Sysno::unlink, 0);
+            let mut waited = Ok(());
+            let read = way::read_page(FaultFrom::User, || {
+                waited = waits_for_answer(shared);
+                result
+            });
+            waited == Err(Errno::EINTR) && read == wanted
+        })?;
+    }
+    Ok(())
+}
+
+/// Neither a call that changes something, nor one that only reads while it copies
+/// to its program, nor what a thread does after its call. They have their answer
+/// first, and no rest comes before that.
+fn one_that_gives_no_way() -> TestResult {
+    let _skips = skip::idle_time();
+    while_all_rest(Err(Errno::EBUSY), |shared| {
+        comes_with(Sysno::unlink, 0);
+        waits_for_answer(shared).is_ok()
+    })?;
+    while_all_rest(Err(Errno::EBUSY), |shared| {
+        comes_with(Sysno::read, 100);
+        let mut waited = Err(Errno::EINTR);
+        let read = way::read_page(FaultFrom::Kernel, || {
+            waited = waits_for_answer(shared);
+            Ok(())
+        });
+        waited.is_ok() && read.is_ok()
+    })?;
+    while_all_rest(Err(Errno::EBUSY), |shared| {
+        comes_with(Sysno::read, 100);
+        let current = current();
+        let _no_way = current.thread().gives_no_way();
+        waits_for_answer(shared).is_ok()
     })
 }
 

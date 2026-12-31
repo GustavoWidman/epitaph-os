@@ -109,6 +109,8 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         if !notified && restart.is_none() {
             return;
         }
+        // The call is over, or there was none.
+        process::with_thread(|thread| thread.is_in_call(false));
         CurrentArch::cpu().enable_interrupts();
         let left_call = core::mem::take(&mut from_call);
         if trace::is_involved() {
@@ -120,7 +122,9 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
         work::run();
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle(Holds::Nothing);
-        if let Some(call) = signal::deliver(frame, restart.take()) {
+        let again = signal::deliver(frame, restart.take());
+        process::with_thread(|thread| thread.is_in_call(true));
+        if let Some(call) = again {
             // Here, so that one that is interrupted once more comes round.
             restart = crate::syscall::make_again(frame, call);
         }
