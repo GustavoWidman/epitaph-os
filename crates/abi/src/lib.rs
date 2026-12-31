@@ -20,6 +20,7 @@ pub mod device_mapper;
 pub mod futex;
 mod generated;
 pub mod ipc;
+pub mod kvm;
 pub mod loop_device;
 pub mod native;
 mod personality;
