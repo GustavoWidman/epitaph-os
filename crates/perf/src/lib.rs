@@ -1,0 +1,19 @@
+//! What the events of `perf_event_open` are apart from the kernel that counts
+//! them: what a program asks for and whether it may, what a CPU counted, and
+//! what a program reads of that.
+
+#![no_std]
+
+extern crate alloc;
+
+mod attr;
+mod read;
+mod rights;
+mod software;
+mod tally;
+
+pub use attr::{Attr, Clock, Flags, Size, SOFTWARE};
+pub use read::{Format, Value};
+pub use rights::{Level, Wants};
+pub use software::{Occurs, Software};
+pub use tally::{Reading, Tally};
