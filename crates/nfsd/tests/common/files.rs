@@ -18,7 +18,7 @@ use nfsd::{
     answer::{Details, Entry},
     handle::{compose, parse, File, Fsid},
     limits::Limits,
-    serve::{Host, Written},
+    serve::{write_list, Home, Host, List, Written},
     state::{Held, Random, State},
     Outcome, Status,
 };
@@ -107,6 +107,10 @@ pub struct Files {
     count: Rc<()>,
     /// None of the same owner overlap.
     pub locks: RefCell<Vec<Locked>>,
+    /// Names of clients who may have something back after the next restart, and
+    /// of those of before the last one.
+    pub listed: RefCell<Vec<Vec<u8>>>,
+    pub before: RefCell<Vec<Vec<u8>>>,
     /// Nobody may change a file who has it not open to write.
     pub is_read_only: Cell<bool>,
     /// What the next look at a file comes to.
@@ -123,6 +127,8 @@ impl Files {
             random: Cell::new(0x1234_5678_9abc_def1),
             count: Rc::new(()),
             locks: RefCell::new(Vec::new()),
+            listed: RefCell::new(Vec::new()),
+            before: RefCell::new(Vec::new()),
             is_read_only: Cell::new(false),
             failure: Cell::new(None),
         }
@@ -158,6 +164,16 @@ impl Files {
         let all = names.iter().cloned().enumerate();
         let all = all.filter_map(|(place, one)| Some((place, one?)));
         all.filter(|(_, one)| is_it(one)).collect()
+    }
+
+    /// The server loses what it knew of its clients, but for their names.
+    pub fn restart(&self) {
+        let mut state = self.state.borrow_mut();
+        *state = State::new(*state.limits(), 78, Random([5, 6]));
+        self.locks.borrow_mut().retain(|one| one.owner == 0);
+        let mut before = self.before.borrow_mut();
+        before.append(&mut self.listed.borrow_mut());
+        state.begin_grace(self.now.get(), before.clone()).unwrap();
     }
 
     pub fn wait(&self, time: u64) {
@@ -224,13 +240,35 @@ fn node(kind: Kind, data: &[u8]) -> Node {
     }
 }
 
-impl Host for Files {
-    type File = usize;
+impl Home for Files {
     type Open = Opened;
 
     fn with_state<T>(&self, work: impl FnOnce(&mut State<Opened>) -> T) -> T {
         work(&mut self.state.borrow_mut())
     }
+
+    fn unlock_all(&self, file: &Opened, owner: u64) {
+        let mut locks = self.locks.borrow_mut();
+        locks.retain(|one| (one.node, one.owner) != (file.node, owner));
+    }
+
+    fn update_list(&self) {
+        write_list(self, self);
+    }
+}
+
+impl List for Files {
+    fn forget(&self, name: &[u8]) {
+        self.listed.borrow_mut().retain(|one| one != name);
+    }
+
+    fn end_grace(&self) {
+        self.before.borrow_mut().clear();
+    }
+}
+
+impl Host for Files {
+    type File = usize;
 
     fn now(&self) -> u64 {
         self.now.get()
@@ -359,7 +397,7 @@ impl Host for Files {
         Ok(self.nodes.borrow()[*file].data.clone())
     }
 
-    fn open(&self, file: &usize, access: u32) -> Outcome<Opened> {
+    fn open(&self, file: &usize, access: u32, _is_open: bool) -> Outcome<Opened> {
         Ok(Opened {
             node: *file,
             access,
@@ -416,7 +454,7 @@ impl Host for Files {
         let node = self.nodes.borrow().len() - 1;
         self.set(&node, None, changes)?;
         self.name(*directory, name, node);
-        Ok((node, self.open(&node, access)?, changes.bitmap()))
+        Ok((node, self.open(&node, access, false)?, changes.bitmap()))
     }
 
     fn write(
@@ -548,9 +586,9 @@ impl Host for Files {
         Ok(self.runs(file.node, owner))
     }
 
-    fn unlock_all(&self, file: &Opened, owner: u64) {
-        let mut locks = self.locks.borrow_mut();
-        locks.retain(|one| (one.node, one.owner) != (file.node, owner));
+    fn remember(&self, name: &[u8]) -> Outcome<()> {
+        self.listed.borrow_mut().push(name.into());
+        Ok(())
     }
 
     fn find_lock(&self, file: &usize, owner: Option<u64>, span: &Span) -> Outcome<Option<Held>> {

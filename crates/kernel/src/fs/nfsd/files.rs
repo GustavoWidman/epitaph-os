@@ -19,7 +19,7 @@ use nfsd::{
     error::status,
     export::flag,
     handle::{self, File as Name, Fsid as ExportName},
-    serve::{Host, Written},
+    serve::{Home, Host, Written},
     state::{Held, Random, State},
     Outcome, Status,
 };
@@ -418,13 +418,24 @@ impl Batch {
     }
 }
 
-impl Host for Files<'_> {
-    type File = File;
+impl Home for Files<'_> {
     type Open = Arc<OpenFile>;
 
     fn with_state<T>(&self, work: impl FnOnce(&mut State<Arc<OpenFile>>) -> T) -> T {
         self.server.with_state(work)
     }
+
+    fn unlock_all(&self, file: &Arc<OpenFile>, owner: u64) {
+        self.server.unlock_all(file, owner);
+    }
+
+    fn update_list(&self) {
+        self.server.update_list();
+    }
+}
+
+impl Host for Files<'_> {
+    type File = File;
 
     fn now(&self) -> u64 {
         now()
@@ -570,7 +581,7 @@ impl Host for Files<'_> {
 
     /// The owner may always read, and so may who can run the file: a client asks
     /// for rights when a program opens it, and reads later, or to run it.
-    fn open(&self, file: &File, access: u32) -> Outcome<Arc<OpenFile>> {
+    fn open(&self, file: &File, access: u32, _is_open: bool) -> Outcome<Arc<OpenFile>> {
         if access & share::WRITE != 0 {
             return Err(Status::ROFS);
         }
@@ -704,10 +715,12 @@ impl Host for Files<'_> {
         Err(Status::NOTSUPP)
     }
 
-    fn unlock_all(&self, _: &Arc<OpenFile>, _: u64) {}
-
     fn find_lock(&self, _: &File, _: Option<u64>, _: &Span) -> Outcome<Option<Held>> {
         Err(Status::NOTSUPP)
+    }
+
+    fn remember(&self, _name: &[u8]) -> Outcome<()> {
+        Ok(())
     }
 
     fn takes(&self, file: &File, flavor: u32) -> bool {

@@ -303,6 +303,7 @@ impl<F: Clone> State<F> {
         is_kept: bool,
         shape: &Shape<'_>,
     ) -> Outcome<Started> {
+        self.look_at_grace(now);
         let request = self.secret.hash(&(shape.who, shape.start, shape.rest));
         let place = self.find_session(&turn.session)?;
         let session = self.sessions.get_mut(place).ok_or(Status::BADSESSION)?;

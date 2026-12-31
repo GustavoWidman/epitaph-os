@@ -23,7 +23,7 @@ use nfsd::{
     call::{self, Call},
     connections::{Admission, ConnectionId, Connections},
     limits::Limits,
-    serve::{serve, Served},
+    serve::{let_go, serve, write_list, Home, List, Served},
     state::{Peer, Random, State},
 };
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
@@ -51,6 +51,29 @@ pub struct Listener {
     pub socket: Arc<TcpSocket>,
     /// The file of the program that made it. Without one it goes with this.
     pub file: Option<Arc<OpenFile>>,
+}
+
+impl Home for Server {
+    type Open = Arc<OpenFile>;
+
+    fn with_state<T>(&self, work: impl FnOnce(&mut State<Arc<OpenFile>>) -> T) -> T {
+        work(&mut self.state.lock())
+    }
+
+    fn unlock_all(&self, _: &Arc<OpenFile>, _: u64) {}
+
+    fn update_list(&self) {
+        write_list(self, &Nobody);
+    }
+}
+
+/// Keeps no list, as nobody has anything back.
+struct Nobody;
+
+impl List for Nobody {
+    fn forget(&self, _: &[u8]) {}
+
+    fn end_grace(&self) {}
 }
 
 impl Drop for Listener {
@@ -198,17 +221,6 @@ impl Server {
         drop(core::mem::replace(&mut *self.state.lock(), state));
         drop(core::mem::take(&mut *self.listeners.lock()));
         self.nfsd.ended();
-    }
-
-    pub fn with_state<T>(&self, work: impl FnOnce(&mut State<Arc<OpenFile>>) -> T) -> T {
-        work(&mut self.state.lock())
-    }
-
-    /// Closes the files of those who went, when nobody waits for the state.
-    pub fn close_gone(&self) {
-        while let Some(gone) = self.with_state(State::take_gone) {
-            drop(gone);
-        }
     }
 
     /// The next connection to look at. `None` for a worker that is to end.
@@ -456,7 +468,7 @@ impl Server {
         while self.with_state(|state| state.expire(now())) {
             sched::reschedule_if_needed();
         }
-        self.close_gone();
+        let_go(self);
     }
 }
 

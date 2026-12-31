@@ -10,6 +10,7 @@ use core::{
 use ::nfsd::{
     export::flag,
     limits::{bit, MINORS},
+    serve::{let_go, Home},
     state::{AboutOpen, ClientKey, State},
 };
 use abi::Errno;
@@ -518,7 +519,7 @@ impl Content for OfClient {
         match (&self.what, text) {
             (What::Control, b"expire") => {
                 self.server.with_state(|state| state.drop_client(self.key));
-                self.server.close_gone();
+                let_go(&*self.server);
                 Ok(())
             }
             _ => Err(Errno::EINVAL),

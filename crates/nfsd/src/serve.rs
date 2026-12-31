@@ -23,23 +23,70 @@ use crate::{
         NewSession, Opening, Request, NAME_MAX,
     },
     state::{
-        is_special, Asker, Blocked, Gone, Held, Peer, Random, Shape, Started, State, Ticket, CLOSED,
+        is_special, Asker, Blocked, Gone, Held, News, Peer, Random, Shape, Started, State, Ticket,
+        CLOSED,
     },
     Outcome, Status,
 };
 
-/// The files of a server as one caller sees them, on one connection.
-///
-/// Every failure is what the client hears of it. A [`Status::DELAY`] has it ask
-/// again later, so nothing here has to wait for long.
-pub trait Host {
-    /// A file, with the export that it was reached by.
-    type File: Clone;
+/// Where the state is, and what it leads to outside of it.
+pub trait Home {
     /// A file that is open.
     type Open: Clone;
 
     /// Lets nobody else see or change the state for as long as `work` takes.
     fn with_state<T>(&self, work: impl FnOnce(&mut State<Self::Open>) -> T) -> T;
+
+    /// Has an owner that is gone let go of all that it has locked in a file.
+    fn unlock_all(&self, file: &Self::Open, owner: u64);
+
+    /// Has somebody [write](write_list) what is new for the list of those who
+    /// may have something back after the server restarted. Comes back when that
+    /// is done, or when it takes too long.
+    fn update_list(&self);
+}
+
+/// The list of those who may have something back after the server restarted.
+pub trait List {
+    /// Takes a client from it. Comes back when that is written.
+    fn forget(&self, name: &[u8]);
+
+    /// Has those of before the last restart not have anything back any more, and
+    /// comes back when that is written.
+    fn end_grace(&self);
+}
+
+/// Lets go of what is gone, while nobody waits for the state.
+pub fn let_go<H: Home>(home: &H) {
+    loop {
+        let (gone, is_listed) = home.with_state(|state| (state.take_gone(), state.is_listed()));
+        match &gone {
+            Some(Gone::Locks(file, owner)) => home.unlock_all(file, *owner),
+            Some(Gone::Files(_)) => {}
+            None if is_listed => return,
+            None => return home.update_list(),
+        }
+    }
+}
+
+/// Writes all that is new for the list. Only one at a time does.
+pub fn write_list<H: Home>(home: &H, list: &impl List) {
+    while let Some(news) = home.with_state(|state| state.news()) {
+        match &news {
+            News::Gone(name) => list.forget(name),
+            News::Over => list.end_grace(),
+        }
+        home.with_state(|state| state.is_written(&news));
+    }
+}
+
+/// The files of a server as one caller sees them, on one connection.
+///
+/// Every failure is what the client hears of it. A [`Status::DELAY`] has it ask
+/// again later, so nothing here has to wait for long.
+pub trait Host: Home {
+    /// A file, with the export that it was reached by.
+    type File: Clone;
 
     /// Nanoseconds of a clock that nobody sets.
     fn now(&self) -> u64;
@@ -80,7 +127,8 @@ pub trait Host {
     fn read_link(&self, file: &Self::File) -> Outcome<Vec<u8>>;
 
     /// Opens a regular file for what [`share`] says.
-    fn open(&self, file: &Self::File, access: u32) -> Outcome<Self::Open>;
+    /// The owner of one that `is_open` already may do so whatever its mode says.
+    fn open(&self, file: &Self::File, access: u32, is_open: bool) -> Outcome<Self::Open>;
 
     /// Reads up to `count` bytes. Also says whether the file ends behind them.
     fn read(&self, file: &Self::Open, offset: u64, count: u32) -> Outcome<(Vec<Bytes>, bool)>;
@@ -153,9 +201,6 @@ pub trait Host {
     /// The state is held here, too.
     fn unlock(&self, file: &Self::Open, owner: u64, range: Range) -> Outcome<u32>;
 
-    /// Has an owner that is gone let go of all that it has locked in a file.
-    fn unlock_all(&self, file: &Self::Open, owner: u64);
-
     /// What is in the way of such a lock, but for those of this owner. The state
     /// is held here, too.
     fn find_lock(
@@ -164,6 +209,10 @@ pub trait Host {
         owner: Option<u64>,
         span: &Span,
     ) -> Outcome<Option<Held>>;
+
+    /// Puts a client on the list of those who may have something back after the
+    /// server restarted. Comes back when it is on that.
+    fn remember(&self, name: &[u8]) -> Outcome<()>;
 
     /// Whether the file may be reached with this kind of credential.
     fn takes(&self, file: &Self::File, flavor: u32) -> bool;
@@ -220,17 +269,8 @@ pub fn serve<H: Host>(host: &H, peer: &Peer, connection: ConnectionId, call: Cal
     }
 }
 
-/// Lets go of what opens had that are gone, while nobody waits for the state.
-pub fn let_go<H: Host>(host: &H) {
-    while let Some(gone) = host.with_state(State::take_gone) {
-        if let Gone::Locks(file, owner) = &gone {
-            host.unlock_all(file, *owner);
-        }
-    }
-}
-
-/// How often a lock is tried that somebody has in the way who goes for it. After
-/// that the client has to ask again.
+/// How often something is tried that somebody has in the way who goes for it.
+/// After that the client has to ask again.
 const ATTEMPTS: usize = 8;
 
 /// A file that operations work on, and the state that one of them left.
@@ -421,9 +461,12 @@ impl<H: Host> Work<'_, H> {
             Arguments::ReclaimComplete {
                 one_filesystem: true,
             } => self.chosen().map(drop),
-            Arguments::ReclaimComplete { .. } => self
-                .host
-                .with_state(|state| state.complete_reclaim(ticket.client)),
+            Arguments::ReclaimComplete { .. } => {
+                let name = self.settled(|state, _| state.name_to_write(ticket.client))?;
+                self.host.remember(&name)?;
+                self.host
+                    .with_state(|state| state.complete_reclaim(ticket.client))
+            }
             Arguments::FreeState(state) => {
                 let state = self.resolve(state)?;
                 self.host
@@ -571,13 +614,7 @@ impl<H: Host> Work<'_, H> {
                 asking,
                 span,
                 is_reclaim,
-            } => {
-                if is_reclaim {
-                    // Nothing is known from before a restart.
-                    return Err(Status::NO_GRACE);
-                }
-                self.lock(&chosen, ticket, asking, &span)
-            }
+            } => self.lock(&chosen, ticket, asking, &span, is_reclaim),
             Arguments::TestLock { span, owner } => {
                 self.check_regular(&chosen.file)?;
                 let owner = owner.to_vec().map_err(|_| Status::DELAY)?;
@@ -661,6 +698,8 @@ impl<H: Host> Work<'_, H> {
             Arguments::Create { new, name, changes } => self.create(new, &name, changes),
             Arguments::Link(name) => self.link(&name),
             Arguments::Remove(name) => {
+                // It may be that of a file that somebody wants back.
+                self.host.with_state(|state| state.check_grace())?;
                 let directory = self.directory()?;
                 let mut place = [0; NAME_MAX];
                 let name = name.copy_to(&mut place);
@@ -787,6 +826,7 @@ impl<H: Host> Work<'_, H> {
     }
 
     fn rename(&mut self, from: &Name<'_>, to: &Name<'_>) -> Outcome<()> {
+        self.host.with_state(|state| state.check_grace())?;
         let source = self.as_directory(self.saved()?)?;
         let target = self.directory()?;
         let mut places = [[0; NAME_MAX]; 2];
@@ -837,8 +877,7 @@ impl<H: Host> Work<'_, H> {
     ) -> Outcome<Option<H::Open>> {
         let state = self.resolve(state)?;
         let handle = &chosen.handle;
-        let now = self.host.now();
-        self.host.with_state(|known| match is_special(&state) {
+        self.settled(|known, now| match is_special(&state) {
             true => {
                 known.check_unopened(now, handle, access)?;
                 Ok(None)
@@ -853,6 +892,7 @@ impl<H: Host> Work<'_, H> {
         ticket: &Ticket,
         asking: Asking<'_>,
         span: &Span,
+        is_reclaim: bool,
     ) -> Outcome<()> {
         let name;
         let asker = match asking {
@@ -868,10 +908,27 @@ impl<H: Host> Work<'_, H> {
         let host = self.host;
         let state = self.try_lock(|known, now| {
             let lock = |file: &H::Open, number| host.lock(file, number, span);
-            known.lock(now, ticket.client, &asker, &chosen.handle, span, lock)
+            let handle = &chosen.handle;
+            known.lock(now, ticket.client, &asker, handle, span, is_reclaim, lock)
         })?;
         self.leave(state);
         Ok(())
+    }
+
+    /// Does something that may have a client go. What this one had is for others
+    /// when it is off the list of those who may have something back.
+    fn settled<T>(&self, attempt: impl Fn(&mut State<H::Open>, u64) -> Outcome<T>) -> Outcome<T> {
+        let host = self.host;
+        for _ in 0..ATTEMPTS {
+            let now = host.now();
+            let (outcome, are_off) =
+                host.with_state(|known| (attempt(known, now), known.are_gone_off_list()));
+            match outcome {
+                Err(Status::DELAY) if !are_off => let_go(host),
+                outcome => return outcome,
+            }
+        }
+        Err(Status::DELAY)
     }
 
     /// Does something that a lock may be in the way of. If it is one of somebody
@@ -957,41 +1014,43 @@ impl<H: Host> Work<'_, H> {
         let host = self.host;
         let client = ticket.client;
         // Nothing is opened for a client that will not get it.
-        if !matches!(opening.claim, Claim::Previous) {
-            host.with_state(|state| state.check_reclaimed(client))?;
-        }
+        let is_reclaim = matches!(opening.claim, Claim::Previous);
+        let now = host.now();
+        host.with_state(|state| match is_reclaim {
+            true => state.check_reclaim(now, client),
+            false => state.check_new(client),
+        })?;
         let access = opening.access & share::BOTH;
         let owner = opening.owner.to_vec().map_err(|_| Status::DELAY)?;
         let found = match opening.claim {
             Claim::Name(name) => {
                 if opening.making.is_some() {
-                    let now = host.now();
                     host.with_state(|state| state.check_open(now, client, &owner))?;
                 }
                 self.find_or_make(&name, opening.making.as_ref(), access)?
             }
-            Claim::Current => Found {
+            Claim::Current | Claim::Previous => Found {
                 file: self.chosen()?.file.clone(),
                 open: None,
                 change: [0; 2],
                 set: Bitmap::default(),
                 is_cut: false,
             },
-            // Nothing is known from before a restart.
-            Claim::Previous => return Err(Status::NO_GRACE),
             Claim::Delegation(_) => return Err(Status::BAD_STATEID),
         };
         self.check_regular(&found.file)?;
         let handle = host.handle(&found.file)?;
         let open = match found.open {
             Some(open) => open,
-            None => host.open(&found.file, access)?,
+            None => host.open(&found.file, access, is_reclaim)?,
         };
-        let now = host.now();
         // If the state has no use for it, it is closed here and not in there.
-        let state = host.with_state(|state| {
-            let open = open.clone();
-            state.open(now, client, &owner, &handle, access, opening.deny, open)
+        let state = self.settled(|state, now| {
+            let (open, deny) = (open.clone(), opening.deny);
+            match is_reclaim {
+                true => state.reopen(now, client, &owner, &handle, access, deny, open),
+                false => state.open(now, client, &owner, &handle, access, deny, open),
+            }
         })?;
         if found.is_cut {
             // Now that nobody has it open who does not want that.
@@ -1021,9 +1080,7 @@ impl<H: Host> Work<'_, H> {
         if access & share::WRITE != 0 {
             return self.host.set(file, Some(open), &empty);
         }
-        let now = self.host.now();
-        self.host
-            .with_state(|known| known.check_unopened(now, handle, share::WRITE))?;
+        self.settled(|known, now| known.check_unopened(now, handle, share::WRITE))?;
         self.host.set(file, None, &empty)
     }
 
@@ -1134,7 +1191,7 @@ impl<H: Host> Work<'_, H> {
         let host = self.host;
         let file = match self.opened(chosen, ticket, state, share::WRITE)? {
             Some(file) => file,
-            None => host.open(&chosen.file, share::WRITE)?,
+            None => host.open(&chosen.file, share::WRITE, true)?,
         };
         let written = host.write(&chosen.file, &file, offset, data, stable)?;
         self.answer.written(&written);
@@ -1164,7 +1221,7 @@ impl<H: Host> Work<'_, H> {
         let host = self.host;
         let file = match self.opened(chosen, ticket, state, share::READ)? {
             Some(file) => file,
-            None => host.open(&chosen.file, share::READ)?,
+            None => host.open(&chosen.file, share::READ, true)?,
         };
         // Whether it is the end, the length, and what fills the last unit.
         const AROUND: usize = 11;

@@ -13,6 +13,9 @@
 //! together. What the server knows of its clients is its [`state`]. Which
 //! connection has to go if there are too many is decided by [`connections`].
 //!
+//! A client may have back what it had before the server restarted. Whose turn
+//! that is another program knows, `nfsdcld`, by [messages](cld).
+//!
 //! Which files whom is shown is decided by a program, `rpc.mountd`. It is asked
 //! over [caches](cache) in [lines](mod@line) of text, which are about
 //! addresses, users and [exports](export). A [`handle`] says of a file which
@@ -37,6 +40,7 @@ pub mod address;
 pub mod answer;
 pub mod cache;
 pub mod call;
+pub mod cld;
 pub mod connections;
 pub mod error;
 pub mod export;

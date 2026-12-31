@@ -152,14 +152,19 @@ impl<'a> Client<'a> {
     }
 
     fn start(&mut self) {
-        self.introduce().unwrap();
-        self.create_session(&CHANNEL).unwrap();
+        self.come_back();
         self.ask(
             |compound| compound.reclaim_complete(),
             |mut answers| {
                 answers.done(Operation::RECLAIM_COMPLETE).unwrap();
             },
         );
+    }
+
+    /// Has it have a session, before it says what it takes back.
+    pub fn come_back(&mut self) {
+        self.introduce().unwrap();
+        self.create_session(&CHANNEL).unwrap();
     }
 
     pub fn send(&self, request: &Request) -> Vec<u8> {

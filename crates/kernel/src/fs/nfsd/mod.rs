@@ -130,6 +130,7 @@ impl Settings {
         Limits {
             minors: self.minors,
             lease: u64::from(self.lease) * 1_000_000_000,
+            grace: u64::from(self.grace) * 1_000_000_000,
             ..Limits::of(mm::stats().total_bytes)
         }
     }

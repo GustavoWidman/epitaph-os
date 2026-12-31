@@ -55,6 +55,8 @@ pub struct Limits {
     pub minors: u32,
     /// How long a client that says nothing keeps what it has, in nanoseconds.
     pub lease: u64,
+    /// How long clients have to come back after a restart, in nanoseconds.
+    pub grace: u64,
 }
 
 /// What a connection may take without anybody asking whether there is room.
@@ -90,6 +92,7 @@ impl Limits {
             traffic: usize::try_from(blocks(256)).unwrap_or(usize::MAX),
             minors: MINORS.fold(0, |all, minor| all | bit(minor)),
             lease: Limits::LEASE,
+            grace: Limits::LEASE,
         }
     }
 
