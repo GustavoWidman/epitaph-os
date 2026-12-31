@@ -14,6 +14,7 @@ mod clients;
 mod grace;
 mod locks;
 mod opens;
+mod revoked;
 mod sessions;
 mod shared;
 
@@ -25,6 +26,7 @@ use self::{
     grace::Grace,
     locks::{Holding, Locker},
     opens::Open,
+    revoked::Revoked,
     sessions::Session,
     shared::Shared,
 };
@@ -33,7 +35,7 @@ pub use self::{
     grace::News,
     locks::{AboutLocker, Asker, Blocked, Held, Holder},
     opens::{is_special, AboutOpen, CLOSED},
-    sessions::{OpenedSession, Shape, Started, Ticket},
+    sessions::{OpenedSession, Shape, Standing, Started, Ticket},
 };
 use crate::{
     limits::Limits,
@@ -68,6 +70,8 @@ pub struct State<F> {
     lockers_by_number: Index,
     /// What they have locked.
     holdings: Table<Holding>,
+    revoked: Table<Revoked>,
+    revoked_by_serial: Index,
     /// The last one that an owner of locks got.
     number: u64,
     /// The first of the opens that are gone and whose files the caller has not
@@ -112,6 +116,8 @@ impl<F: Clone> State<F> {
             lockers_by_name: Index::new(),
             lockers_by_number: Index::new(),
             holdings: Table::new(),
+            revoked: Table::new(),
+            revoked_by_serial: Index::new(),
             number: 0,
             gone: None,
             grace: Grace::Over,

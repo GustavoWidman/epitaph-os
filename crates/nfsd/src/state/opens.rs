@@ -42,9 +42,9 @@ const BYPASS: StateId = StateId {
 
 #[derive(Debug)]
 pub(super) struct Open<F> {
-    serial: u32,
+    pub(super) serial: u32,
     /// `None` after it is gone.
-    client: Option<ClientKey>,
+    pub(super) client: Option<ClientKey>,
     owner: Vec<u8>,
     pub(super) handle: Handle,
     /// The file as it was opened to read, and to write. They may be the same.
@@ -162,10 +162,15 @@ impl<F: Clone> State<F> {
             _ => (self.lockers.get(place & !LOCKER))
                 .map(|one| (one.client, one.serial, one.sequence)),
         };
-        let (holder, own, sequence) = known.ok_or(Status::BAD_STATEID)?;
-        if own != u32::from_be_bytes(serial) || holder != Some(client) {
-            return Err(Status::BAD_STATEID);
-        }
+        let is_it = |&(holder, own, _): &(_, _, _)| {
+            own == u32::from_be_bytes(serial) && holder == Some(client)
+        };
+        let Some((_, own, sequence)) = known.filter(is_it) else {
+            return Err(match self.is_revoked(client, state) {
+                true => Status::ADMIN_REVOKED,
+                false => Status::BAD_STATEID,
+            });
+        };
         let known = self.state_id(place, own, sequence);
         match state.sequence {
             // The latest, whatever it is.
@@ -434,7 +439,7 @@ impl<F: Clone> State<F> {
 
     /// Ends an open. Its place stays taken until the caller has the file and has
     /// let go of the locks.
-    fn drop_open(&mut self, place: u32) {
+    pub(super) fn drop_open(&mut self, place: u32) {
         let mut lockers = self.opens.get(place).and_then(|open| open.lockers);
         while let Some(locker) = lockers {
             lockers = self.forget_locker(locker);
@@ -482,6 +487,9 @@ impl<F: Clone> State<F> {
     /// A client knows that a state is gone (FREE_STATEID). One of an open goes
     /// with a CLOSE.
     pub fn free(&mut self, client: ClientKey, state: &StateId) -> Outcome<()> {
+        if self.free_revoked(client, state) {
+            return Ok(());
+        }
         let place = self.find_state(client, state)?;
         match place & LOCKER {
             0 => Err(Status::LOCKS_HELD),

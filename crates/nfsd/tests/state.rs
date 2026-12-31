@@ -17,8 +17,8 @@ use nfsd::{
     limits::{Limits, SESSIONS, SLOTS, UNCONFIRMED, UNCONFIRMED_BESIDE},
     request::{Introduction, NewSession, Protection},
     state::{
-        ClientKey, NewClient, News, OpenedSession, Peer, Random, Shape, Started, State, Ticket,
-        EXPIRED,
+        ClientKey, NewClient, News, OpenedSession, Peer, Random, Shape, Standing, Started, State,
+        Ticket, EXPIRED,
     },
     Outcome,
 };
@@ -26,6 +26,7 @@ use nfsd::{
 type Known = State<Rc<u32>>;
 
 const NOW: u64 = 1_000 * SECOND;
+const STANDING: Standing = Standing { slots: 8, lost: 0 };
 
 fn state(limits: Limits) -> Known {
     State::new(limits, 5, Random([1, 2]))
@@ -269,7 +270,9 @@ fn a_request_is_carried_out_once() {
     assert_eq!(status(next), Some(Status::SEQ_MISORDERED));
     state.finish(NOW, &first, Some(b"answer".into()));
     let again = start(state, NOW, &session, 0, 1, true, b"x").unwrap();
-    assert!(matches!(again, Started::Again(Some(body), 8) if body == b"answer"));
+    assert!(
+        matches!(again, Started::Again(Some(body), all) if body == b"answer" && all == STANDING)
+    );
     let other = start(state, NOW, &session, 0, 1, true, b"y");
     assert_eq!(status(other), Some(Status::SEQ_FALSE_RETRY));
     let late = start(state, NOW, &session, 0, 3, true, b"x");
@@ -278,7 +281,7 @@ fn a_request_is_carried_out_once() {
     let second = ticket(start(state, NOW, &session, 0, 2, false, b"x"));
     state.finish(NOW, &second, None);
     let again = start(state, NOW, &session, 0, 2, false, b"x").unwrap();
-    assert!(matches!(again, Started::Again(None, 8)));
+    assert!(matches!(again, Started::Again(None, STANDING)));
     // A slot that nobody used has no last request.
     let unused = start(state, NOW, &session, 1, 0, true, b"x");
     assert_eq!(status(unused), Some(Status::SEQ_MISORDERED));

@@ -6,17 +6,20 @@ use std::collections::BTreeMap;
 
 use common::{
     files::{Files, Locked, ROOT},
-    limits, Client, Noise, SECOND,
+    limits, results, Client, Noise, SECOND,
 };
 use nfs::{
-    answer,
+    answer::{self, lost},
     attr::Kind,
     handle::{Handle, StateId},
     locks::{Span, WHOLE},
     ops::{Claim, Compound, Locker, Open, Operation, Range, Taking},
     status::{Failure, Status},
 };
-use nfsd::limits::{Limits, LOCKERS};
+use nfsd::{
+    limits::{Limits, LOCKERS},
+    serve::{let_go, Home},
+};
 
 /// The start and the length of what is in the way, whether nobody else may have
 /// it, and who has it.
@@ -439,4 +442,71 @@ fn locks_are_those_of_a_simple_model() {
     let keys: Vec<_> = state.clients(0).map(|about| about.key).collect();
     keys.into_iter().for_each(|key| state.drop_client(key));
     assert_eq!(state.used(), 0);
+}
+
+/// What the client hears that it lost, with any request.
+fn lost_by(client: &mut Client) -> u32 {
+    let request = client.request(0, Compound::put_root);
+    results(&client.send(&request), |mut answers| {
+        answers.sequence().unwrap().flags
+    })
+}
+
+/// What an administrator takes away is gone for good, and each client hears of
+/// it until it has said that it knows.
+#[test]
+fn clients_hear_of_what_is_taken_from_them() {
+    let (files, node) = one_file();
+    let other = files.add(ROOT, "other", Kind::Regular, b"");
+    let [handle, kept] = [node, other].map(|node| files.handle_of(node));
+    let mut client = Client::new(&files, "one", 1);
+    let mut beside = Client::new(&files, "two", 2);
+    let state = open(&mut client, &handle, b"owner", 3);
+    let kept_state = open(&mut client, &kept, b"owner", 3);
+    let first = Locker::New {
+        open: state,
+        owner: b"it",
+    };
+    let locked = lock(&mut client, &handle, first, span(0, 10, true));
+    let states = [state, locked.unwrap().unwrap(), kept_state];
+    let next = files.with_state(|state| state.revoke(0, |file| file.node == node));
+    assert_eq!(next, None);
+    let_go(&files);
+    assert_eq!(files.open_count(), 2);
+    assert!(files.locks.borrow().is_empty());
+
+    let tested = client.ask(
+        |compound| compound.test_states(&states),
+        |mut answers| answers.test_states(3).unwrap().collect::<Vec<_>>(),
+    );
+    let gone = Status::ADMIN_REVOKED;
+    assert_eq!(tested, [gone, gone, Status::OK]);
+    for state in &states[..2] {
+        let reads = client.status(|compound| {
+            compound.put(&handle);
+            compound.read(*state, 0, 1);
+        });
+        assert_eq!(reads, gone);
+        let theirs = beside.status(|compound| compound.free_state(*state));
+        assert_eq!(theirs, Status::BAD_STATEID);
+    }
+    for state in &states[..2] {
+        assert_eq!(lost_by(&mut client), lost::BY_ADMINISTRATOR);
+        let freed = client.status(|compound| compound.free_state(*state));
+        assert_eq!(freed, Status::OK);
+    }
+    assert_eq!(lost_by(&mut client), 0);
+    let unknown = client.status(|compound| compound.free_state(states[0]));
+    assert_eq!(unknown, Status::BAD_STATEID);
+    let again = open(&mut client, &handle, b"owner", 3);
+    close(&mut client, &handle, again);
+    close(&mut client, &kept, kept_state);
+
+    // One that never says so is forgotten with all of it.
+    open(&mut client, &handle, b"owner", 3);
+    files.with_state(|state| state.revoke(0, |_| true));
+    let key = files.with_state(|state| state.clients(0).next().unwrap().key);
+    files.with_state(|state| state.drop_client(key));
+    let_go(&files);
+    assert_eq!(files.open_count(), 0);
 }
