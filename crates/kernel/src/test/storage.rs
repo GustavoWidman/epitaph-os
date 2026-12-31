@@ -4,6 +4,7 @@
 //! files and symlinks, then damaged to check that bad metadata is an error
 //! and never a panic.
 
+mod damage;
 mod fat;
 mod known;
 pub(super) mod rest;
@@ -111,6 +112,11 @@ pub(super) const TESTS: &[Test] = &[
     ("kernel_waits_for_memory", kernel_waits_for_memory),
     ("loop_short_of_memory", loop_short_of_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
+    ("ext4_damage_ends_changes", damage::ends_changes),
+    ("ext4_damage_goes_on", damage::goes_on),
+    ("ext4_damage_read_only", damage::reads_only),
+    ("ext4_journal_fails", damage::journal_fails),
+    ("ext4_damage_panics", damage::panics),
     (
         "rests_on_a_loop_disk_and_below",
         rest::a_loop_disk_and_what_is_below,

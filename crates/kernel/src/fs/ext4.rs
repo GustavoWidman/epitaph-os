@@ -67,7 +67,7 @@ use core::{
 
 use abi::{Errno, FallocFlags, Timespec};
 use cred::{Capability, Cred, FILE_CAPS_XATTR};
-use ext4::{BlockSource, DataMode, Defaults, Error, Filesystem, Options};
+use ext4::{BlockSource, DataMode, Defaults, Error, Filesystem, OnError, Options};
 use spin::Once;
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
@@ -107,7 +107,7 @@ use super::{
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 
-mod faults;
+pub(crate) mod faults;
 mod fiemap;
 mod freeze;
 mod pressure;
@@ -173,6 +173,8 @@ pub struct Source {
     device: Arc<BlockDevice>,
     /// Whether a commit tells the disk which blocks it freed.
     discards: bool,
+    /// Where it leaves which block is damaged, if anybody asks.
+    blamed: Option<Arc<faults::Blamed>>,
 }
 
 /// Bytes of a cached device page.
@@ -220,6 +222,12 @@ impl BlockSource for Source {
             .page_with(&self.device, offset / PAGE, among)
             .map_err(source_error)?;
         Ok(Bytes { page, start, len })
+    }
+
+    fn damaged(&self, block: u64, err: Error) {
+        if let Some(blamed) = &self.blamed {
+            blamed.set(block, err);
+        }
     }
 
     fn is_at_hand(&self, offset: u64) -> bool {
@@ -390,12 +398,13 @@ fn ext4_time(time: Timespec) -> ext4::Time {
 /// still get ahead of the caller, just as it could after the caller dropped a
 /// read guard.
 mod mounted {
+    use alloc::sync::Arc;
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use ext4::Filesystem;
 
-    use super::{after, sequence_of, sequence_value, Source, NAME_CHANGE_BLOCKS};
+    use super::{after, faults::Found, sequence_of, sequence_value, Source, NAME_CHANGE_BLOCKS};
     use crate::{
         cgroup::memory::ForAll,
         sync::{ReadGuard, RwLock, WriteGuard},
@@ -409,6 +418,7 @@ mod mounted {
         /// The last durable transaction, as [`sequence_value`] stores it.
         committed: AtomicU64,
         takes_changes: AtomicBool,
+        found: Arc<Found>,
     }
 
     /// The available count and whether a commit can return blocks must
@@ -435,8 +445,9 @@ mod mounted {
     }
 
     impl Mounted {
-        pub(super) fn new(fs: Filesystem<Source>) -> Self {
+        pub(super) fn new(fs: Filesystem<Source>, found: Arc<Found>) -> Self {
             Self {
+                found,
                 space: AtomicU64::new(Space::new(&fs.stats()).0),
                 pending: AtomicUsize::new(fs.pending_blocks()),
                 limit: AtomicUsize::new(fs.transaction_limit()),
@@ -547,6 +558,9 @@ mod mounted {
             self.mounted
                 .takes_changes
                 .store(self.takes_changes(), Ordering::Release);
+            if self.has_damage() {
+                self.mounted.found.act(false);
+            }
         }
     }
 }
@@ -619,7 +633,7 @@ struct Shared {
     soon: SpinLock<BTreeSet<u32>>,
     /// Has the flusher do what [`Shared::write_back_of`] does for memory.
     for_memory: ForMemory,
-    flusher: sched::WaitQueue,
+    flusher: Arc<sched::WaitQueue>,
     /// Who needs the blocks of a removed file that a wave writes.
     waves: sched::WaitQueue,
     stop: AtomicBool,
@@ -639,7 +653,7 @@ struct Shared {
     data: Option<DataMode>,
     /// The filesystem is shut down: reads and changes fail with `EIO`.
     is_down: AtomicBool,
-    found: faults::Found,
+    found: Arc<faults::Found>,
 }
 
 /// `committing`, held.
@@ -882,6 +896,9 @@ impl Shared {
         if let Some(gid) = options.resgid {
             self.resgid.store(gid, Ordering::Relaxed);
         }
+        if let Some(on_error) = options.on_error {
+            self.found.set_on_error(on_error);
+        }
     }
 
     /// All that [`Shared::configure`] sets and the data mode, as
@@ -903,6 +920,7 @@ impl Shared {
             Some(DataMode::Writeback) => ",data=writeback",
             None => "",
         });
+        text.push_str(self.found.option().unwrap_or_default());
         text
     }
 
@@ -939,7 +957,7 @@ impl Shared {
     /// nothing more reaches it, so a write must not end in the cache and look
     /// as if it had gone well.
     fn writable(&self) -> Result<(), Errno> {
-        self.is_up()?;
+        self.takes_writes()?;
         match self.read_only.load(Ordering::Relaxed) || !self.fs.takes_changes() {
             true => Err(Errno::EROFS),
             false => Ok(()),
@@ -950,6 +968,7 @@ impl Shared {
         Source {
             device: self.device.clone(),
             discards: self.discard.load(Ordering::Relaxed) && self.device.disk.discards(),
+            blamed: None,
         }
     }
 
@@ -1020,7 +1039,7 @@ impl Shared {
     ) -> Result<bool, Errno> {
         let mut committed = false;
         loop {
-            self.is_up()?;
+            self.takes_writes()?;
             if sequence.is_some_and(|sequence| self.fs.has_committed(sequence)) {
                 return Ok(committed);
             }
@@ -1050,24 +1069,15 @@ impl Shared {
             self.tell_faults(&mut fs);
             (fs.prepare_commit(), fs.take_damage())
         };
-        if let Some((group, err)) = damage {
-            log!(
-                Error,
-                "Epitaph ext4: {}: {err} in block group {group}, from which nothing more is \
-                 allocated; run e2fsck on the filesystem",
-                self.device.name
-            );
-        }
-        let Some(commit) = commit.map_err(|err| self.report(err))? else {
+        self.say_of_group(damage);
+        let Some(commit) = commit.map_err(|err| self.report_journal(err))? else {
             return Ok(false);
         };
         self.room.wake_all();
         let data = self.data_writes.load(Ordering::Acquire);
         let written = commit.write(&self.source());
-        self.fs
-            .write()
-            .finish_commit(commit, written)
-            .map_err(|err| self.report(err))?;
+        let finished = self.fs.write().finish_commit(commit, written);
+        finished.map_err(|err| self.report_journal(err))?;
         self.flushed_writes.fetch_max(data, Ordering::AcqRel);
         Ok(true)
     }
@@ -1099,7 +1109,7 @@ impl Shared {
         &self,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
-        self.is_up()?;
+        self.takes_writes()?;
         self.after_change();
         self.make(change)
     }
@@ -1111,7 +1121,7 @@ impl Shared {
         without: Without,
         change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
     ) -> Result<T, Errno> {
-        self.is_up()?;
+        self.takes_writes()?;
         self.room_for_change(without)?;
         self.make(change)
     }
@@ -1261,19 +1271,14 @@ impl Shared {
     /// Writes the blocks the log holds to their places. The caller holds
     /// `committing`.
     fn checkpoint(&self) -> Result<(), Errno> {
-        let checkpoint = self
-            .fs
-            .write()
-            .prepare_checkpoint()
-            .map_err(|err| self.report(err))?;
+        let checkpoint = self.fs.write().prepare_checkpoint();
+        let checkpoint = checkpoint.map_err(|err| self.report_journal(err))?;
         let Some(checkpoint) = checkpoint else {
             return Ok(());
         };
         let written = checkpoint.write(&self.source());
-        self.fs
-            .write()
-            .finish_checkpoint(checkpoint, written)
-            .map_err(|err| self.report(err))
+        let finished = self.fs.write().finish_checkpoint(checkpoint, written);
+        finished.map_err(|err| self.report_journal(err))
     }
 
     /// Makes `change` to the superblocks and brings them to their places at
@@ -1307,7 +1312,7 @@ impl Shared {
         self.is_up()?;
         match self.read_only.load(Ordering::Relaxed) || self.freezing.is_frozen() {
             true => Ok(()),
-            false => self.write_out(without),
+            false => self.takes_writes().and_then(|()| self.write_out(without)),
         }
     }
 
@@ -1331,13 +1336,13 @@ impl Shared {
             let is_closed = self.with_memory(Without::Waits, || {
                 let _one = self.turn();
                 self.reap();
-                let mut fs = self.fs.write();
+                let fs = self.fs.write();
                 if !fs.writable() {
                     return Ok(true);
                 }
                 let has_none = self.orphans.lock().is_empty();
                 match has_none {
-                    true => self.leave_clean(&mut fs).map(|()| true),
+                    true => self.leave_clean(fs).map(|()| true),
                     false => Ok(false),
                 }
             })?;
@@ -1353,9 +1358,11 @@ impl Shared {
 
     /// Commits what `fs` has, brings it to its place and marks the disk cleanly
     /// unmounted. The caller holds `committing`.
-    fn leave_clean(&self, fs: &mut Filesystem<Source>) -> Result<(), Errno> {
-        self.tell_faults(fs);
-        fs.unmount().map_err(|err| self.report(err))
+    fn leave_clean(&self, mut fs: mounted::Writer<'_>) -> Result<(), Errno> {
+        self.tell_faults(&mut fs);
+        let left = fs.unmount();
+        drop(fs);
+        left.map_err(|err| self.report_journal(err))
     }
 
     /// Writes back every file with dirty pages or times, and waits for the
@@ -1940,7 +1947,7 @@ impl OnDisk for Shared {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
         self.pressure.stop();
-        if !self.read_only.load(Ordering::Relaxed) && !self.is_down() {
+        if !self.read_only.load(Ordering::Relaxed) && self.takes_writes().is_ok() {
             if let Err(err) = self.close() {
                 log!(
                     Error,
@@ -1949,6 +1956,8 @@ impl OnDisk for Shared {
                 );
             }
         }
+        self.end_changes();
+        self.found.end();
         self.read_only.store(true, Ordering::Relaxed);
         // The nodes hold the filesystem; letting them go breaks the cycle.
         let nodes = core::mem::take(&mut *self.nodes.lock());
@@ -2095,6 +2104,7 @@ fn flusher(shared: Arc<Shared>) {
     #[derive(PartialEq)]
     enum Work {
         Look,
+        End,
         Transaction,
         Memory,
         Files,
@@ -2110,6 +2120,9 @@ fn flusher(shared: Arc<Shared>) {
                 if shared.stop.load(Ordering::Acquire) {
                     return Some(Work::Look);
                 }
+                if shared.found.is_due() && !shared.freezing.is_frozen() {
+                    return Some(Work::End);
+                }
                 if shared.filling.swap(false, Ordering::AcqRel) {
                     return Some(Work::Transaction);
                 }
@@ -2124,6 +2137,7 @@ fn flusher(shared: Arc<Shared>) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
+        shared.end_changes();
         if work == Some(Work::Memory) {
             // The pages go before what they were copied to is safe.
             shared.write_back_of(None, Flushes::Never);
@@ -2138,7 +2152,7 @@ fn flusher(shared: Arc<Shared>) {
                 let _ = shared.write_back_files(&soon, Flushes::BetweenPieces, Without::Fails);
             }
         }
-        if shared.read_only.load(Ordering::Relaxed) || shared.is_down() {
+        if shared.read_only.load(Ordering::Relaxed) || shared.takes_writes().is_err() {
             continue;
         }
         if writes && !commits {
@@ -2419,7 +2433,7 @@ fn open(
     if let Some(fs) = open_as_it_is(device, read_only, noload)? {
         return Ok(fs);
     }
-    let mut fs = mount_to_write(device)?;
+    let mut fs = mount_to_write(device, Arc::default())?;
     if read_only {
         fs.unmount().map_err(report)?;
     }
@@ -2496,8 +2510,15 @@ fn open_as_it_is(
 
 /// Mounts the filesystem on `device` in the crate, which replays the
 /// journal.
-fn mount_to_write(device: &Arc<BlockDevice>) -> Result<Filesystem<Source>, Errno> {
-    Filesystem::mount(source_of(device), now()).map_err(|err| tell_damage(device, err))
+fn mount_to_write(
+    device: &Arc<BlockDevice>,
+    blamed: Arc<faults::Blamed>,
+) -> Result<Filesystem<Source>, Errno> {
+    let source = Source {
+        blamed: Some(blamed),
+        ..source_of(device)
+    };
+    Filesystem::mount(source, now()).map_err(|err| tell_damage(device, err))
 }
 
 /// Logs why the filesystem on `device` did not mount. A journal that cannot be
@@ -2526,6 +2547,7 @@ fn source_of(device: &Arc<BlockDevice>) -> Source {
     Source {
         device: device.clone(),
         discards: false,
+        blamed: Some(Arc::default()),
     }
 }
 
@@ -2549,11 +2571,15 @@ fn share(
             claim.device.name
         );
     }
+    let flusher = Arc::new(sched::WaitQueue::new());
+    let blamed = fs.source().blamed.clone().unwrap_or_default();
+    let found = faults::Found::new(blamed, fs.defaults().on_error, flusher.clone());
+    let found = Arc::new(found);
     let shared = Arc::new(Shared {
         block_size: u64::from(fs.block_size()),
         nanoseconds: fs.has_nanoseconds(),
         data_blocks: fs.data_blocks(),
-        fs: mounted::Mounted::new(fs),
+        fs: mounted::Mounted::new(fs, found.clone()),
         device: claim.device.clone(),
         name_lock: NameLock::new(),
         nodes: SpinLock::new(BTreeMap::new()),
@@ -2580,7 +2606,7 @@ fn share(
         filling: AtomicBool::new(false),
         soon: SpinLock::new(BTreeSet::new()),
         for_memory: ForMemory::default(),
-        flusher: sched::WaitQueue::new(),
+        flusher,
         waves: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: Mounts::new(claim),
@@ -2591,7 +2617,7 @@ fn share(
         resgid: AtomicU32::new(stats.reserved_for.1),
         data,
         is_down: AtomicBool::new(false),
-        found: faults::Found::new(),
+        found,
     });
     shared.configure(&defaults);
     shared.configure(&options);
@@ -2624,6 +2650,11 @@ fn run(shared: &Arc<Shared>) -> Result<Arc<Node>, Errno> {
     if sched::spawn("ext4-flush", move || flusher(thread)).is_err() {
         return Err(Errno::ENOMEM);
     }
+    shared.watch_to_panic()?;
+    // The mount may have come across some while it freed files.
+    if shared.fs.read().has_damage() {
+        shared.found.act(false);
+    }
     Ok(root)
 }
 
@@ -2644,6 +2675,8 @@ pub struct MountOptions {
     resgid: Option<u32>,
     /// `data=`: the way of file data to the disk.
     data: Option<DataMode>,
+    /// `errors=`: what is to come of damage.
+    on_error: Option<OnError>,
 }
 
 impl MountOptions {
@@ -2697,7 +2730,15 @@ impl MountOptions {
             return Ok(true);
         };
         match key {
-            "errors" => return Ok(matches!(value, "continue" | "remount-ro" | "panic")),
+            "errors" => {
+                self.on_error = match value {
+                    "continue" => Some(OnError::Continue),
+                    "remount-ro" => Some(OnError::RemountRo),
+                    "panic" => Some(OnError::Panic),
+                    _ => return Ok(false),
+                };
+                return Ok(true);
+            }
             "data" => {
                 self.data = match value {
                     "journal" => Some(DataMode::Journal),
@@ -2815,7 +2856,7 @@ impl FileSystem for Ext4Fs {
             return Err(Errno::EINVAL);
         }
         self.shared.configure(&options);
-        Ok(())
+        self.shared.filesystem().watch_to_panic()
     }
 
     fn finds_by_handle(&self, _connectable: bool) -> bool {
@@ -2953,12 +2994,15 @@ impl FileSystem for Ext4Fs {
 
     fn options(&self) -> String {
         let shared = &self.shared;
+        let on_error = shared.found.option();
         let options = [
             (shared.minixdf.load(Ordering::Relaxed), ",minixdf"),
+            (on_error.is_some(), on_error.unwrap_or_default()),
             (shared.discard.load(Ordering::Relaxed), ",discard"),
             // What is in force, whatever was asked for.
             (shared.data.is_some(), ",data=ordered"),
             (shared.is_down(), ",shutdown"),
+            (shared.found.has_ended(), ",emergency_ro"),
         ];
         let set = options.iter().filter(|(is_set, _)| *is_set);
         set.map(|&(_, name)| name).collect()
@@ -3010,7 +3054,7 @@ impl FileSystem for Ext4Fs {
         if read_only == shared.read_only.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if shared.is_down() {
+        if shared.takes_writes().is_err() {
             return Err(Errno::EROFS);
         }
         if read_only {
@@ -3036,7 +3080,8 @@ impl FileSystem for Ext4Fs {
             return Err(Errno::EINVAL);
         }
         if !fs.writable() {
-            fs.replace(mount_to_write(&shared.device)?);
+            let blamed = shared.found.blamed.clone();
+            fs.replace(mount_to_write(&shared.device, blamed)?);
         }
         shared.read_only.store(false, Ordering::Relaxed);
         Ok(())
@@ -4216,7 +4261,7 @@ impl Node {
             let blocks = blocks.map_or(&unsaved.writing, |blocks| &blocks.writing);
             blocks.runs(0..size.div_ceil(bs)).collect()
         };
-        let given = self.shared.is_up();
+        let given = self.shared.takes_writes();
         let runs = match given.and_then(|()| self.give_blocks(&ranges, without)) {
             Ok(runs) => runs,
             Err(err) => return self.settle(changes, Err(err), Err(err)).map(|()| None),
@@ -4342,7 +4387,7 @@ impl Node {
     /// Writes the file back and commits what `fsync`, or `fdatasync` with
     /// `datasync`, needs of it, for [`Inode::fsync_told`].
     fn sync_to_disk(&self, datasync: bool, told: &Told) -> Result<(), Errno> {
-        self.shared.is_up()?;
+        self.shared.takes_writes()?;
         if self.raw.lock().file_type() != ext4::FileType::Regular {
             return self.shared.commit(Without::Waits);
         }

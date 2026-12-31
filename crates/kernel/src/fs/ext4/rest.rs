@@ -92,9 +92,8 @@ impl CanRest for Shared {
         if self.noload {
             return Some("is mounted with noload".to_string());
         }
-        let takes_changes = self.fs.takes_changes() || self.read_only.load(Ordering::Relaxed);
-        if !takes_changes {
-            return Some("failed, and takes no changes".to_string());
+        if self.takes_no_changes() {
+            return Some(FAILED.to_string());
         }
         let lossy = {
             let nodes = self.nodes.lock();
@@ -114,6 +113,10 @@ impl CanRest for Shared {
     }
 
     fn leave(&self, is_frozen: bool) -> Result<Left, String> {
+        // It may have found damage since it was asked.
+        if self.takes_no_changes() {
+            return Err(FAILED.to_string());
+        }
         let checked = self.fs.read().check_rest().map_err(report);
         let known = checked.map_err(|_| "is not at rest on its disk")?;
         let part = self.part(known, is_frozen);
@@ -124,7 +127,16 @@ impl CanRest for Shared {
     }
 }
 
+const FAILED: &str = "failed, and takes no changes";
+
 impl Shared {
+    /// Whether the disk or damage ended the changes to what was mounted to
+    /// write.
+    fn takes_no_changes(&self) -> bool {
+        let has_ended = !self.fs.takes_changes() || self.found.has_ended();
+        has_ended && !self.read_only.load(Ordering::Relaxed)
+    }
+
     /// What the disk has of `inode`, if that is in memory and has a name. The
     /// next kernel reads any other one itself.
     fn left_of(&self, inode: u64) -> Result<Option<Vec<u8>>, Why> {

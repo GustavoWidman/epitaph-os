@@ -64,10 +64,11 @@ impl Shared {
         }
         let _one = self.turn();
         // What it takes for free may be in use on the disk.
-        self.is_up()?;
+        self.takes_writes()?;
         let source = Source {
             device: self.device.clone(),
             discards: true,
+            blamed: None,
         };
         {
             let fs = self.fs.read();

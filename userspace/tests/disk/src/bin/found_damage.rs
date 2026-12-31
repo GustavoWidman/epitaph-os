@@ -2,7 +2,8 @@
 //! for as long as nobody has read the inode. Once the mounted filesystem has,
 //! its superblock tells of that and `e2fsck -p` looks at all of it, also after
 //! a power cut and where the filesystem was mounted read-only then. A handle
-//! that somebody made up is no damage.
+//! that somebody made up is no damage. With `errors=remount-ro` the damage
+//! ends the changes.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File};
@@ -23,6 +24,7 @@ const ROOT: &str = "/found-damage";
 const BLOCK: u64 = 4096;
 const EXT4_IOC_SHUTDOWN: c_ulong = 0x8004_587d;
 const NOLOGFLUSH: u32 = 2;
+const EROFS: i32 = 30;
 const EBADMSG: i32 = 74;
 const ESTALE: i32 = 116;
 /// Where an inode has the time of its last change of data.
@@ -129,7 +131,9 @@ fn is_told(inode: u64, when: &str) {
         expect(field("time").is_some(), true, when);
     }
     let (_, said) = ask("e2fsck", &["-p", IMAGE]);
-    if !said.contains("check forced") {
+    // After a replay of the journal it does not say that it was forced to look.
+    let looks = ["check forced", "checksum does not match inode"];
+    if !looks.iter().any(|look| said.contains(look)) {
         fail(format!("{when}: e2fsck passes over it: {said}"));
     }
     // It may leave what it finds to be asked about.
@@ -231,6 +235,24 @@ fn main() {
     unmount();
     run("losetup", &["-d", disk]);
     is_told(inode, "after a read-only mount");
+
+    start("loop,errors=remount-ro");
+    find();
+    let made = fs::write(path("more"), "").map_err(|err| err.raw_os_error());
+    expect(made, Err(Some(EROFS)), "a new file after the damage");
+    let mounts = must(fs::read_to_string("/proc/self/mounts"), "the mounts");
+    let mut mounts = mounts.lines().map(|line| line.split(' '));
+    let options = mounts.find_map(|mut fields| {
+        let is_here = fields.nth(1) == Some(ROOT);
+        is_here.then(|| fields.nth(1).unwrap_or_default().to_string())
+    });
+    let options = options.unwrap_or_default();
+    let has = |wanted: &str| options.split(',').any(|option| option == wanted);
+    if !has("rw") || !has("emergency_ro") || !has("errors=remount-ro") {
+        fail(format!("the options after the damage: {options}"));
+    }
+    unmount();
+    is_told(inode, "after the changes ended");
 
     must(fs::remove_dir(ROOT), "rmdir");
     must(fs::remove_file(IMAGE), "remove");
