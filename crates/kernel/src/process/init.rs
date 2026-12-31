@@ -79,6 +79,7 @@ fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
     steps::end("files in memory");
     // The root may be on one of their disks, and is that filesystem then.
     let on_disks = resume::all(record, order, &in_memory);
+    cgroup::record::go_on_with_disks(record);
     steps::end("filesystems on disks");
     let users = UserNamespaces::of(&record.user_namespaces).unwrap_or_else(|why| {
         crate::fail(format_args!("cannot go on with the user namespaces: {why}"));

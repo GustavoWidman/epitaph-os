@@ -61,11 +61,13 @@ fn mount_all() {
 }
 
 /// The files that say what happens all the time, or that a kernel counts anew.
-const OTHERS: [&str; 8] = [
+/// Whose programs read from the disk has other sums by then; see [`Sender`].
+const OTHERS: [&str; 9] = [
     "cpu.stat",
     "cpu.stat.local",
     "cpu.pressure",
     "io.pressure",
+    "io.stat",
     "irq.pressure",
     "memory.pressure",
     "memory.current",
@@ -189,6 +191,7 @@ struct Scene {
     watched: Watched,
     contained: Contained,
     kept: KeptNamespaces,
+    sender: Sender,
     /// The most that an opening of `memory.peak` saw since it was written to.
     peak: File,
     seen_peak: u64,
@@ -200,9 +203,9 @@ struct Scene {
 
 impl Scene {
     fn new() -> Self {
-        Group::root().set("cgroup.subtree_control", "+cpu +memory +pids +cpuset");
+        Group::root().set("cgroup.subtree_control", "+cpu +memory +pids +cpuset +io");
         let slice = Group::new("system.slice", "");
-        slice.set("cgroup.subtree_control", "+cpu +memory +pids +cpuset");
+        slice.set("cgroup.subtree_control", "+cpu +memory +pids +cpuset +io");
         let service = slice.below("web.service");
         limit(&service);
         is_changed(&service, &slice);
@@ -229,6 +232,7 @@ impl Scene {
             watched: Watched::new(&slice),
             contained: Contained::new(&slice),
             kept: KeptNamespaces::new(&slice),
+            sender: Sender::new(&slice),
             slice,
             service,
             in_service,
@@ -254,6 +258,7 @@ impl Scene {
     fn change(&mut self, number: u32) {
         self.watched.change(number);
         self.busy.note();
+        self.sender.send();
         // A group that comes and goes takes a number with it.
         let passing = self.slice.below("passing");
         self.last_inode = must(fs::metadata(passing.at("")), "a group").ino();
@@ -273,6 +278,7 @@ impl Scene {
         self.watched.look(number);
         self.contained.0.look();
         self.kept.look();
+        self.sender.look();
         let peak = Self::read_peak(&mut self.peak);
         expect(peak >= self.seen_peak, true, "the peak of an opening");
         expect(peak < 32 * MIB, true, "a peak of its own");
@@ -290,6 +296,7 @@ impl Scene {
         self.busy.end();
         self.contained.end();
         self.kept.end();
+        self.sender.group.remove();
         drop(self.watched);
         // It had one CPU for as long as its group had no more.
         let cpus_of = |pid| must(cpu::affinity_of(pid), "sched_getaffinity");
@@ -320,6 +327,7 @@ fn limit(group: &Group) {
         ("cpuset.cpus", "0"),
         ("cpuset.cpus.exclusive", "0"),
         ("cpuset.mems", "0"),
+        ("io.weight", "default 70"),
         ("memory.max", "67108864"),
         ("memory.high", "62914560"),
         ("memory.low", "8388608"),
@@ -580,6 +588,53 @@ impl Full {
         self.look();
         self.child.end();
         self.group.remove();
+    }
+}
+
+/// A group in which nobody is but while a program writes to the disk, so that
+/// what it sent is the same before and after a kernel.
+struct Sender {
+    group: Group,
+    said: String,
+}
+
+impl Sender {
+    const BYTES: u64 = 256 << 10;
+
+    fn new(above: &Group) -> Self {
+        let group = above.below("sender");
+        let mut sender = Self {
+            group,
+            said: String::new(),
+        };
+        sender.send();
+        let disk = sender.said.split(' ').next().unwrap_or_default();
+        sender.group.set("io.weight", "default 250");
+        sender.group.set("io.weight", format!("{disk} 30"));
+        sender
+    }
+
+    fn written(&self) -> u64 {
+        let number = |field: &str| field.strip_prefix("wbytes=")?.parse::<u64>().ok();
+        self.said.split(' ').find_map(number).unwrap_or(0)
+    }
+
+    fn send(&mut self) {
+        let before = self.written();
+        let pid = spawn_in(&self.group, || {
+            let mut file = must(File::create("/sent"), "/sent");
+            must(file.write_all(&vec![1; Self::BYTES as usize]), "a write");
+            must(file.sync_all(), "fsync");
+            0
+        });
+        expect(sys::wait(pid), 0, "one that writes to the disk");
+        self.said = self.group.read("io.stat");
+        let more = self.written() - before;
+        expect(more >= Self::BYTES, true, "the bytes written");
+    }
+
+    fn look(&self) {
+        expect(self.group.read("io.stat"), self.said.clone(), "io.stat");
     }
 }
 

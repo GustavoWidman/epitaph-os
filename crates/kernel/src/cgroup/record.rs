@@ -9,23 +9,26 @@ use abi::Errno;
 use cgroup::{
     cpu::{self, Limit},
     cpuset::{Asked, Partition},
+    io::{Counts, Weights},
     kept::{Kept, Pids},
     memory::{self as limits, Counted, Reclaimed, NO_LIMIT},
     Controllers,
 };
 use handover::{
     parts::{
-        Group, GroupControllers, GroupCpus, GroupFile, GroupMemory, GroupPages, GroupPartition,
-        GroupProcesses, GroupTime, Groups, Payer, Payers,
+        Group, GroupControllers, GroupCpus, GroupDisk, GroupDisks, GroupFile, GroupMemory,
+        GroupPages, GroupPartition, GroupProcesses, GroupTime, Groups, Payer, Payers,
     },
     section::Section,
-    Bytes, Error, Record, Why,
+    sort_by_key, Bytes, Error, Record, Why,
 };
+use vfs::Dev;
 
-use super::{account, files::Dir, memory, with_tree, Id, ROOT};
+use super::{account, files::Dir, io, memory, with_tree, Id, Tree, ROOT};
 use crate::{
+    block::{self, BlockDevice},
     kexec::{
-        memory::{list_of, make_room, push},
+        memory::{gather, list_of, make_room, push},
         programs::refused,
     },
     log,
@@ -62,7 +65,54 @@ pub fn leave(record: &mut Record) -> Result<(), Errno> {
     record.groups = Some(Groups {
         last: with_tree(|tree| tree.last()),
     });
+    leave_disks(record)
+}
+
+/// Adds what the groups of `record` sent to disks, all that the CPUs counted
+/// together, and the weights that somebody gave them.
+fn leave_disks(record: &mut Record) -> Result<(), Errno> {
+    let mut disks = Vec::new();
+    gather(&mut disks, |take| block::for_each_disk(take))?;
+    let is_counted = |group: &&Group| {
+        let has_io = |tree: &mut Tree| tree.controllers(group.number).contains(Controllers::IO);
+        group.number != ROOT && !group.is_removed && with_tree(has_io)
+    };
+    for group in record.control_groups.iter().filter(is_counted) {
+        let left = disks_of(group.number, &disks)?;
+        if !left.disks.is_empty() || left.weight != Weights::NEW.default {
+            push(&mut record.group_disks, left)?;
+        }
+    }
     Ok(())
+}
+
+fn disks_of(group: Id, disks: &[Arc<BlockDevice>]) -> Result<GroupDisks, Errno> {
+    let mut weights = Vec::new();
+    gather(&mut weights, |take| {
+        with_tree(|tree| tree.io_weights(group).disks.iter().for_each(take))
+    })?;
+    let mut left = GroupDisks {
+        group,
+        weight: with_tree(|tree| tree.io_weights(group).default),
+        disks: Vec::new(),
+    };
+    for disk in disks {
+        let sent = disk.disk.stats.sent_by(&[group]);
+        let own = weights.iter().find(|(own, _)| *own == io::number(disk));
+        if own.is_none() && sent.is_empty() {
+            continue;
+        }
+        let Counts { bytes, requests } = sent;
+        let own = GroupDisk {
+            device: disk.dev.encode(),
+            weight: own.map(|&(_, weight)| weight),
+            bytes,
+            requests,
+        };
+        push(&mut left.disks, own)?;
+    }
+    sort_by_key(&mut left.disks, |disk| disk.device);
+    Ok(left)
 }
 
 /// Asks for memory without the lock of the hierarchy, as others wait for that.
@@ -536,6 +586,40 @@ pub fn arrive(record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
+/// Has the groups of `record` go on with what they sent to disks and with their
+/// weights for these, once all disks are there that something of the last kernel
+/// is on. What they had of a disk that is not there ends here.
+pub fn go_on_with_disks(record: &Record) {
+    for GroupDisks {
+        group,
+        weight,
+        disks,
+    } in &record.group_disks
+    {
+        let mut weights = Weights {
+            default: *weight,
+            disks: Vec::new(),
+        };
+        for left in disks {
+            // Without `..`, as whoever adds a field has to see to it here.
+            let GroupDisk {
+                device,
+                weight,
+                bytes,
+                requests,
+            } = *left;
+            let device = block::device(Dev::decode(device));
+            let Some(device) = device.filter(|device| device.is_whole()) else {
+                continue;
+            };
+            device.disk.stats.count(*group, Counts { bytes, requests });
+            let own = weight.map(|weight| (io::number(&device), weight));
+            weights.disks.extend(own);
+        }
+        with_tree(|tree| tree.go_on_with_weights(*group, weights));
+    }
+}
+
 fn go_on(left: &Group) -> Result<(), Why> {
     // Without `..`, as whoever adds a field has to see to it here.
     let Group {
@@ -608,6 +692,7 @@ fn go_on(left: &Group) -> Result<(), Why> {
     });
     if let Some(account_above) = is_counted {
         dir.count_memory(true, account_above);
+        with_tree(|tree| io::charge(tree, id));
         if let Some(account) = dir.memory() {
             memory::configure(&account, memory);
             counted
