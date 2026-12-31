@@ -364,7 +364,18 @@ fn each_kind_sees_its_own_fields() {
         (Create, load(0x71, 73), false),
         (Release, load(0x61, 76), true),
         (Release, load(0x79, 0), false),
-        (Filter, load(0x61, 0), false),
+        (Filter, load(0x61, 0), true),
+        (Filter, load(0x69, 16), true),
+        (Filter, load(0x61, 40), true),
+        (Filter, load(0x79, 40), false),
+        (Filter, load(0x61, 2), false),
+        // The mark, the hash and the ends of the bytes.
+        (Filter, load(0x61, 8), false),
+        (Filter, load(0x61, 68), false),
+        (Filter, load(0x61, 76), false),
+        (Filter, load(0x61, 80), false),
+        (Filter, load(0x79, 56), true),
+        (Filter, load(0x79, 64), false),
         (Bind4, store(0x62, 4), true),
         (Bind4, store(0x6a, 4), false),
         (Bind4, store(0x62, 24), true),
@@ -376,6 +387,10 @@ fn each_kind_sees_its_own_fields() {
         (Release, store(0x62, 20), true),
         (Create, store(0x62, 4), false),
         (Create, store(0x72, 0), false),
+        (Filter, store(0x62, 0), false),
+        (Filter, store(0x7a, 48), true),
+        (Filter, store(0x72, 67), true),
+        (Filter, store(0x62, 68), false),
     ];
     for (kind, raw, taken) in table {
         let result = check(kind, &raw).map(drop);
@@ -469,6 +484,112 @@ fn an_error_can_be_chosen_and_seen() {
     assert_eq!(context.outcome, 0);
     let filter = [i(0x85, 0, 0, 0, 186), EXIT];
     assert_eq!(refused(Kind::Filter, &filter), Refused::Operation(0));
+}
+
+const PACKET: [u8; 6] = [1, 2, 3, 4, 5, 6];
+
+/// `r0 = helper 26(packet, offset, end of the stack - 8, length)`
+fn load_bytes(offset: i32, length: i32) -> [Instruction; 6] {
+    [
+        i(0xbf, 1, 6, 0, 0),
+        i(0xb7, 2, 0, 0, offset),
+        i(0xbf, 3, 10, 0, 0),
+        i(0x07, 3, 0, 0, -8),
+        i(0xb7, 4, 0, 0, length),
+        i(0x85, 0, 0, 0, 26),
+    ]
+}
+
+/// What a filter gives for [`PACKET`]. It finds that in register 6.
+fn filtered(code: &[Instruction]) -> u32 {
+    let code = [&[i(0xbf, 6, 1, 0, 0)], code, &[EXIT]].concat();
+    let program = check(Kind::Filter, &code).unwrap();
+    program.keep(&&PACKET[..])
+}
+
+#[test]
+fn a_filter_loads_bytes() {
+    assert_eq!(filtered(&[give(-1)]), u32::MAX);
+    assert_eq!(filtered(&[i(0x61, 0, 6, 0, 0)]), 6);
+    assert_eq!(filtered(&[i(0x20, 0, 0, 0, 2)]), 0x0304_0506);
+    assert_eq!(filtered(&[i(0x28, 0, 0, 0, 1)]), 0x0203);
+    assert_eq!(filtered(&[i(0x30, 0, 0, 0, 5)]), 6);
+    // What is not there ends the program.
+    for code in [i(0x20, 0, 0, 0, 3), i(0x30, 0, 0, 0, -1)] {
+        assert_eq!(filtered(&[code, give(7)]), 0);
+    }
+    let indexed = |index| {
+        filtered(&[
+            i(0xb7, 2, 0, 0, index),
+            i(0x50, 0, 2, 0, 3),
+            i(0x05, 0, 0, 0, 0),
+        ])
+    };
+    assert_eq!((indexed(1), indexed(-3), indexed(3)), (5, 1, 0));
+    let stack = i(0x61, 0, 10, -8, 0);
+    let bytes = |offset| [&load_bytes(offset, 4)[..], &[stack]].concat();
+    assert_eq!(filtered(&bytes(2)), u32::from_ne_bytes([3, 4, 5, 6]));
+    assert_eq!(filtered(&bytes(3)), 0);
+    assert_eq!(filtered(&load_bytes(2, 4)), 0);
+    assert_eq!(filtered(&load_bytes(3, 4)) as i32, -14);
+    // The offset has 32 bits, whatever else is in its register.
+    let high = [i(0x67, 2, 0, 0, 32), i(0x07, 2, 0, 0, 2)];
+    let steps = load_bytes(1, 4);
+    let wide = [&steps[..2], &high, &steps[2..], &[stack]].concat();
+    assert_eq!(filtered(&wide), u32::from_ne_bytes([3, 4, 5, 6]));
+}
+
+#[test]
+fn a_filter_loads_only_where_it_may() {
+    let first = i(0xbf, 6, 1, 0, 0);
+    let refused_of = |code: &[Instruction]| refused(Kind::Filter, code);
+    // The packet has to be in register 6, and the others up to 5 are gone.
+    let load = i(0x20, 0, 0, 0, 0);
+    assert_eq!(refused_of(&[load, EXIT]), Refused::Access(0));
+    let gone = [first, load, i(0xbf, 0, 1, 0, 0), EXIT];
+    assert_eq!(refused_of(&gone), Refused::Access(2));
+    let no_index = [first, i(0x40, 0, 2, 0, 0), EXIT];
+    assert_eq!(refused_of(&no_index), Refused::Access(1));
+    // No such load has eight bytes, or a register that means nothing.
+    for wrong in [
+        i(0x38, 0, 0, 0, 0),
+        i(0x20, 0, 2, 0, 0),
+        i(0x20, 1, 0, 0, 0),
+    ] {
+        assert_eq!(refused_of(&[first, wrong, EXIT]), Refused::Operation(1));
+    }
+    let in_a_group = [first, load, give(1), EXIT];
+    assert_eq!(refused(Kind::Create, &in_a_group), Refused::Operation(1));
+    // As many bytes as there is room for, and at least one.
+    let copy = |length| [&[first][..], &load_bytes(0, length), &[EXIT]].concat();
+    check(Kind::Filter, &copy(8)).unwrap();
+    for length in [0, -1] {
+        assert_eq!(refused_of(&copy(length)), Refused::Access(6));
+    }
+    assert_eq!(refused_of(&copy(9)), Refused::Room(6));
+    assert_eq!(refused(Kind::Create, &copy(8)), Refused::Operation(6));
+    // An unknown length is no more than the value has.
+    let maps = [Array::with(8, &[&[0; 8]])];
+    let into_value = |most| {
+        let mut code = vec![first, i(0x61, 4, 6, 0, 0)];
+        code.extend([
+            i(0x57, 4, 0, 0, most),
+            i(0x07, 4, 0, 0, 1),
+            i(0xbf, 1, 6, 0, 0),
+            i(0xb7, 2, 0, 0, 0),
+            i(0x18, 3, 2, 0, 0),
+            Instruction::default(),
+            i(0x85, 0, 0, 0, 26),
+            EXIT,
+        ]);
+        check_with(Kind::Filter, &code, &maps)
+    };
+    assert_eq!(into_value(15).unwrap_err(), Refused::Access(8));
+    // Six and one are seven, of which the packet has six.
+    assert_eq!(into_value(7).unwrap().keep(&&PACKET[..]) as i32, -14);
+    assert_eq!(into_value(1).unwrap().keep(&&PACKET[..]), 0);
+    let value = maps[0].only().unwrap().load(0, 2).unwrap();
+    assert_eq!(value.to_ne_bytes()[..2], [1, 0]);
 }
 
 /// Counts in `r1` from 0 while it is below `end`.

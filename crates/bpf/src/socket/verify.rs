@@ -313,6 +313,11 @@ fn meetings(ops: &[Op]) -> Vec<Option<Vec<usize>>> {
     known
 }
 
+/// The register that has to hold the packet for a load from it.
+const PACKET: usize = 6;
+/// The registers that a call takes away, a bit for each.
+const CALLERS: u16 = 0b11_1111;
+
 /// The registers that an instruction reads and those that it sets.
 fn uses(op: &Op) -> (u16, u16) {
     let bit = |register: usize| 1u16 << register;
@@ -329,6 +334,10 @@ fn uses(op: &Op) -> (u16, u16) {
             _ => (operand(with) | bit(to), bit(to)),
         },
         Op::Swap { to, .. } => (bit(to), bit(to)),
+        Op::Packet { index, .. } => {
+            let index = index.map_or(0, bit);
+            (bit(PACKET) | index, CALLERS)
+        }
         Op::Store { to, with, .. } => (bit(to) | operand(with), 0),
         Op::Add { to, from, .. } => (bit(to) | bit(from), 0),
         Op::Branch { left, right, .. } => (bit(left) | operand(right), 0),
@@ -337,8 +346,9 @@ fn uses(op: &Op) -> (u16, u16) {
                 Helper::Lookup => bit(1) | bit(2),
                 Helper::GetOutcome => 0,
                 Helper::SetOutcome => bit(1),
+                Helper::LoadBytes => bit(1) | bit(2) | bit(3) | bit(4),
             };
-            (reads, 0b11_1111)
+            (reads, CALLERS)
         }
         Op::Exit => (bit(0), 0),
     }
@@ -536,6 +546,17 @@ impl Search<'_> {
                 }
                 .ok_or(bad)?;
             }
+            Op::Packet { size, index, .. } => {
+                if self.kind != Kind::Filter {
+                    return Err(Refused::Operation(at));
+                }
+                let is_number = |index: usize| state.registers[index].number().is_some();
+                if state.registers[PACKET] != Holds::Context || !index.is_none_or(is_number) {
+                    return Err(bad);
+                }
+                state.registers[..PACKET].fill(Holds::Nothing);
+                state.registers[0] = Holds::Number(numbers(size.bytes()));
+            }
             Op::Store {
                 to,
                 offset,
@@ -665,6 +686,23 @@ impl Search<'_> {
                         state.settle(at, Holds::Nothing);
                         Holds::Found { slot, from: at }
                     }
+                    Helper::LoadBytes if self.kind != Kind::Filter => {
+                        return Err(Refused::Operation(at));
+                    }
+                    Helper::LoadBytes => {
+                        let [_, packet, from, to, length, ..] = state.registers;
+                        let length = length.number().filter(|length| length.least > 0);
+                        let is_right = packet == Holds::Context && from.number().is_some();
+                        let length = length.filter(|_| is_right).ok_or(bad)?;
+                        let whole = length.only().and_then(|length| i64::try_from(length).ok());
+                        if let (Holds::Stack(start), Some(length)) = (to, whole) {
+                            if start < 0 || start.saturating_add(length) > STACK as i64 {
+                                return Err(Refused::Room(at));
+                            }
+                        }
+                        self.fill(state, to, length).ok_or(bad)?;
+                        Holds::Number(Range::ANY)
+                    }
                     _ if !self.kind.has_outcome() => return Err(Refused::Operation(at)),
                     Helper::GetOutcome => Holds::Number(Range::ANY),
                     Helper::SetOutcome => {
@@ -700,6 +738,22 @@ impl Search<'_> {
     fn is_writable(&self, pointer: Holds, offset: i16, size: usize) -> bool {
         let writable = matches!(pointer, Holds::Value { slot, .. } if self.maps[slot].writable());
         writable && self.is_in_value(pointer, offset, size)
+    }
+
+    /// Has the kernel write a number of bytes in `length` where `pointer`
+    /// points, if there is room for them.
+    fn fill(&self, state: &mut State, pointer: Holds, length: Range) -> Option<()> {
+        let most = usize::try_from(length.most).ok()?;
+        match pointer {
+            Holds::Stack(at) => {
+                // With fewer, the rest might never have been written.
+                length.only()?;
+                let start = usize::try_from(at).ok()?;
+                start.checked_add(most).filter(|&end| end <= STACK)?;
+                state.store(start, most, Holds::Number(Range::ANY))
+            }
+            pointer => self.is_writable(pointer, 0, most).then_some(()),
+        }
     }
 
     /// Whether a key of `size` bytes is where `pointer` points.

@@ -8,6 +8,7 @@ use crate::{
     arithmetic::{Math, Test},
     device::Instruction,
     map::Map,
+    Size,
 };
 
 pub(super) const REGISTERS: usize = 11;
@@ -29,6 +30,8 @@ pub(super) enum Helper {
     GetOutcome,
     /// `bpf_set_retval`
     SetOutcome,
+    /// `bpf_skb_load_bytes`
+    LoadBytes,
 }
 
 /// Sizes are in bytes. `wide` operations are on 64 bits, the others on the
@@ -71,6 +74,15 @@ pub(super) enum Op {
         from: usize,
         offset: i16,
         size: usize,
+    },
+    /// `size` bytes of the packet at `offset`, and further by what is in
+    /// `index`, as a number in network order. They go to register 0. The
+    /// packet has to be in register 6, and one that ends before them ends the
+    /// program with 0.
+    Packet {
+        size: Size,
+        index: Option<usize>,
+        offset: i32,
     },
     Store {
         to: usize,
@@ -199,6 +211,7 @@ fn check_ways(ops: &[Op]) -> Result<(), Refused> {
 const WIDE_LOAD: u8 = 0x18;
 
 fn operation(at: usize, raw: &Instruction, length: usize) -> Option<Op> {
+    const LOAD_PACKET: u8 = 0;
     const LOAD: u8 = 1;
     const STORE_VALUE: u8 = 2;
     const STORE: u8 = 3;
@@ -208,6 +221,8 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Option<Op> {
     const MATH_WIDE: u8 = 7;
     /// The second operand is a register and not the value.
     const REGISTER: u8 = 0x08;
+    const ABSOLUTE: u8 = 0x20;
+    const INDEXED: u8 = 0x40;
     const MEMORY: u8 = 0x60;
     const ATOMIC: u8 = 0xc0;
 
@@ -240,6 +255,22 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Option<Op> {
             offset,
             size,
         }),
+        (LOAD_PACKET, mode @ (ABSOLUTE | INDEXED)) if to == 0 && offset == 0 => {
+            let index = (mode == INDEXED).then_some(from);
+            Some(Op::Packet {
+                size: match size {
+                    4 => Size::Word,
+                    2 => Size::Half,
+                    1 => Size::Byte,
+                    _ => return None,
+                },
+                index: match index {
+                    None if from != 0 => return None,
+                    index => index,
+                },
+                offset: raw.value,
+            })
+        }
         (STORE_VALUE, MEMORY) if raw.from == 0 => Some(Op::Store {
             to,
             offset,
@@ -303,6 +334,7 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Option<Op> {
                 0x8 if wide && !by_register && to == 0 && from == 0 && offset == 0 => {
                     Some(Op::Call(match raw.value {
                         1 => Helper::Lookup,
+                        26 => Helper::LoadBytes,
                         186 => Helper::GetOutcome,
                         187 => Helper::SetOutcome,
                         _ => return None,

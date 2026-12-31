@@ -1,11 +1,13 @@
-//! What programs see of a socket and of an address, laid out as `struct
-//! bpf_sock` and `struct bpf_sock_addr` are, and which parts of it they may
-//! read and write.
+//! What programs see of a socket, of an address and of a packet, laid out as
+//! `struct bpf_sock`, `struct bpf_sock_addr` and `struct __sk_buff` are, and
+//! which parts of it they may read and write.
 
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Range,
 };
+
+use crate::{Ancillary, Data};
 
 /// Where a program runs, which is what it is loaded for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,8 +24,7 @@ pub enum Kind {
     /// to.
     Send4,
     Send6,
-    /// `BPF_PROG_TYPE_SOCKET_FILTER`. Such a program can be loaded, and sees
-    /// nothing of a packet.
+    /// When a packet comes to a socket: `BPF_PROG_TYPE_SOCKET_FILTER`.
     Filter,
 }
 
@@ -36,6 +37,8 @@ pub(super) enum Loads {
 
 pub(super) const SOCKET_SIZE: usize = 80;
 pub(super) const ADDRESS_SIZE: usize = 72;
+/// The fields of `struct __sk_buff` that filters of sockets may use.
+pub(super) const PACKET_SIZE: usize = 68;
 
 /// The fields of `struct bpf_sock`.
 mod socket {
@@ -67,6 +70,39 @@ mod address {
     pub const SOURCE_V4: usize = 40;
     pub const SOURCE_V6: usize = 44;
     pub const SOCKET: usize = 64;
+}
+
+/// The fields of `struct __sk_buff`.
+mod packet {
+    pub const LENGTH: usize = 0;
+    pub const KIND: usize = 4;
+    pub const PROTOCOL: usize = 16;
+    pub const VLAN_PRESENT: usize = 20;
+    pub const VLAN_TAG: usize = 24;
+    pub const VLAN_PROTOCOL: usize = 28;
+    pub const DEVICE: usize = 40;
+    /// Five words for the program's own use, which start as zeros.
+    pub const SCRATCH: usize = 48;
+}
+
+/// `data` as a filter sees it before it loads any of its bytes. What nobody
+/// knows of it is zero.
+pub(super) fn encode_packet(data: &dyn Data) -> [u8; PACKET_SIZE] {
+    let known = |what| data.ancillary(what).unwrap_or(0);
+    let ethertype = |what| u32::from((known(what) as u16).to_be());
+    let mut bytes = [0; PACKET_SIZE];
+    for (at, word) in [
+        (packet::LENGTH, data.len()),
+        (packet::KIND, known(Ancillary::PacketType)),
+        (packet::PROTOCOL, ethertype(Ancillary::Protocol)),
+        (packet::VLAN_PRESENT, known(Ancillary::VlanTagPresent)),
+        (packet::VLAN_TAG, known(Ancillary::VlanTag)),
+        (packet::VLAN_PROTOCOL, ethertype(Ancillary::VlanProtocol)),
+        (packet::DEVICE, known(Ancillary::Interface)),
+    ] {
+        put(&mut bytes, at, &word.to_ne_bytes());
+    }
+    bytes
 }
 
 fn put(into: &mut [u8], at: usize, bytes: &[u8]) {
@@ -223,6 +259,25 @@ pub(super) fn socket_loads(at: usize, size: usize) -> bool {
         || addresses.into_iter().any(|field| within(field, at, size)))
 }
 
+/// Whether a filter may load `size` bytes at byte `at` of a packet's fields.
+fn packet_loads(at: usize, size: usize) -> bool {
+    use packet::*;
+    let words = [
+        LENGTH,
+        KIND,
+        PROTOCOL,
+        VLAN_PRESENT,
+        VLAN_TAG,
+        VLAN_PROTOCOL,
+        DEVICE,
+    ];
+    words.iter().any(|&word| within(word..word + 4, at, size)) || is_scratch(at, size)
+}
+
+fn is_scratch(at: usize, size: usize) -> bool {
+    within(packet::SCRATCH..PACKET_SIZE, at, size)
+}
+
 impl Kind {
     fn is_v4(self) -> bool {
         matches!(self, Kind::Bind4 | Kind::Connect4 | Kind::Send4)
@@ -259,7 +314,7 @@ impl Kind {
     pub(super) fn loads(self, at: usize, size: usize) -> Option<Loads> {
         use address::*;
         let allowed = match self {
-            Kind::Filter => false,
+            Kind::Filter => packet_loads(at, size),
             Kind::Create | Kind::Release => {
                 // The source is not known yet, or not any more.
                 socket_loads(at, size)
@@ -284,7 +339,7 @@ impl Kind {
     pub(super) fn stores(self, at: usize, size: usize) -> bool {
         let rewrites = |field| within(field, at, size);
         match self {
-            Kind::Filter => false,
+            Kind::Filter => is_scratch(at, size),
             Kind::Create | Kind::Release => {
                 size == 4 && [socket::DEVICE, socket::MARK, socket::PRIORITY].contains(&at)
             }
