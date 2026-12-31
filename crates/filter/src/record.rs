@@ -1,5 +1,6 @@
 //! The filter of a network namespace in a record, with which the next kernel
-//! goes on: the sets of ipset, the lists of the match `recent` and the ruleset.
+//! goes on: the sets of ipset, the lists of the match `recent`, the ruleset and
+//! the tables of `iptables-legacy`.
 //! Its connections have [another form](crate::conntrack::record).
 //!
 //! The record is made of messages. Those about the ruleset are the ones of a
@@ -41,6 +42,7 @@ use net::{
 use crate::{
     context::{Host, Lookup, Query, Route, Socket},
     ipset::{self, Sets},
+    legacy,
     recent::{self, Lists},
     ruleset::{self, Limits, Ruleset},
     wire::{message_type, Generic},
@@ -170,6 +172,24 @@ pub fn write(
     Ok(out.need)
 }
 
+/// The same for the legacy tables, if there are any. Their pieces go behind all
+/// that [`write`] gave.
+pub fn write_legacy(
+    ruleset: &Ruleset,
+    host: &dyn Host,
+    hand_on: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut out = Out {
+        host,
+        writer: Writer::new(0),
+        hand_on,
+        need: 0,
+    };
+    let mut tables = ruleset.legacy.iter();
+    tables.try_for_each(|table| table.record(&mut out))?;
+    out.end()
+}
+
 /// Makes the filter that `pieces` tell of, whose sets and lists go to `sets` and
 /// `lists`, where there are none. Asks nobody for memory, as the kernel that
 /// wrote them has counted that.
@@ -200,6 +220,7 @@ fn make<'p>(
     let mut of_sets = ipset::Recorded::new(sets, limits, making);
     let mut of_lists = recent::Recorded::new(lists, sets.allowance(limits.memory), making);
     let mut of_rules = ruleset::Recorded::new(making, limits);
+    let mut of_legacy = legacy::Recorded::default();
     for piece in pieces {
         let mut length = 0;
         for message in messages(piece) {
@@ -209,6 +230,7 @@ fn make<'p>(
                 ipset::SUBSYSTEM => of_sets.take(&message),
                 recent::SUBSYSTEM => of_lists.take(&message),
                 ruleset::SUBSYSTEM => of_rules.take(&message),
+                legacy::SUBSYSTEM => of_legacy.take(&message),
                 _ => Err(Errno::EINVAL),
             };
             taken.or_else(|errno| match errno {
@@ -223,7 +245,8 @@ fn make<'p>(
     of_lists.end()?;
     let ruleset = of_rules.end()?;
     sets.rules(0, ruleset.cost(), usize::MAX);
-    Ok(ruleset)
+    // They may ask the sets and lists, as rules do.
+    of_legacy.end(ruleset, making)
 }
 
 /// Fails unless `pieces` say all of the filter that they were written of.
@@ -237,7 +260,7 @@ pub fn check(pieces: &[Vec<u8>], host: &dyn Host, limits: Limits) -> Result<()> 
     };
     let again = make(pieces.iter().map(Vec::as_slice), &making, limits)?;
     let mut left = pieces.iter();
-    write(&again, &sets, &lists, host, &mut |piece| {
+    let mut compare = |piece: Vec<u8>| {
         let wanted = left.next().map_or(&[][..], Vec::as_slice);
         if piece == wanted {
             return Ok(());
@@ -248,7 +271,9 @@ pub fn check(pieces: &[Vec<u8>], host: &dyn Host, limits: Limits) -> Result<()> 
             Some((wanted, _)) => format!("{} would be another one", name(&wanted)),
             None => "something would be missing".into(),
         })
-    })?;
+    };
+    write(&again, &sets, &lists, host, &mut compare)?;
+    write_legacy(&again, host, &mut compare)?;
     match left.next() {
         None => Ok(()),
         Some(_) => because("something would be missing".into()),
@@ -260,6 +285,7 @@ fn name(message: &Message) -> String {
     match (message.header.kind >> 8) as u8 {
         ipset::SUBSYSTEM => ipset::name(message),
         recent::SUBSYSTEM => recent::name(message),
+        legacy::SUBSYSTEM => legacy::name(message),
         _ => ruleset::name(message),
     }
 }

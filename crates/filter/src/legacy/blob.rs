@@ -14,7 +14,7 @@
 //! Then each match and target sees to itself, as in a rule of `nf_tables`.
 //! Errors are those of Linux, which bounds neither the depth nor the way.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use abi::Errno;
 
@@ -511,31 +511,26 @@ fn check_hooks(
     Ok((starts, policies))
 }
 
-/// Makes a table of a blob, or says why it is none.
-pub(super) fn read(
+/// Where packets go from each entry of `blob` and which hooks they come from, if
+/// every way through the entries ends. Its own frame on the stack is gone when
+/// the matches and targets are made, which goes deep.
+#[inline(never)]
+fn links(
     layout: &'static Layout,
-    request: &Request,
-    mut blob: Vec<u8>,
-    batch: &mut Batch,
-    serial: u64,
-) -> Result<Table> {
-    if blob.len() != request.size as usize {
-        return invalid();
-    }
-    let cost_before = batch.cost();
-    let places = places(layout, request, &blob, batch)?;
-    let count = places.len();
-    batch.charge(blob.len() + count * size_of::<u32>())?;
-    let (starts, policies) = check_hooks(layout, request, &blob, &places)?;
-    let mut links: Vec<Links> = asked::room(count)?;
+    blob: &[u8],
+    places: &[u32],
+    starts: &[u32; HOOKS],
+    batch: &Batch,
+) -> Result<Vec<Links>> {
+    let mut links: Vec<Links> = asked::room(places.len())?;
     for (at, &place) in places.iter().enumerate() {
         if at % STEP == 0 {
             batch.host().breathe()?;
         }
-        let raw = Raw::at(layout, &blob, place as usize)?;
+        let raw = Raw::at(layout, blob, place as usize)?;
         let to = match raw.does()? {
             Does::Jump(to) => {
-                let to = number(&places, to).ok_or(Errno::ELOOP)?;
+                let to = number(places, to).ok_or(Errno::ELOOP)?;
                 let goes = raw.bytes[layout.flags] & layout.goto != 0;
                 // A jump to the next entry is no jump.
                 Some((to, !goes && to as usize != at + 1))
@@ -551,7 +546,7 @@ pub(super) fn read(
     }
     let of_hooks = || {
         let starts = starts.iter().enumerate();
-        starts.filter_map(|(hook, &start)| Some((hook, number(&places, start)?)))
+        starts.filter_map(|(hook, &start)| Some((hook, number(places, start)?)))
     };
     let order = walk(&mut links, of_hooks().map(|(_, start)| start), batch)?;
     for (hook, start) in of_hooks() {
@@ -571,36 +566,64 @@ pub(super) fn read(
             links[at as usize + 1].from |= one.from;
         }
     }
-    let frame = ruleset::Table::frame(layout.family, request.which.name().as_bytes());
-    let mut entries: Vec<Entry> = asked::room(count)?;
-    for (at, &place) in places.iter().enumerate() {
-        if at % STEP == 0 {
-            batch.host().breathe()?;
-        }
-        let entry = make(layout, &mut blob, place as usize, &links[at], &frame, batch)?;
-        entries.push(entry);
+    Ok(links)
+}
+
+/// Makes a table of a blob, or says why it is none.
+pub(super) fn read(
+    layout: &'static Layout,
+    request: &Request,
+    blob: Vec<u8>,
+    batch: &mut Batch,
+    serial: u64,
+) -> Result<Box<Table>> {
+    if blob.len() != request.size as usize {
+        return invalid();
     }
-    let hooks = core::array::from_fn(|hook| {
+    let cost_before = batch.cost();
+    let places = places(layout, request, &blob, batch)?;
+    let count = places.len();
+    batch.charge(blob.len() + count * size_of::<u32>())?;
+    let (starts, policies) = check_hooks(layout, request, &blob, &places)?;
+    let links = links(layout, &blob, &places, &starts, batch)?;
+    let hooks: [_; HOOKS] = core::array::from_fn(|hook| {
         number(&places, starts[hook]).zip(number(&places, policies[hook]))
     });
-    let needs = entries.iter().fold(0, |all, entry| all | entry.needs());
-    let depths = of_hooks().map(|(_, start)| links[start as usize].depth);
-    let depth = depths.max().unwrap_or(0);
-    Ok(Table {
+    let chains = hooks.iter().flatten();
+    let depths = chains.map(|&(start, _)| links[start as usize].depth);
+    let mut table = Box::new(Table {
         which: request.which,
         layout,
-        frame,
+        frame: ruleset::Table::frame(layout.family, request.which.name().as_bytes()),
         serial,
         blob,
         starts,
         policies,
         hooks,
-        depth,
-        needs,
+        depth: depths.max().unwrap_or(0),
+        needs: 0,
         places,
-        entries,
-        cost: batch.cost() - cost_before,
-    })
+        entries: asked::room(count)?,
+        cost: 0,
+    });
+    fill(&mut table, &links, batch)?;
+    table.cost = batch.cost() - cost_before;
+    Ok(table)
+}
+
+/// Makes all entries of a table ready to run.
+#[inline(never)]
+fn fill(table: &mut Table, links: &[Links], batch: &mut Batch) -> Result<()> {
+    for (at, (&place, links)) in table.places.iter().zip(links).enumerate() {
+        if at % STEP == 0 {
+            batch.host().breathe()?;
+        }
+        let (blob, frame) = (&mut table.blob, &table.frame);
+        let entry = make(table.layout, blob, place as usize, links, frame, batch)?;
+        table.needs |= entry.needs();
+        table.entries.push(entry);
+    }
+    Ok(())
 }
 
 /// Makes the entry at `at` ready to run. What the kernel says of it goes to the
