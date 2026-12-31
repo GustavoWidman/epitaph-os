@@ -92,6 +92,21 @@ impl user::TrapFrame for TrapFrame {
         }
     }
 
+    /// The general ones, the stack pointer and the program counter.
+    const SAMPLED: u64 = (1 << 33) - 1;
+
+    fn sampled(&self, number: u32) -> u64 {
+        match number {
+            31 => self.sp,
+            32 => self.pc,
+            number => self.x.get(number as usize).copied().unwrap_or(0),
+        }
+    }
+
+    fn frame_pointer(&self) -> u64 {
+        self.x[29]
+    }
+
     fn pc(&self) -> u64 {
         self.pc
     }

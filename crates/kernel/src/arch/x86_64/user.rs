@@ -108,6 +108,40 @@ impl user::TrapFrame for TrapFrame {
         }
     }
 
+    /// All but the four segment registers in the middle, which say nothing of
+    /// a program of 64 bits.
+    const SAMPLED: u64 = 0xff_ffff & !(0xf << 12);
+
+    fn sampled(&self, number: u32) -> u64 {
+        match number {
+            0 => self.rax,
+            1 => self.rbx,
+            2 => self.rcx,
+            3 => self.rdx,
+            4 => self.rsi,
+            5 => self.rdi,
+            6 => self.rbp,
+            7 => self.rsp,
+            8 => self.rip,
+            9 => self.rflags,
+            10 => self.cs,
+            11 => self.ss,
+            16 => self.r8,
+            17 => self.r9,
+            18 => self.r10,
+            19 => self.r11,
+            20 => self.r12,
+            21 => self.r13,
+            22 => self.r14,
+            23 => self.r15,
+            _ => 0,
+        }
+    }
+
+    fn frame_pointer(&self) -> u64 {
+        self.rbp
+    }
+
     fn pc(&self) -> u64 {
         self.rip
     }

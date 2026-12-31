@@ -202,6 +202,16 @@ pub trait TrapFrame: Sized {
     /// and every other register zero.
     fn new_user(entry: u64, stack: u64) -> Self;
 
+    /// The registers that a sample of `perf_event_open` can have, a bit for
+    /// each by its number.
+    const SAMPLED: u64;
+
+    /// The register with one of those numbers.
+    fn sampled(&self, number: u32) -> u64;
+
+    /// Where compilers keep the frame of the function that runs, if they do.
+    fn frame_pointer(&self) -> u64;
+
     fn pc(&self) -> u64;
 
     fn set_pc(&mut self, pc: u64);
