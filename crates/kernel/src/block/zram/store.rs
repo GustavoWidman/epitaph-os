@@ -7,7 +7,10 @@ use abi::Errno;
 use handover::parts::{FrameList, MemoryFrames, MemoryStore, StorePart};
 use spin::Once;
 use vfs::Page;
-use zram::{Broken, Left, List, Misplaced, Packed, Shard, Short, Spare, Stored, Stream, What};
+use zram::{
+    Algorithm, Broken, Left, List, Misplaced, Packed, Shard, Short, Spare, Stored, Stream, What,
+    Zstd,
+};
 
 use super::super::{Op, Request, Segment, PAGE_SECTORS};
 use crate::{
@@ -81,6 +84,8 @@ impl Stock {
 /// for itself. So CPUs seldom wait for each other, and nobody holds a lock for
 /// longer than it takes to copy two pages.
 pub struct Store {
+    /// How it makes pages smaller.
+    algorithm: Algorithm,
     parts: Vec<IrqSpinLock<Shard<Frame>>>,
     /// The frames of all parts, but for their tables, and the most there were.
     frames: AtomicU64,
@@ -101,6 +106,25 @@ const MOST_PARTS: u64 = 16;
 /// size, as whoever writes to one may be out of memory.
 static STREAMS: Once<Vec<Mutex<Stream>>> = Once::new();
 
+/// Has every stream know `algorithm`. They keep the tables for zstd once a disk
+/// has asked for it.
+pub(super) fn make_ready(algorithm: Algorithm) -> Result<(), Errno> {
+    make_streams()?;
+    if algorithm == Algorithm::Lz4 {
+        return Ok(());
+    }
+    for stream in STREAMS.get().into_iter().flatten() {
+        let is_ready = stream.lock().has_zstd();
+        if !is_ready {
+            // Nobody asks for memory with a stream locked.
+            let zstd = Zstd::new().map_err(|_| Errno::ENOMEM)?;
+            let old = stream.lock().add_zstd(zstd);
+            drop(old);
+        }
+    }
+    Ok(())
+}
+
 fn make_streams() -> Result<(), Errno> {
     if STREAMS.get().is_some() {
         return Ok(());
@@ -112,9 +136,10 @@ fn make_streams() -> Result<(), Errno> {
     Ok(())
 }
 
-/// Empty `parts` for `pages` pages, and all that a store needs besides.
-fn shards(pages: u64, parts: u64) -> Result<Vec<Shard<Frame>>, Errno> {
-    make_streams()?;
+/// Empty `parts` for `pages` pages, and all that a store with `algorithm` needs
+/// besides.
+fn shards(pages: u64, parts: u64, algorithm: Algorithm) -> Result<Vec<Shard<Frame>>, Errno> {
+    make_ready(algorithm)?;
     let each = u32::try_from(pages.div_ceil(parts)).map_err(|_| Errno::ENOMEM)?;
     let parts: Option<Vec<_>> = (0..parts).map(|_| Shard::new(each).ok()).collect();
     parts.ok_or(Errno::ENOMEM)
@@ -160,14 +185,18 @@ impl<'a> Memory<'a> {
 }
 
 impl Store {
-    /// One for `pages` pages.
-    pub fn new(pages: u64) -> Result<Self, Errno> {
+    /// One for `pages` pages, which it makes smaller with `algorithm`.
+    pub fn new(pages: u64, algorithm: Algorithm) -> Result<Self, Errno> {
         let parts = (pages / PER_PART + 1).min(MOST_PARTS).next_power_of_two();
-        Ok(Self::with_parts(shards(pages, parts)?))
+        Ok(Self::with_parts(
+            shards(pages, parts, algorithm)?,
+            algorithm,
+        ))
     }
 
-    fn with_parts(shards: Vec<Shard<Frame>>) -> Self {
+    fn with_parts(shards: Vec<Shard<Frame>>, algorithm: Algorithm) -> Self {
         Self {
+            algorithm,
             parts: shards.into_iter().map(IrqSpinLock::new).collect(),
             frames: AtomicU64::new(0),
             most: AtomicU64::new(0),
@@ -233,6 +262,7 @@ impl Store {
         }
         // Without `..`, as whoever adds a field has to see to it here.
         let Self {
+            algorithm,
             parts: _,
             frames: _,
             most,
@@ -244,7 +274,7 @@ impl Store {
         let of = |count: &AtomicU64| count.load(Ordering::Relaxed);
         Ok(MemoryStore {
             pages,
-            algorithm: bytes_of(zram::NAME.as_bytes())?,
+            algorithm: bytes_of(algorithm.name().as_bytes())?,
             most_frames: of(most),
             failed_reads: of(failed_reads),
             failed_writes: of(failed_writes),
@@ -268,14 +298,15 @@ impl Store {
         // Without `..`, as whoever adds a field has to see to it here.
         let MemoryStore {
             pages,
-            algorithm: _,
+            algorithm,
             most_frames,
             failed_reads,
             failed_writes,
             erased,
             parts,
         } = left;
-        let shards = shards(*pages, parts.len() as u64);
+        let algorithm = Algorithm::from_name(&algorithm.0).ok_or("no such algorithm")?;
+        let shards = shards(*pages, parts.len() as u64, algorithm);
         let mut shards = shards.map_err(|_| NO_MEMORY)?;
         for own in frames {
             let list = match own.list {
@@ -321,7 +352,7 @@ impl Store {
             let gone_on = shard.go_on(&left);
             gone_on.map_err(|Broken| "other frames than its objects take")?;
         }
-        let mut store = Self::with_parts(shards);
+        let mut store = Self::with_parts(shards, algorithm);
         let (stored, _) = store.stored();
         for (count, is) in [
             (&mut store.frames, stored.frames),
@@ -409,7 +440,7 @@ impl Store {
         let mut stream = stream();
         let (part, page) = self.part(page);
         let got = part.lock().get(page, stream.packed());
-        let page = got.and_then(|got| stream.open(got));
+        let page = got.and_then(|got| stream.open(got, self.algorithm));
         let page = page.map_err(|Broken| Errno::EIO)?;
         memory.next_page(|segment, at, bytes| segment.put(at, &page[bytes]));
         Ok(())
@@ -463,7 +494,7 @@ impl Store {
         let mut stream = stream();
         let whole = stream.page();
         memory.next_page(|segment, at, bytes| segment.take(at, &mut whole[bytes]));
-        let what = match stream.pack() {
+        let what = match stream.pack(self.algorithm) {
             Packed::Filled(value) => What::Filled(value),
             Packed::Short(data) => What::Packed(data),
             Packed::Long(data) => {

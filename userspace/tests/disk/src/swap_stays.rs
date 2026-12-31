@@ -5,7 +5,7 @@
 //! well, and one never stops to send pages out and to bring them back.
 //!
 //! Other disks in memory go on as well: one with a filesystem, one that a
-//! program has open, and one without a size.
+//! program has open, and one without a size. All but the first have zstd.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -159,7 +159,7 @@ impl Areas {
         );
         must(must(File::open(FILE), FILE).sync_all(), FILE);
         encrypt(&format!("{whole}1"));
-        let memory = in_memory("16M");
+        let memory = in_memory("zstd", "16M");
         for path in [&part, &slow, SECRET, &memory, FILE] {
             tool("mkswap", &["-q", path], "");
         }
@@ -250,11 +250,12 @@ fn set(path: &str, name: &str, value: &str) {
 }
 
 /// Adds a disk in memory that has as many bytes as `size` says, or none, and
-/// returns its path.
-fn in_memory(size: &str) -> String {
+/// makes its pages smaller with `algorithm`. Returns its path.
+fn in_memory(algorithm: &str, size: &str) -> String {
     const ADD: &str = "/sys/class/zram-control/hot_add";
     let number = must(fs::read_to_string(ADD), ADD);
     let path = format!("/dev/zram{}", number.trim());
+    set(&path, "comp_algorithm", algorithm);
     if !size.is_empty() {
         set(&path, "disksize", size);
     }
@@ -279,11 +280,11 @@ impl InMemory {
     const MIB: usize = 4;
 
     fn new() -> Self {
-        let mounted = in_memory("32M");
+        let mounted = in_memory("lz4", "32M");
         tool("mkfs.ext4", &["-q", &mounted], "");
         make(Self::PLACE);
         mount(&mounted, Self::PLACE, "ext4", 0, "");
-        let path = in_memory("4M");
+        let path = in_memory("zstd", "4M");
         set(&path, "mem_limit", "3M");
         set(&path, "queue/read_ahead_kb", "64");
         let mut options = File::options();
@@ -293,7 +294,7 @@ impl InMemory {
             path,
             open,
             pages: vec![[0; PAGE]; Self::MIB * MIB / PAGE],
-            new: in_memory(""),
+            new: in_memory("zstd", ""),
             rng: Rng(300),
         };
         (0..own.pages.len()).for_each(|page| own.write_page(page));

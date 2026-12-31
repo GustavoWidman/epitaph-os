@@ -2932,6 +2932,7 @@ name = "zram"
 version = "0.0.0"
 dependencies = [
  "lz4_flex",
+ "zstd",
 ]
 
 [[package]]

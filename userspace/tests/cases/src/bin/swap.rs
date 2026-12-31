@@ -3509,7 +3509,13 @@ struct InMemory {
 }
 
 impl InMemory {
+    /// Compressed as the kernel does unless told otherwise. Linux has zstd then,
+    /// and runs out of memory in `forked` with lz4.
     fn of(bytes: u64) -> InMemory {
+        InMemory::with(None, bytes)
+    }
+
+    fn with(algorithm: Option<&str>, bytes: u64) -> InMemory {
         if !std::path::Path::new("/sys/class").exists() {
             must(mount("sysfs", "/sys", "sysfs", 0), "a mount of sysfs");
         }
@@ -3518,6 +3524,9 @@ impl InMemory {
         let number = number.trim().to_string();
         let path = format!("/dev/zram{number}");
         let disk = InMemory { number, path };
+        if let Some(name) = algorithm {
+            disk.set("comp_algorithm", name);
+        }
         disk.set("disksize", &bytes.to_string());
         disk
     }
@@ -3591,7 +3600,14 @@ fn in_memory(seed: u64, steps: usize) {
     forked(&disk.path);
     racing_off(&disk.path);
     stress(&disk.path, seed, steps);
+    compressed(&disk);
+    drop(disk);
+    let disk = InMemory::with(Some("zstd"), memory() * 2);
+    stress(&disk.path, seed, steps);
+    compressed(&disk);
+}
 
+fn compressed(disk: &InMemory) {
     let area = Area::on(&disk.path, 0);
     let pages = pages_of(memory() * 3 / 2);
     in_child("memory that is compressed", || {

@@ -37,6 +37,7 @@ use crate::{
         cache::{page_address, store, Cache},
         loop_device::carry_out,
         pages::{self, Look, Lookup, Pages},
+        zram::{self, Zram},
         Batch, BlockDevice, BlockFile, Disk, Driver, Features, Limits, Op, Request, Segment,
         SECTOR_SIZE,
     },
@@ -62,6 +63,7 @@ pub(super) const TESTS: &[Test] = &[
     ("pci_regions_as_left", pci_regions_as_left),
     ("disk_links", disk_links),
     ("a_swap_area_goes_on", a_swap_area_goes_on),
+    ("zstd_needs_a_kernel_with_it", zstd_needs_a_kernel_with_it),
     ("nodes_made_by_a_driver", nodes_made_by_a_driver),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
@@ -639,6 +641,40 @@ fn a_swap_area_goes_on() -> TestResult {
     let looked = looks();
     spare.off(&vfs)?;
     looked
+}
+
+/// A kernel that knows no zstd does not get a disk in memory that has it, with a
+/// size or without one, and gets all others.
+fn zstd_needs_a_kernel_with_it() -> TestResult {
+    let number = zram::add_new().map_err(|_| "no disk in memory")?;
+    let device = block::device(Dev::new(zram::MAJOR, number));
+    let looked = match device.as_ref().and_then(|device| device.disk.in_memory()) {
+        Some(disk) => is_in_the_way_with_zstd(disk),
+        None => Err("no such disk"),
+    };
+    drop(device);
+    zram::remove(number).map_err(|_| "the disk stays")?;
+    looked
+}
+
+fn is_in_the_way_with_zstd(disk: &Zram) -> TestResult {
+    let is = |wanted: bool, why: &'static str| {
+        // The note of a kernel that names no version.
+        let lines = zram::record::in_the_way(&[]).map_err(|_| "nobody can look")?;
+        check(lines.contains("zstd") == wanted, why)
+    };
+    let choose = |name| disk.set_algorithm(name).map_err(|_| "it takes no name");
+    is(false, "a new disk is in the way")?;
+    choose("zstd")?;
+    is(true, "a disk that is to have zstd is not in the way")?;
+    disk.set_size(1 << 20).map_err(|_| "it takes no size")?;
+    is(true, "a disk with zstd is not in the way")?;
+    disk.reset().map_err(|_| "it keeps its size")?;
+    is(false, "a disk is in the way after a reset")?;
+    choose("lz4")?;
+    disk.set_size(1 << 20)
+        .map_err(|_| "it takes no size again")?;
+    is(false, "a disk with lz4 is in the way")
 }
 
 /// A driver can fail a read before submit returns, for example if the

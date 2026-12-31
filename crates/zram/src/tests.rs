@@ -49,8 +49,16 @@ impl Random {
     }
 }
 
+fn stream() -> Stream {
+    let mut stream = Stream::new().unwrap();
+    assert!(!stream.has_zstd());
+    assert!(stream.add_zstd(Zstd::new().unwrap()).is_none() && stream.has_zstd());
+    stream
+}
+
 /// A store with what it needs beside it.
 struct Store {
+    algorithm: Algorithm,
     shard: Shard<Counted>,
     stream: Stream,
     spare: Spare<Counted>,
@@ -59,9 +67,14 @@ struct Store {
 
 impl Store {
     fn new(pages: u32) -> Self {
+        Self::with(pages, Algorithm::Lz4)
+    }
+
+    fn with(pages: u32, algorithm: Algorithm) -> Self {
         Self {
+            algorithm,
             shard: Shard::new(pages).unwrap(),
-            stream: Stream::new().unwrap(),
+            stream: stream(),
             spare: Spare::new(),
             count: Rc::default(),
         }
@@ -82,7 +95,7 @@ impl Store {
     fn put(&mut self, page: u32, data: &[u8; PAGE], room: usize) -> Result<(), Short> {
         *self.stream.page() = *data;
         let mut whole;
-        let what = match self.stream.pack() {
+        let what = match self.stream.pack(self.algorithm) {
             Packed::Filled(value) => What::Filled(value),
             Packed::Short(data) => What::Packed(data),
             Packed::Long(page) => {
@@ -97,7 +110,7 @@ impl Store {
 
     fn read(&mut self, page: u32) -> Result<[u8; PAGE], Broken> {
         let got = self.shard.get(page, self.stream.packed())?;
-        self.stream.open(got).copied()
+        self.stream.open(got, self.algorithm).copied()
     }
 
     fn forget(&mut self, page: u32) -> bool {
@@ -160,12 +173,16 @@ fn long_lists() {
 
 #[test]
 fn pages_come_back() {
+    Algorithm::ALL.into_iter().for_each(come_back);
+}
+
+fn come_back(algorithm: Algorithm) {
     let mut numbers = Random(11);
-    let mut stream = Stream::new().unwrap();
+    let mut stream = stream();
     for random in (0..=PAGE).step_by(37) {
         let data = page(&mut numbers, random);
         *stream.page() = data;
-        let packed = match stream.pack() {
+        let packed = match stream.pack(algorithm) {
             Packed::Filled(_) => panic!("the page is not the same all over"),
             Packed::Short(packed) => packed.to_vec(),
             Packed::Long(long) => {
@@ -176,31 +193,55 @@ fn pages_come_back() {
         assert!(random < 3300 && packed.len() <= LONGEST);
         stream.page().fill(0);
         stream.packed()[..packed.len()].copy_from_slice(&packed);
-        assert_eq!(stream.open(Got::Packed(packed.len())), Ok(&data));
+        let opened = stream.open(Got::Packed(packed.len()), algorithm);
+        assert_eq!(opened, Ok(&data));
     }
 }
 
 #[test]
 fn the_same_all_over() {
+    const LZ4: Algorithm = Algorithm::Lz4;
     let mut stream = Stream::new().unwrap();
-    assert_eq!(stream.pack(), Packed::Filled(0));
+    assert_eq!(stream.pack(LZ4), Packed::Filled(0));
     for (at, byte) in stream.page().iter_mut().enumerate() {
         *byte = (at % 4) as u8;
     }
     let value = u32::from_le_bytes([0, 1, 2, 3]);
-    assert_eq!(stream.pack(), Packed::Filled(value));
-    let last = stream.open(Got::Filled(value)).unwrap()[PAGE - 4..].to_vec();
+    assert_eq!(stream.pack(LZ4), Packed::Filled(value));
+    let last = stream.open(Got::Filled(value), LZ4).unwrap()[PAGE - 4..].to_vec();
     assert_eq!(last, [0, 1, 2, 3]);
     stream.page()[PAGE - 1] = 0;
-    assert!(matches!(stream.pack(), Packed::Short(_)));
+    assert!(matches!(stream.pack(LZ4), Packed::Short(_)));
+}
+
+#[test]
+fn a_way_has_a_name() {
+    for algorithm in Algorithm::ALL {
+        let name = algorithm.name().as_bytes();
+        assert_eq!(Algorithm::from_name(name), Some(algorithm));
+    }
+    assert_eq!(Algorithm::from_name(b"lz4hc"), None);
+}
+
+/// A page stays whole, and what is packed is refused.
+#[test]
+fn zstd_has_to_be_there() {
+    let mut stream = Stream::new().unwrap();
+    stream.page()[9] = 1;
+    assert!(matches!(stream.pack(Algorithm::Zstd), Packed::Long(_)));
+    assert_eq!(stream.open(Got::Packed(9), Algorithm::Zstd), Err(Broken));
 }
 
 /// What a disk has after any number of writes, discards and writes that found no
 /// room is what a map of pages has.
 #[test]
 fn as_a_map_of_pages() {
+    Algorithm::ALL.into_iter().for_each(is_a_map);
+}
+
+fn is_a_map(algorithm: Algorithm) {
     const PAGES: usize = 1500;
-    let mut store = Store::new(PAGES as u32);
+    let mut store = Store::with(PAGES as u32, algorithm);
     let mut model: BTreeMap<u32, [u8; PAGE]> = BTreeMap::new();
     let mut numbers = Random(5);
     let mut most = 0;
@@ -316,11 +357,15 @@ fn gives_all_frames_back() {
 /// is [`Broken`], and nothing fails for good.
 #[test]
 fn broken_bytes() {
+    Algorithm::ALL.into_iter().for_each(is_whole_or_broken);
+}
+
+fn is_whole_or_broken(algorithm: Algorithm) {
     const PAGES: usize = 700;
     let mut numbers = Random(17);
     let mut broken = 0;
     for _ in 0..60 {
-        let mut store = Store::new(PAGES as u32);
+        let mut store = Store::with(PAGES as u32, algorithm);
         for at in 0..PAGES as u32 {
             let most = [200, 2000, PAGE][numbers.below(3)];
             let random = numbers.below(most);
@@ -366,7 +411,7 @@ fn packed_bytes_of_anybody() {
     for _ in 0..200_000 {
         let random = numbers.below(300);
         *stream.page() = page(&mut numbers, random);
-        let len = match stream.pack() {
+        let len = match stream.pack(Algorithm::Lz4) {
             Packed::Short(packed) => packed.len(),
             _ => continue,
         };
@@ -375,10 +420,13 @@ fn packed_bytes_of_anybody() {
             stream.packed()[at] = numbers.next() as u8;
         }
         let len = numbers.below(len + 1) + numbers.below(2) * 7;
-        good += usize::from(stream.open(Got::Packed(len)).is_ok());
+        good += usize::from(stream.open(Got::Packed(len), Algorithm::Lz4).is_ok());
     }
     assert!(good < 200_000);
-    assert_eq!(stream.open(Got::Packed(PAGE * 3)), Err(Broken));
+    for algorithm in Algorithm::ALL {
+        let opened = stream.open(Got::Packed(PAGE * 3), algorithm);
+        assert_eq!(opened, Err(Broken));
+    }
 }
 
 /// Another shard with the frames of `store`, which has none afterwards.

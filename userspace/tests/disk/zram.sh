@@ -66,6 +66,7 @@ def pages():
 assert [says(file) for file in ("disksize", "initstate", "size")] == ["0"] * 3
 assert numbers("mm_stat") == [0] * 9
 assert Path(path).read_bytes() == b""
+default = says("comp_algorithm")
 refused(errno.EINVAL, write, sys / "comp_algorithm", "none-of-them")
 write(sys / "comp_algorithm", "lz4\n")
 assert "[lz4]" in says("comp_algorithm").split()
@@ -190,28 +191,50 @@ write(sys / "reset", "1\n")
 assert [says(file) for file in ("disksize", "initstate", "size")] == ["0"] * 3
 assert numbers("mm_stat") == [0] * 9
 
+# The same pages on a disk with another algorithm. Pages of words come to less
+# there, and a reset takes the choice away.
+words = "disk page memory kernel frame byte table entry place number".split()
+prose = " ".join(random.choice(words) for _ in range(100_000)).encode()[:64 * page]
+sizes = {}
+for algorithm in "lz4", "zstd":
+    write(sys / "comp_algorithm", algorithm)
+    assert f"[{algorithm}]" in says("comp_algorithm").split()
+    write(sys / "disksize", "16M")
+    disk = os.open(path, os.O_RDWR)
+    put(0, same * 4 + noise + texts + prose)
+    assert get(0, 140) == same * 4 + noise + texts + prose, algorithm
+    assert pages() == (140, 4, 8), says("mm_stat")
+    sizes[algorithm] = numbers("mm_stat")[1]
+    os.close(disk)
+    write(sys / "reset", "1")
+    assert says("comp_algorithm") == default
+assert sizes["zstd"] < sizes["lz4"], sizes
+
 # A filesystem.
-write(sys / "comp_algorithm", "lz4")
-write(sys / "disksize", "64M")
-assert Path(path).open("rb").read(1 << 20) == bytes(1 << 20)
 def run(*command):
     subprocess.run(command, check=True)
-run("mkfs.ext4", "-q", path)
 os.mkdir("/memory")
-run("mount", "-t", "ext4", path, "/memory")
-refused(errno.EBUSY, write, sys / "reset", "1")
 files = {n: texts * n + noise for n in range(1, 12)}
-for n, data in files.items():
-    Path(f"/memory/{n}").write_bytes(data)
-run("umount", "/memory")
-run("e2fsck", "-fn", path)
-run("mount", "-t", "ext4", path, "/memory")
-for n, data in files.items():
-    assert Path(f"/memory/{n}").read_bytes() == data, n
-run("umount", "/memory")
+for algorithm in "lz4", "zstd":
+    write(sys / "comp_algorithm", algorithm)
+    write(sys / "disksize", "64M")
+    with open(path, "rb") as empty:
+        assert empty.read(1 << 20) == bytes(1 << 20)
+    run("mkfs.ext4", "-q", path)
+    run("mount", "-t", "ext4", path, "/memory")
+    refused(errno.EBUSY, write, sys / "reset", "1")
+    for n, data in files.items():
+        Path(f"/memory/{n}").write_bytes(data)
+    run("umount", "/memory")
+    run("e2fsck", "-fn", path)
+    run("mount", "-t", "ext4", path, "/memory")
+    for n, data in files.items():
+        assert Path(f"/memory/{n}").read_bytes() == data, (algorithm, n)
+    run("umount", "/memory")
+    original, packed, *_ = numbers("mm_stat")
+    assert packed * 3 < original, (algorithm, packed, original)
+    write(sys / "reset", "1")
 os.rmdir("/memory")
-original, packed, *_ = numbers("mm_stat")
-assert packed * 3 < original, (packed, original)
 
 write(control / "hot_remove", str(number))
 assert not sys.exists() and not os.path.exists(path)
