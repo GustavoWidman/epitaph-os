@@ -81,8 +81,9 @@ everything = [
 never = ["mail-epitaph::bench"]
 
 # Tests that a pull request has only if an area or a file names them, and not by
-# the suite that they are in. A whole run has them all.
-named = ["kexec::databases", "kexec::mariadb"]
+# the suite that they are in, as they take long or need a kernel that no other
+# test boots. A whole run has them all.
+named = ["console::user_guests", "kexec::databases", "kexec::mariadb"]
 
 # What `@short` stands for below: the suites of x86_64 that take less than two
 # minutes, with a crash of each kind. The machines there have the CPUs of the
