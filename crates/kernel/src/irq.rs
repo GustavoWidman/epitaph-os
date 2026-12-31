@@ -13,7 +13,7 @@ pub mod time;
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     fmt, iter, ptr,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 use spin::Once;
@@ -194,6 +194,7 @@ pub fn dispatch(slot: usize) -> bool {
 pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) {
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let cpu = percpu::this();
+    cpu.found.note(from);
     cpu.served.enter(cpu.timing.interrupt(), cpu.is_idle());
     // SAFETY: an interrupt masks the others and none is served yet, so the
     // stack is free.
@@ -202,6 +203,29 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
     smp::send_waiting_kicks();
     if let Some(interrupt) = interrupt {
         interrupt.leave();
+    }
+}
+
+/// Where the interrupt that a CPU serves found it: at an instruction of the
+/// kernel, or 0 for a program. Of use to nobody but what the interrupt runs.
+pub(crate) struct Found(AtomicU64);
+
+impl Found {
+    pub const fn new() -> Found {
+        Found(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn note(&self, from: &Interrupted) {
+        let pc = match *from {
+            Interrupted::User => 0,
+            Interrupted::Kernel { pc, .. } => pc,
+        };
+        self.0.store(pc, Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Relaxed)
     }
 }
 

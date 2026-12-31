@@ -112,6 +112,8 @@ pub struct PerCpu {
     pub(crate) timing: random::Timing,
     /// The time this CPU's interrupts took.
     pub(crate) served: irq::time::Served,
+    /// Where the interrupt that it serves found it.
+    pub(crate) found: irq::Found,
     /// Frames on their way between interfaces.
     pub(crate) backlog: Backlog,
     pub(crate) doorbells: Doorbells,
@@ -209,6 +211,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
         served: irq::time::Served::new(),
+        found: irq::Found::new(),
         backlog: Backlog::new(),
         doorbells: Doorbells::new(),
         interrupt_stack: KernelStack::new(INTERRUPT_STACK_PAGES, Purpose::Kernel)
