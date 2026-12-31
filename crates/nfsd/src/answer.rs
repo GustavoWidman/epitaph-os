@@ -15,6 +15,7 @@ use nfs::{
 };
 
 use crate::{
+    serve::Written,
     state::{NewClient, OpenedSession},
     Outcome, Status,
 };
@@ -245,14 +246,25 @@ impl Answer {
     }
 
     /// A file that is open. `change` is that of the directory where it was
-    /// looked up.
-    pub fn opened(&mut self, state: StateId, change: u64) {
+    /// looked up or made, and `set` what it has got.
+    pub fn opened(&mut self, state: StateId, change: [u64; 2], set: Bitmap) {
         state.write(&mut self.writer);
-        self.changed([change; 2]);
-        // No locks, no attributes that were set, and no delegation.
+        self.changed(change);
+        // No locks, and no delegation.
         self.writer.u32(0);
-        Bitmap::default().write(&mut self.writer);
+        self.set(set);
         self.writer.u32(0);
+    }
+
+    /// Bytes of a file have come, and how safe they are.
+    pub fn written(&mut self, written: &Written) {
+        self.writer.u32(written.count);
+        self.writer.u32(written.stable as u32);
+        self.writer.fixed(&written.verifier);
+    }
+
+    pub fn committed(&mut self, verifier: &Verifier) {
+        self.writer.fixed(verifier);
     }
 
     pub fn state(&mut self, state: StateId) {

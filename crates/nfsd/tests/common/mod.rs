@@ -7,7 +7,7 @@ mod noise;
 use std::cell::{Cell, RefCell};
 
 use buffer::Bytes;
-pub use files::{Files, ROOT};
+pub use files::{Files, ROOT, VERIFIER};
 use nfs::{
     answer::Answers,
     ops::{Channel, ClientOwner, Compound, Operation, Request, SessionId, Turn},

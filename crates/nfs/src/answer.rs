@@ -461,7 +461,7 @@ pub struct Stored {
 }
 
 impl Stable {
-    fn read(reader: &mut Reader<'_>) -> Result<Stable> {
+    pub fn read(reader: &mut Reader<'_>) -> Result<Stable> {
         match reader.u32()? {
             0 => Ok(Stable::No),
             1 => Ok(Stable::Data),

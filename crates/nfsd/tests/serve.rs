@@ -5,13 +5,13 @@ mod common;
 use buffer::Bytes;
 use common::{
     answer, body, by_hand, connection, limits, results, Client, Files, Noise, CHANNEL, IDENTITY,
-    ROOT, SECOND,
+    ROOT, SECOND, VERIFIER,
 };
 use nfs::{
-    answer::Answers,
-    attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Kind, Owner},
+    answer::{Answers, Opened, Stored},
+    attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Kind, NewTime, Owner},
     handle::{Handle, StateId},
-    ops::{Channel, Claim, Compound, Listing, New, Open, Operation, Request},
+    ops::{Channel, Claim, Compound, Listing, Making, New, Open, Operation, Request, Stable},
     rpc::{self, Credential, Message, Refusal, Target},
     status::{Failure, Status},
     xdr::{Reader, Writer},
@@ -692,26 +692,245 @@ fn no_change_is_made_without_room_for_its_answer() {
     assert!(statuses.contains(&Status::REP_TOO_BIG_TO_CACHE));
 }
 
+fn making<'a>(owner: &'a [u8], name: &'a [u8], making: Making<'a>) -> Open<'a> {
+    Open {
+        access: 3,
+        making: Some(making),
+        ..opening(owner, Claim::Name(name))
+    }
+}
+
+/// Opens a file of the root.
+fn open_in_root(client: &mut Client, open: &Open<'_>) -> Result<Opened, Failure> {
+    in_root(
+        client,
+        |compound| compound.open(open),
+        |answers| answers.open(),
+    )
+}
+
+/// Writes to a file by a request that is written by hand, as the client leaves
+/// it to others to put the bytes in.
+fn write(
+    client: &mut Client,
+    handle: &Handle,
+    state: StateId,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<Stored, Failure> {
+    client.slots[0] += 1;
+    let (session, sequence) = (client.session, client.slots[0]);
+    let record = by_hand(client.minor, 3, |writer| {
+        writer.u32(Operation::SEQUENCE.0);
+        writer.fixed(&session);
+        [sequence, 0, 0, 0]
+            .iter()
+            .for_each(|&word| writer.u32(word));
+        writer.u32(Operation::PUTFH.0);
+        handle.write(writer);
+        writer.u32(Operation::WRITE.0);
+        state.write(writer);
+        writer.u64(offset);
+        writer.u32(1);
+        writer.opaque(bytes);
+    });
+    let reply = answer(client.files, &client.peer, client.on, &record).expect("an answer");
+    results(&reply, |mut answers| {
+        answers.sequence().unwrap();
+        answers.done(Operation::PUTFH).unwrap();
+        answers.written(bytes.len() as u32)
+    })
+}
+
 #[test]
-fn nothing_is_written() {
+fn a_file_is_made_by_opening_it() {
     let files = tree();
     let mut client = Client::new(&files, "client", 1);
-    let changes = Changes::default();
-    let mut open = opening(b"owner", Claim::Name(b"file"));
-    open.access = 2;
-    let status = client.status(|compound| {
-        compound.put_root();
-        compound.look_up(b"directory");
-        compound.open(&open);
-    });
-    assert_eq!(status, Status::ROFS);
-    open.making = Some(nfs::ops::Making::IfMissing(&changes));
-    let status = client.status(|compound| {
-        compound.put_root();
-        compound.open(&open);
-    });
-    assert_eq!(status, Status::ROFS);
+    let private = mode(0o600);
+    let empty = Changes {
+        size: Some(0),
+        ..private
+    };
+    let make = |client: &mut Client, how| {
+        let open = making(b"owner", b"new", how);
+        let opened = open_in_root(client, &open)?;
+        let made = opened.directory.after != opened.directory.before;
+        Ok::<_, Failure>((opened.state, opened.set, made))
+    };
+    let (state, set, made) = make(&mut client, Making::IfMissing(&private)).unwrap();
+    assert_eq!((set, made), (private.bitmap(), true));
+    let file = files.look_up(&ROOT, b"new").unwrap();
+    assert_eq!(files.nodes.borrow()[file].mode, 0o600);
+    files.nodes.borrow_mut()[file].data = b"bytes".into();
+    // One that is there gets nothing but no size.
+    let other = mode(0o666);
+    let again = make(&mut client, Making::IfMissing(&other)).unwrap();
+    assert_eq!(again, (state.next(), Bitmap::default(), false));
+    assert_eq!(files.nodes.borrow()[file].mode, 0o600);
+    assert_eq!(files.nodes.borrow()[file].data, b"bytes");
+    let (_, set, made) = make(&mut client, Making::IfMissing(&empty)).unwrap();
+    assert_eq!((set, made), (Bitmap::of(&[Attribute::SIZE]), false));
+    assert_eq!(files.nodes.borrow()[file].data, b"");
+    let new = make(&mut client, Making::New(&private));
+    assert_eq!(new, Err(Status::EXIST.into()));
+    // Two files are never made in the place of one that is not there by name.
+    let mut here = making(b"owner", b"", Making::New(&private));
+    here.claim = Claim::Current;
+    let here = open_in_root(&mut client, &here).unwrap_err();
+    assert_eq!(here, Status::INVAL.into());
+    let link = making(b"owner", b"link", Making::IfMissing(&private));
+    assert_eq!(
+        open_in_root(&mut client, &link).unwrap_err(),
+        Status::SYMLINK.into()
+    );
+    // Once to read and once to write.
+    assert_eq!(files.open_count(), 2);
+}
+
+/// The one who made a file and did not hear of it finds it again, and nobody
+/// else takes it for theirs.
+#[test]
+fn a_file_is_made_for_one() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let changes = mode(0o600);
+    let make = |client: &mut Client, verifier| {
+        let open = making(b"owner", b"new", Making::Exclusive(verifier, &changes));
+        open_in_root(client, &open).map(|opened| (opened.state, opened.set))
+    };
+    let verifier = [0xff, 2, 3, 4, 5, 6, 7, 8];
+    let (state, set) = make(&mut client, verifier).unwrap();
+    let times = Bitmap::of(&[Attribute::TIME_ACCESS, Attribute::TIME_MODIFY]);
+    assert_eq!(set, times.with(Attribute::MODE));
+    assert_eq!(make(&mut client, verifier), Ok((state.next(), times)));
+    let exists = Err(Status::EXIST.into());
+    assert_eq!(make(&mut client, [1, 2, 3, 4, 5, 6, 7, 8]), exists);
+    // It has been written to since.
+    let file = files.look_up(&ROOT, b"new").unwrap();
+    files.nodes.borrow_mut()[file].data = b"bytes".into();
+    assert_eq!(make(&mut client, verifier), exists);
+    files.nodes.borrow_mut()[file].data.clear();
+    files.nodes.borrow_mut()[file].times[1].seconds += 1;
+    assert_eq!(make(&mut client, verifier), exists);
+    let timed = Changes {
+        accessed: Some(NewTime::Now),
+        ..changes
+    };
+    let open = making(b"owner", b"other", Making::Exclusive(verifier, &timed));
+    let result = open_in_root(&mut client, &open).unwrap_err();
+    assert_eq!(result, Status::INVAL.into());
+}
+
+/// A file that others may not see emptied stays as it is, and the open that
+/// asked for it is none.
+#[test]
+fn a_file_is_emptied_by_who_may() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let file = files.add(ROOT, "file", Kind::Regular, b"bytes");
+    let empty = Changes {
+        size: Some(0),
+        ..Changes::default()
+    };
+    let mut open = making(b"owner", b"file", Making::IfMissing(&empty));
+    open.access = 1;
+    files.is_read_only.set(true);
+    let result = open_in_root(&mut client, &open).unwrap_err();
+    assert_eq!(result, Status::ACCESS.into());
     assert_eq!(files.open_count(), 0);
+    open.access = 2;
+    assert_eq!(files.nodes.borrow()[file].data, b"bytes");
+    open_in_root(&mut client, &open).unwrap();
+    assert_eq!(files.nodes.borrow()[file].data, b"");
+}
+
+#[test]
+fn bytes_are_written() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let private = mode(0o600);
+    let new = making(b"owner", b"new", Making::New(&private));
+    let state = open_in_root(&mut client, &new).unwrap().state;
+    let file = files.look_up(&ROOT, b"new").unwrap();
+    let handle = files.handle_of(file);
+    let stored = write(&mut client, &handle, state, 2, b"some bytes").unwrap();
+    let wanted = Stored {
+        count: 10,
+        stable: Stable::Data,
+        verifier: VERIFIER,
+    };
+    assert_eq!(stored, wanted);
+    let none = StateId::ANONYMOUS;
+    assert_eq!(write(&mut client, &handle, none, 0, b"").unwrap().count, 0);
+    write(&mut client, &handle, none, 0, b"x").unwrap();
+    assert_eq!(files.nodes.borrow()[file].data, b"x\0some bytes");
+    let verifier = client.ask(
+        |compound| {
+            compound.put(&handle);
+            compound.commit(0, 0);
+        },
+        |mut answers| {
+            answers.done(Operation::PUTFH).unwrap();
+            answers.commit()
+        },
+    );
+    assert_eq!(verifier, Ok(VERIFIER));
+    let mut fails = |handle: &Handle, state, offset, bytes: &[u8]| {
+        write(&mut client, handle, state, offset, bytes).unwrap_err()
+    };
+    let last = i64::MAX as u64;
+    assert_eq!(fails(&handle, state, last, b"x"), Status::FBIG.into());
+    assert_eq!(fails(&handle, state, u64::MAX, b"x"), Status::FBIG.into());
+    let long = vec![0; limits().data as usize + 1];
+    assert_eq!(fails(&handle, state, 0, &long), Status::INVAL.into());
+    let root = files.handle_of(ROOT);
+    assert_eq!(fails(&root, none, 0, b"x"), Status::ISDIR.into());
+    // One that reads.
+    let reads = opening(b"other", Claim::Name(b"new"));
+    let reads = open_in_root(&mut client, &reads).unwrap().state;
+    let result = write(&mut client, &handle, reads, 0, b"x").unwrap_err();
+    assert_eq!(result, Status::OPENMODE.into());
+    let status = client.status(|compound| {
+        compound.put(&handle);
+        compound.commit(u64::MAX, 1);
+    });
+    assert_eq!(status, Status::INVAL);
+}
+
+/// With less access the state is the next one, which operations behind that
+/// may mean.
+#[test]
+fn an_open_may_do_less() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    let private = mode(0o600);
+    let mut open = making(b"owner", b"new", Making::IfMissing(&private));
+    open.access = 1;
+    open_in_root(&mut client, &open).unwrap();
+    open.access = 2;
+    let state = open_in_root(&mut client, &open).unwrap().state;
+    let handle = files.handle_of(files.look_up(&ROOT, b"new").unwrap());
+    assert_eq!(files.open_count(), 2);
+    let mut reduce = |access| {
+        client.ask(
+            |compound| {
+                compound.put(&handle);
+                compound.downgrade(state, access);
+                compound.read(StateId::CURRENT, 0, 1);
+            },
+            |mut answers| {
+                answers.done(Operation::PUTFH)?;
+                let state = answers.downgrade()?;
+                answers.data(1).map(|_| state)
+            },
+        )
+    };
+    for access in [0, 4, 7] {
+        assert_eq!(reduce(access), Err(Status::INVAL.into()), "{access}");
+    }
+    assert_eq!(reduce(1), Ok(state.next()));
+    assert_eq!(files.open_count(), 1);
+    assert_eq!(reduce(1), Err(Status::OLD_STATEID.into()));
 }
 
 #[test]
@@ -1129,6 +1348,39 @@ fn operations_need_all_of_their_arguments() {
                 Opaque(b"name"),
             ],
         ),
+        (Operation::COMMIT, &[Words(&[0, 0, 1])]),
+        (
+            Operation::WRITE,
+            &[STATE, Words(&[0, 0, 2]), Opaque(b"some bytes")],
+        ),
+        (Operation::OPEN_DOWNGRADE, &[STATE, Words(&[0, 1, 0])]),
+        (
+            Operation::OPEN,
+            &[
+                Words(&[0, 1, 0, 0, 0]),
+                Opaque(b"owner"),
+                Words(&[1, 1, 2, 0, 2, 4, 0o600, 0]),
+                Opaque(b"name"),
+            ],
+        ),
+        (
+            Operation::OPEN,
+            &[
+                Words(&[0, 1, 0, 0, 0]),
+                Opaque(b"owner"),
+                Words(&[1, 3, 8, 9, 0, 0, 0]),
+                Opaque(b"name"),
+            ],
+        ),
+        (
+            Operation::OPEN,
+            &[
+                Words(&[0, 1, 0, 0, 0]),
+                Opaque(b"owner"),
+                Words(&[1, 2, 8, 9, 0]),
+                Opaque(b"name"),
+            ],
+        ),
         (Operation::PUTFH, &[Opaque(&[1; 9])]),
         (Operation::READ, &[STATE, Words(&[0, 0, 1])]),
         (Operation::READDIR, &[Words(&[0, 0, 0, 0, 1, 1, 1, 2])]),
@@ -1251,10 +1503,22 @@ fn requests_may_be_anything() {
         owner: Some(1),
         ..mode(0o600)
     };
+    let private = mode(0o600);
     for round in 0..30_000 {
         let request = client.request(0, |compound| {
             compound.put(&handle);
-            match round % 9 {
+            match round % 11 {
+                9 => {
+                    compound.put_root();
+                    compound.open(&making(b"other", b"new", Making::IfMissing(&changes)));
+                    compound.downgrade(StateId::CURRENT, 3);
+                }
+                10 => {
+                    compound.put_root();
+                    let how = Making::Exclusive([1; 8], &private);
+                    compound.open(&making(b"other", b"made", how));
+                    compound.commit(0, 9);
+                }
                 0 => compound.read(state, 0, 100),
                 5 => compound.set_attributes(StateId::ANONYMOUS, &changes),
                 6 => {
