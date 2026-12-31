@@ -169,6 +169,16 @@ pub fn has_files(filesystem: &Arc<dyn FileSystem>) -> bool {
     matches!(way_of(filesystem), Ok(Way::Disk | Way::Memory(_)))
 }
 
+/// Whether whoever looks up a name of `filesystem`, which the next kernel can
+/// have, waits for a disk at most, and not for a server.
+pub fn is_on_disk(filesystem: &Arc<dyn FileSystem>) -> bool {
+    match way_of(filesystem) {
+        Ok(Way::Disk) => true,
+        Ok(Way::Overlay(_)) => !overlays::has_served_layer(filesystem),
+        _ => false,
+    }
+}
+
 /// Whether the next kernel has the file at `path` and finds it by its number.
 fn has_numbers(path: &Path) -> bool {
     places::in_the_way(path).is_none() && why_not_watched(path.filesystem()).is_none()

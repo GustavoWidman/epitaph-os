@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::{ops::BitOr, ptr};
 
 use abi::{Errno, ProtFlags};
-use vfs::{ahead::Nearby, MountFlags};
+use vfs::{ahead::Nearby, MountFlags, Path};
 
 use super::{layout::STACK_GUARD, Access, MemoryObject};
 use crate::{
@@ -264,11 +264,16 @@ impl Vma {
         }
     }
 
+    /// The file that it is of.
+    pub fn file(&self) -> Option<&Path> {
+        match &self.backing {
+            Backing::Object { object, .. } => object.file(),
+            Backing::Anonymous => None,
+        }
+    }
+
     fn is_of_noexec_file(&self) -> bool {
-        let Backing::Object { object, .. } = &self.backing else {
-            return false;
-        };
-        let file = object.file();
+        let file = self.file();
         file.is_some_and(|file| file.mount_flags().contains(MountFlags::NOEXEC))
     }
 

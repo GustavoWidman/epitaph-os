@@ -1,5 +1,6 @@
 //! What the kernel knows of its programs, in the form that the next one reads.
 
+pub mod ahead;
 mod call;
 pub mod confine;
 pub mod files;

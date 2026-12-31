@@ -3,6 +3,10 @@
 //! The next kernel begins with nothing of that disk in memory, and all stand
 //! still until it has made them. So its log says what each step of the way read
 //! and wrote, and this looks for steps that wait for the disk.
+//!
+//! No program looks a file up by its name until the last kernel runs. So each
+//! one has to read the directories before the next one can start, and has to do
+//! so while programs run.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -33,8 +37,10 @@ const PAGE: usize = 4096;
 /// How many reads of a step may be of a disk at a USB port, which is found while
 /// programs are made.
 const OTHERS: u64 = 4;
-/// The steps in which the next kernel makes the programs and what they have.
-const MAKING: [&str; 6] = [
+/// The steps in which a kernel writes the programs down, and in which the next
+/// one makes them and what they have.
+const MAKING: [&str; 7] = [
+    "programs recorded",
     "views and credentials",
     "mapped files",
     "address spaces",
@@ -124,13 +130,19 @@ fn uses(child: usize) -> impl FnMut() {
     }
     let own = directory(child * 10 % PACKAGES);
     must(std::env::set_current_dir(&own), &own);
+    // It looks once under the first kernel, before any other starts.
+    let mut looks = 0;
     move || {
+        looks += 1;
+        let is_last = looks > KERNELS;
         for (number, place, inode, open) in &all {
             // SAFETY: a page is mapped there for as long as this process lives.
             let byte = unsafe { (*place as *const u8).add(PAGE - 1).read_volatile() };
             expect(byte, *number as u8, "the page of a file");
-            let named = must(fs::metadata(file(*number)), "a file by its name");
-            expect(named.ino(), *inode, "the inode of a name");
+            if is_last {
+                let named = must(fs::metadata(file(*number)), "a file by its name");
+                expect(named.ino(), *inode, "the inode of a name");
+            }
             if let Some(open) = open {
                 let own = must(open.metadata(), "an open file");
                 expect(own.ino(), *inode, "the inode of an open file");
