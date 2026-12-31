@@ -90,7 +90,7 @@ license = "MIT OR Apache-2.0"
 # The version of the project. Of the crates only xtask takes it, and the kernel
 # reads it from here. Cargo builds a crate whose version changes again, and with
 # it every crate that depends on it.
-version = "0.290.0"
+version = "0.291.0"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
