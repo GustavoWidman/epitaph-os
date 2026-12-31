@@ -273,6 +273,11 @@ impl<'a> Leaving<'a> {
         users: &mut UserNamespaces,
         device: u32,
     ) -> Result<Held, Why> {
+        // Not in `add_file`, which overlays on overlays put deep in the stack:
+        // a look may have to wait for a disk.
+        for at in 0..self.files.len() {
+            self.files[at].1.is_gone = self.is_gone(at)?;
+        }
         for (mounted, _, part) in &mut self.mounted {
             part.owner = users.number_of(&mounted.owner).map_err(no_memory)?;
         }
@@ -452,34 +457,44 @@ impl<'a> Leaving<'a> {
     /// Adds the file at `dentry`, whose directory has the number `directory`.
     fn add_file(&mut self, of: u32, dentry: Arc<Dentry>, directory: u32) -> Result<u32, Why> {
         let (mounted, known, _) = &self.mounted[of as usize - 1];
-        let name = dentry.name();
         // The file of a namespace, which the next kernel finds by its number.
         let is_alone = dentry.name_alone().is_some();
         let keeps_number = is_alone || !known.is_made;
-        let is_gone = match directory.checked_sub(1) {
-            Some(directory) => {
-                let (directory, part) = &self.files[directory as usize];
-                let is_known = part.is_gone || dentry.is_unlinked();
-                is_known || !known.is_elsewhere && !leads(directory, &name, &dentry)?
-            }
-            None if Arc::ptr_eq(&dentry, &mounted.root) => false,
-            None if is_alone && known.is_made => false,
-            None => return Err(Why::Value("a file in no directory")),
-        };
+        let may_be_alone = is_alone && known.is_made;
+        if directory == 0 && !may_be_alone && !Arc::ptr_eq(&dentry, &mounted.root) {
+            return Err(Why::Value("a file in no directory"));
+        }
         let number = number_after(self.files.len())?;
         let part = NamedFile {
             number,
             mounted: of,
             directory,
-            name: bytes_of(&name)?,
+            name: bytes_of(&dentry.name())?,
             inode: keeps_number.then(|| dentry.inode().kept_number()),
             made: (!keeps_number).then(|| gone::made(&dentry)),
-            is_gone,
+            // `finish` knows it.
+            is_gone: false,
         };
         self.stock.take().map_err(no_memory)?;
         self.numbers.insert(Arc::as_ptr(&dentry), number);
         push(&mut self.files, (dentry, part))?;
         Ok(number)
+    }
+
+    /// Whether the name of the file at this place in `files` leads nowhere any
+    /// more, or to another file. It is known of the directory, which comes
+    /// before.
+    fn is_gone(&self, at: usize) -> Result<bool, Why> {
+        let (dentry, part) = &self.files[at];
+        let Some(directory) = part.directory.checked_sub(1) else {
+            return Ok(false);
+        };
+        let (directory, above) = &self.files[directory as usize];
+        if above.is_gone || dentry.is_unlinked() {
+            return Ok(true);
+        }
+        let (_, known, _) = &self.mounted[part.mounted as usize - 1];
+        Ok(!known.is_elsewhere && !leads(directory, &dentry.name(), dentry)?)
     }
 }
 
