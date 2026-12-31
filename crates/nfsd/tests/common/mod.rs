@@ -72,7 +72,7 @@ pub fn answer(files: &Files, peer: &Peer, on: ConnectionId, bytes: &[u8]) -> Opt
     let pieces = [Bytes::copy_from(bytes)];
     let sent = match call::read(Reader::new(&pieces)).ok()? {
         Record::Call(call) => serve(files, peer, on, call).reply?,
-        Record::Answer(answer) => answer.ok()?,
+        Record::Ping(answer) | Record::Refused(answer) => answer.ok()?,
         Record::Reply(_) => return None,
     };
     let mut records = Records::new();

@@ -1,5 +1,6 @@
 //! `/proc/net/rpc`: a directory for each kind of question, over which
-//! `rpc.mountd` answers and `exportfs` has the answers forgotten.
+//! `rpc.mountd` answers and `exportfs` has the answers forgotten, and a file
+//! with what clients have asked for.
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 
@@ -8,6 +9,7 @@ use vfs::Result;
 
 use super::{
     channel::Files,
+    counts::Shown,
     nodes::{Content, Directory, Entry, Leaf, Special},
 };
 use crate::namespace::Net;
@@ -19,13 +21,15 @@ const EACH: u64 = 4;
 
 /// All that `net` has. Nothing here keeps the namespace.
 pub fn directory(net: &Net, ino: u64) -> Directory {
-    let all = super::of(net).caches.all();
+    let nfsd = super::of(net);
+    let all = nfsd.caches.all();
     Directory::new(ino, move || {
         let of_each = all.iter().zip(0_u64..).map(|(files, place)| {
             let ino = FIRST + EACH * place;
             Entry::new(files.name(), topic(files.clone(), ino))
         });
-        Ok(of_each.collect())
+        let counts = Leaf::new(FIRST + EACH * all.len() as u64, 0o444, Shown(nfsd.clone()));
+        Ok(of_each.chain([Entry::new("nfsd", counts)]).collect())
     })
 }
 

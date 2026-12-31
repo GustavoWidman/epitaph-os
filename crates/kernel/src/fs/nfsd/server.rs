@@ -475,11 +475,23 @@ impl Server {
         record: &Record,
         load: Load,
     ) -> Result<()> {
+        let counts = &self.nfsd.counts;
+        counts.records.add(1);
         let answer = match call::read(record.reader()).map_err(|_| Errno::EIO)? {
-            call::Record::Answer(answer) => answer.ok(),
+            call::Record::Ping(answer) => {
+                counts.pings.add(1);
+                answer.ok()
+            }
+            call::Record::Refused(answer) => {
+                counts.refused.add(1);
+                answer.ok()
+            }
             // It is asked nothing.
             call::Record::Reply(_) => return Ok(()),
-            call::Record::Call(call) => self.carry_out(connection, id, call),
+            call::Record::Call(call) => {
+                counts.requests.add(1);
+                self.carry_out(connection, id, call)
+            }
         };
         drop(load);
         connection.send(answer.ok_or(Errno::ENOMEM)?, now())
@@ -494,6 +506,7 @@ impl Server {
         let patience = Patience::new(time::now() + PATIENCE, &self.seats);
         let files = Files::new(self, connection, call.caller, patience);
         if files.is_unknown() {
+            self.nfsd.counts.unknown.add(1);
             let refusal = Refusal::Auth(denied::BAD_CREDENTIAL);
             return answer::short(call.xid, Some(refusal)).ok();
         }
@@ -604,6 +617,7 @@ impl Server {
             self.forget(&gone);
         }
         connection.begin(id.ok_or(Errno::ENOMEM)?);
+        self.nfsd.counts.connections.add(1);
         Ok(())
     }
 

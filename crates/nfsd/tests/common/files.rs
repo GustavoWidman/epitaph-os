@@ -10,7 +10,7 @@ use nfs::{
     attr::{Attributes, Bitmap, Changes, Filesystem, Fsid as Id, Kind, NewTime, Owner, Time},
     handle::Handle,
     locks::Span,
-    ops::{New, Range, Stable, Verifier},
+    ops::{New, Operation, Range, Stable, Verifier},
     rpc::AUTH_SYS,
     xdr::View,
 };
@@ -269,6 +269,8 @@ impl List for Files {
 
 impl Host for Files {
     type File = usize;
+
+    fn asked(&self, _: Operation) {}
 
     fn now(&self) -> u64 {
         self.now.get()

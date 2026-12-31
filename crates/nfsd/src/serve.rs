@@ -88,6 +88,9 @@ pub trait Host: Home {
     /// A file, with the export that it was reached by.
     type File: Clone;
 
+    /// Hears of each operation that was carried out or refused.
+    fn asked(&self, operation: Operation);
+
     /// Nanoseconds of a clock that nobody sets.
     fn now(&self) -> u64;
 
@@ -347,6 +350,7 @@ impl<H: Host> Work<'_, H> {
                 Err(status) => (Err(status), None),
             };
             let status = self.answer.end(mark, operation, outcome);
+            self.host.asked(operation);
             match again {
                 Some(Some(body)) => return Some(Again(body)),
                 // The operations behind it are not carried out twice.
