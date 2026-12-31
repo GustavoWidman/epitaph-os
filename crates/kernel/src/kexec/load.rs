@@ -6,7 +6,7 @@ use core::{fmt::Display, iter, ops::Range, ptr, slice};
 
 use abi::{Errno, OpenFlags};
 use epitaph_boot::{
-    elf::{self, KernelImage, NOTE_SETTINGS},
+    elf::{self, KernelImage, NOTE_HANDOVER, NOTE_SETTINGS},
     map::{self, Layout},
     tables::{self, Access, Frames, Native, Tables},
     BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA,
@@ -14,6 +14,7 @@ use epitaph_boot::{
     MEMORY_TYPE_INTERRUPT_TABLES, MEMORY_TYPE_KERNEL_IMAGE, MEMORY_TYPE_PAGE_TABLES, PHYS_OFFSET,
     RAM_END, SEED_MAX,
 };
+use handover::note::takes_watchdog;
 use kexec::Taken;
 use vfs::{FileType, OpenFile, Running};
 
@@ -31,6 +32,7 @@ use crate::{
     mm::{self, frame, PhysAddr},
     native, percpu, process, random,
     sched::reschedule_if_needed,
+    trial::{self, hardware},
     vdso,
 };
 
@@ -206,6 +208,7 @@ pub struct Next {
     room: Room,
     /// What its file says of the settings that it takes.
     settings: Vec<u8>,
+    watchdog: hardware::Next,
     /// What it consists of.
     _image: Memory,
     _initramfs: Option<Memory>,
@@ -342,6 +345,10 @@ impl Next {
             handover,
             room,
             settings: kernel.note(NOTE_SETTINGS).unwrap_or_default().to_vec(),
+            watchdog: hardware::Next {
+                knows: kernel.note(NOTE_HANDOVER).is_some_and(takes_watchdog),
+                asks: trial::is_limited(&command_line),
+            },
             _image: image,
             _initramfs: initramfs,
             data,
@@ -360,6 +367,10 @@ impl Next {
             return Ok(None);
         };
         Programs::leave(find(&self.settings)?, page, &self.room).map(Some)
+    }
+
+    pub fn watchdog(&self) -> hardware::Next {
+        self.watchdog
     }
 
     /// Tells it how long the way to it took so far, if programs go on under it.

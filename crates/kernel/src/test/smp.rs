@@ -159,6 +159,31 @@ pub(super) fn hang() -> ! {
     unreachable!("the lock was free")
 }
 
+/// Has every CPU stand still with its interrupts masked, and none look at the
+/// time.
+pub(super) fn hang_unseen() -> ! {
+    static STANDING: AtomicUsize = AtomicUsize::new(0);
+    fn stand() -> ! {
+        CurrentArch::cpu().disable_interrupts();
+        STANDING.fetch_add(1, Ordering::AcqRel);
+        loop {
+            spin_loop();
+        }
+    }
+    let me = percpu::this().id;
+    for cpu in percpu::online().iter().filter(|&cpu| cpu != me) {
+        let spawned = sched::spawn_on("hang", only(cpu), || stand());
+        spawned.expect("no memory for a thread");
+    }
+    let others = percpu::online().0.count_ones() as usize - 1;
+    while STANDING.load(Ordering::Acquire) < others {
+        spin_loop();
+    }
+    kprintln!("every CPU stands still");
+    console::finish();
+    stand()
+}
+
 pub(super) fn only(cpu: usize) -> CpuSet {
     CpuSet(1 << cpu)
 }

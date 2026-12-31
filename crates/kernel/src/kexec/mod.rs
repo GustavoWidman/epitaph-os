@@ -55,6 +55,7 @@ use crate::{
     sync::IrqSpinLock,
     syscall::{self, bpf},
     time::{self, wall, Instant},
+    trial::hardware::Pause,
     uaccess,
 };
 use load::Next;
@@ -205,6 +206,7 @@ pub fn start() -> Errno {
     let Some(mut next) = NEXT.lock().take() else {
         return Errno::EINVAL;
     };
+    let pause = Pause::before(next.watchdog());
     // What the caller did before may have gone deeper than all of this.
     let before = sched::current().stack_left();
     // What fails here changes nothing, and all goes on once `still` goes.
@@ -259,6 +261,7 @@ pub fn start() -> Errno {
         );
     }
     kprintln!("Epitaph starts the next kernel");
+    pause.begin();
     let has_wiped = wipe_keys(&mut programs);
     steps::end("last words");
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
@@ -275,6 +278,8 @@ pub fn start() -> Errno {
     }
     console::port::finish();
     steps::end("console written");
+    // What came since may have taken a while.
+    pause.begin();
     mask_lines();
     // Another CPU may stop with a lock held, so from here on nothing takes one
     // that is held with interrupts on.

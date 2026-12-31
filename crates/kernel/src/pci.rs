@@ -624,6 +624,19 @@ pub fn functions(left: &[PciFunction]) -> Vec<Function> {
     found
 }
 
+/// The function at that place on the first bus, which stays as it is.
+#[cfg(target_arch = "x86_64")]
+pub fn on_first_bus(device: u8, function: u8) -> Option<Function> {
+    let window = WINDOWS.get()?.first()?;
+    let address = Address {
+        segment: window.segment,
+        bus: window.first_bus,
+        device,
+        function,
+    };
+    probe(window, address)
+}
+
 /// What the next kernel gets of the functions that are there, in the order of
 /// their addresses.
 pub(crate) fn recorded() -> Result<Vec<PciFunction>, Errno> {

@@ -5,6 +5,8 @@ use std::fs;
 use cases::fail;
 use cases::identity::{expect, must};
 use cases::raw::EBUSY;
+#[cfg(target_arch = "x86_64")]
+use cases::raw::{call, Sys};
 
 use crate::next::{self, with_proc};
 
@@ -66,6 +68,24 @@ pub fn check() {
             fail(format!("the watchdog has {left} s"));
         }
     });
+    #[cfg(target_arch = "x86_64")]
+    finds_timer_running();
+}
+
+/// The timer of the machine's chipset ran while no kernel looked at the watchdog,
+/// and this one took it over.
+#[cfg(target_arch = "x86_64")]
+fn finds_timer_running() {
+    const READ_ALL: u64 = 3;
+    let mut log = vec![0; 1 << 20];
+    let args = [READ_ALL, log.as_mut_ptr() as u64, log.len() as u64];
+    let len = must(call(Sys::syslog, args), "reading the log");
+    let log = String::from_utf8_lossy(&log[..len as usize]);
+    let mut found = log
+        .lines()
+        .filter(|line| line.contains(" as a hardware watchdog"));
+    let last = found.next_back().unwrap_or_default();
+    expect(last.ends_with(", and it runs"), true, last);
 }
 
 /// A changed setting that the next kernel does not know stands in the way.

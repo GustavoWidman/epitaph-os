@@ -130,7 +130,10 @@ fn stop_within(patience: Duration) -> percpu::CpuSet {
     let me = percpu::this().id;
     match FAILED.compare_exchange(0, me + 1, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) if PARKS.load(Ordering::Acquire) => {}
-        Ok(_) => log::show_all(),
+        Ok(_) => {
+            trial::hardware::fail(reset_after());
+            log::show_all();
+        }
         // A failure in the report of another.
         Err(failed) if failed == me + 1 => return percpu::CpuSet(0),
         Err(_) => stop(),

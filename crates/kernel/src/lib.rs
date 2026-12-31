@@ -243,6 +243,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         #[cfg(feature = "ktest")]
         test::reach("devices");
         pci::init(boot_info.rsdp_addr);
+        trial::hardware::find(left.is_some());
     });
     steps::end("PCI functions found");
     random::init(boot_info);

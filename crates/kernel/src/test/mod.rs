@@ -136,8 +136,10 @@ pub(crate) fn reach(stage: &str) {
 }
 
 pub(crate) fn run() -> ! {
-    if cmdline::value("hang_at") == Some("locks") {
-        smp::hang();
+    match cmdline::value("hang_at") {
+        Some("locks") => smp::hang(),
+        Some("cpus") => smp::hang_unseen(),
+        _ => {}
     }
     block::watchdog::settle();
     usb::beginning::wait();

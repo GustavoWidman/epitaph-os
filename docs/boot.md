@@ -139,7 +139,7 @@ With `epitaph.trial=SECONDS` the machine resets that long after the kernel start
 
 `/proc/sys/kernel/epitaph_trial` holds the seconds that are left, rounded up, and 0 on a boot without a limit. Write 0 to it to keep the system running, or a number of seconds to start over from there. That takes `CAP_SYS_ADMIN` outside every user namespace.
 
-The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. Every CPU sets its timer as soon as it has one, before the kernel looks for devices or starts a task, so a driver that hangs at boot does not prevent it either, nor does one CPU that hangs with interrupts masked. A CPU that waits for a lock or for another CPU with its interrupts masked looks at the time itself, so the reset comes even if all of them wait like that. Only another kind of endless loop with interrupts masked, on every CPU at once, is out of reach. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
+The timer interrupt resets the machine, so a hung PID 1 or a CPU that never leaves a program does not prevent it. Every CPU sets its timer as soon as it has one, before the kernel looks for devices or starts a task, so a driver that hangs at boot does not prevent it either, nor does one CPU that hangs with interrupts masked. A CPU that waits for a lock or for another CPU with its interrupts masked looks at the time itself, so the reset comes even if all of them wait like that. Another kind of endless loop with interrupts masked, on every CPU at once, takes [a timer of the chipset](#the-hardware-watchdog) to end. The reset syncs no file system, like a power cut. To stop services cleanly, reboot before the time is up.
 
 A panic on such a boot resets the machine after 5 seconds, unless `panic=` says otherwise. Either way the next system finds [the last lines of the log](architecture.md#the-last-lines-of-a-failure) in `/sys/fs/pstore`, on a machine with UEFI.
 
@@ -147,13 +147,30 @@ A panic on such a boot resets the machine after 5 seconds, unless `panic=` says 
 
 Once a number of seconds is written to `/proc/sys/kernel/epitaph_watchdog`, the machine resets that long after, as at the end of a trial, unless a number is written again before. The file holds the seconds that are left. A 0 turns the watchdog off, as it is at first. To write it takes `CAP_SYS_ADMIN` outside every user namespace, and a machine that is told to turn off or halt drops both deadlines at the last step, so it stays down even if the firmware cannot switch it off.
 
-With `epitaph.watchdog=SECONDS` on the command line [PID 1](architecture.md#the-service-manager) writes that number five times as often as it has to, from its main loop, so a hang of the kernel or of PID 1 ends in a reset, but for [one of every CPU](installed.md#a-confirmed-boot-that-ends-badly) in which none looks at the time any more. On a boot on trial it begins once the boot is confirmed. While units stop it goes on. After that, twice the seconds are left for the end of the last processes, the sync and the unmounts, and nothing renews them, so a disk that no longer answers does not keep the machine from its restart.
+With `epitaph.watchdog=SECONDS` on the command line [PID 1](architecture.md#the-service-manager) writes that number five times as often as it has to, from its main loop, so a hang of the kernel or of PID 1 ends in a reset, even [one of every CPU](installed.md#a-confirmed-boot-that-ends-badly) in which none looks at the time any more, if the machine has [a timer for that](#the-hardware-watchdog). On a boot on trial it begins once the boot is confirmed. While units stop it goes on. After that, twice the seconds are left for the end of the last processes, the sync and the unmounts, and nothing renews them, so a disk that no longer answers does not keep the machine from its restart.
 
-The manager's properties say of this watchdog what systemd's say of one of a device. While PID 1 renews it, `WatchdogDevice` is `/proc/sys/kernel/epitaph_watchdog`, `RuntimeWatchdogUSec` is the time the kernel waits, and `WatchdogLastPingTimestamp` and `WatchdogLastPingTimestampMonotonic` are when it was last told. Otherwise they are those of systemd without a watchdog: an empty device, a time of 0 and no last ping. The time that the end of a restart may take is `RebootWatchdogUSec`. A hardware watchdog is not used.
+The manager's properties say of this watchdog what systemd's say of one of a device. While PID 1 renews it, `WatchdogDevice` is `/proc/sys/kernel/epitaph_watchdog`, `RuntimeWatchdogUSec` is the time the kernel waits, and `WatchdogLastPingTimestamp` and `WatchdogLastPingTimestampMonotonic` are when it was last told. Otherwise they are those of systemd without a watchdog: an empty device, a time of 0 and no last ping. The time that the end of a restart may take is `RebootWatchdogUSec`. That there is a [hardware watchdog](#the-hardware-watchdog) behind it changes none of this.
 
 `RuntimeWatchdogSec=` under `[Manager]` of `system.conf` or of a drop-in replaces the seconds of the command line, or asks for the watchdog on a machine whose command line does not. PID 1 reads it at boot and at `daemon-reload`, and writes twice as often as it has to, as systemd does. Less than 10 seconds counts as 10. `off`, `0` or no time leaves the command line's, where systemd then has no watchdog. `RebootWatchdogSec=` says how long the end of a restart may take once the units have stopped, in place of twice the seconds. `epitaph.watchdog=0` on the command line turns the watchdog off whatever `system.conf` says.
 
 The clock of a virtual machine that was paused, migrated or resumed from a snapshot may jump past the deadline before PID 1 gets to run. The first look at the time that finds the deadline over therefore grants 30 seconds more, or as many as `epitaph.watchdog-grace=` on the command line says, and only one after those resets the machine.
+
+### The hardware watchdog
+
+The end of a trial and the watchdog are deadlines that CPUs look at. If none does any more, a timer of the chipset resets the machine, if it has one that the kernel knows:
+
+- Intel's TCO timer in the ICH9 and the chipsets up to the 9 series, and in those from Cannon Lake on. QEMU's `q35` has the one of the ICH9. The chipsets between, such as those of Skylake and Kaby Lake, and those of the Atom processors have it in another place and go without.
+- The watchdog in AMD's FCH, as Ryzen and EPYC processors and the last ones before them have it.
+
+The kernel says at boot which one it found, and also if the firmware or the board keeps the timer from resetting the machine, which makes it useless. It cannot tell if QEMU runs with `ICH9-LPC.noreboot=on`, where the timer does nothing. No timer has been tried outside QEMU. On aarch64 there is none: the kernel has no driver for the watchdog of SBSA.
+
+The kernel sets the timer 10 seconds past the first of its deadlines each time one changes, so its own reset comes first, which keeps the last lines of the log. A deadline further away than the timer counts, which for Intel's is about 20 minutes, has the CPUs set it again halfway. Some firmware asks Intel's chipsets to tell it when the timer first runs out. There the reset may take up to twice as long, and it counts at most 10 minutes at a time. Without a deadline the timer stands still, and one that the firmware left running is stopped.
+
+It starts once the kernel has found the PCI functions. A hang of every CPU before that lasts until somebody resets the machine.
+
+When a kernel panics, the timer is set to 60 seconds and those of `panic=` on top. So a machine with a deadline resets after a panic even if the report itself hangs, and also if `panic=` is not on the command line. With `panic=0` the timer is stopped and the machine stands still.
+
+After a reset the kernel looks whether the timer ran out before it started, and says in its log that the machine may have hung.
 
 ## The image of a release
 
@@ -467,7 +484,7 @@ At the end it says for how long programs stood still, by a thread that sleeps fo
 
 After the start it has the service manager read its files again. Epitaph's also reads again what it knows of the kernel: the command line and the release, for the conditions of units and for `%v`, the end of a trial, the watchdog and the devices that are gone. With `epitaph.trial=` in the entry the machine restarts through the firmware if nobody confirms the next kernel, and PID 1 stops the units in order before the time is over.
 
-**Nothing resets a machine whose next kernel hangs before its timers run.** The end of a trial and the watchdog are looked at by the kernel itself. Between the last look of the one kernel and the first of the next, a hang lasts until somebody resets the machine, as [between the firmware and the kernel](installed.md) at every boot.
+The end of a trial and the watchdog are looked at by the kernel itself, which none does between the last look of the one kernel and the first of the next. [The hardware watchdog](#the-hardware-watchdog) goes on over that time, if the kernel that starts the next has a deadline or the command line of the next sets one with `epitaph.trial=` or `epitaph.watchdog=`. From when the kernel stops the devices it has 60 seconds, or more if the deadline is later, and a next kernel that hangs in them ends in a reset. The next kernel leaves the timer alone until it knows its own deadlines, and sets it by those. If the next kernel does not know the timer, which its file says, the kernel stops it first and says so in the log. **Without such a timer nothing resets a machine whose next kernel hangs before its timers run.**
 
 ## Real hardware
 

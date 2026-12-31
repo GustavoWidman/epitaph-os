@@ -1,0 +1,9 @@
+# A boot on trial in which every CPU stands still with its interrupts masked, and
+# none looks at the time, is reset by the chipset's timer.
+boot ktest
+kernel epitaph
+arch x86_64
+options hang_at=cpus epitaph.trial=6
+expect Epitaph has Intel's TCO timer as a hardware watchdog, for at most 1227 s
+expect every CPU stands still$
+reset
