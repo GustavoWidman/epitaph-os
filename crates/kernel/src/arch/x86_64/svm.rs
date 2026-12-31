@@ -214,6 +214,19 @@ impl Own {
     }
 }
 
+/// Has this CPU take the instructions no more, for another kernel.
+pub(super) fn turn_off() {
+    if let Some(own) = OWN[percpu::this().id].get() {
+        if own.is_on.swap(false, Ordering::Relaxed) {
+            write_msr(VM_HSAVE_PA, 0);
+            write_msr(
+                control::IA32_EFER,
+                read_msr(control::IA32_EFER) & !control::EFER_SVME,
+            );
+        }
+    }
+}
+
 /// What `cpuid` says on this CPU, or zeros for a leaf that it does not have.
 pub(crate) fn cpuid(leaf: u32, part: u32) -> Words {
     let words = leaks::leaf(leaf, part);
