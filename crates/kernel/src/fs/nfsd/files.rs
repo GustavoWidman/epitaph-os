@@ -10,7 +10,7 @@ use nfs::{
     attr::{Attribute, Attributes, Bitmap, Changes, Filesystem, Fsid, Kind, Owner, Time},
     handle::Handle,
     locks::Span,
-    ops::{access, share, New, Range, Stable, Verifier},
+    ops::{access, share, New, Operation, Range, Stable, Verifier},
     rpc::{Caller, AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
@@ -307,6 +307,27 @@ impl Files<'_> {
         }
         Ok(out)
     }
+
+    /// The file that a handle leads to.
+    fn find_file(&self, handle: &Handle) -> Outcome<File> {
+        let (name, file) = handle::parse(handle)?;
+        let caches = &self.server.nfsd.caches;
+        let export = caches.export_named(self.asker()?, &name)?;
+        let export = export.ok_or(Status::STALE)?;
+        let path = match file {
+            Name::Root => export.path.clone(),
+            // Nothing but the exports themselves is on the way to them.
+            Name::Node { .. } if export.has(flag::ROOT) => return Err(Status::STALE),
+            Name::Node { kind, name } => {
+                let handle = vfs::Handle {
+                    kind: kind.into(),
+                    bytes: name.to_vec(),
+                };
+                vfs().by_handle(&export.path, &handle).map_err(status)?
+            }
+        };
+        self.file(path, export)
+    }
 }
 
 /// What is seen where something is mounted on `path`.
@@ -453,6 +474,10 @@ impl Home for Files<'_> {
 impl Host for Files<'_> {
     type File = File;
 
+    fn asked(&self, operation: Operation) {
+        self.server.nfsd.counts.asked(operation);
+    }
+
     fn now(&self) -> u64 {
         now()
     }
@@ -473,23 +498,11 @@ impl Host for Files<'_> {
     }
 
     fn find(&self, handle: &Handle) -> Outcome<File> {
-        let (name, file) = handle::parse(handle)?;
-        let caches = &self.server.nfsd.caches;
-        let export = caches.export_named(self.asker()?, &name)?;
-        let export = export.ok_or(Status::STALE)?;
-        let path = match file {
-            Name::Root => export.path.clone(),
-            // Nothing but the exports themselves is on the way to them.
-            Name::Node { .. } if export.has(flag::ROOT) => return Err(Status::STALE),
-            Name::Node { kind, name } => {
-                let handle = vfs::Handle {
-                    kind: kind.into(),
-                    bytes: name.to_vec(),
-                };
-                vfs().by_handle(&export.path, &handle).map_err(status)?
-            }
-        };
-        self.file(path, export)
+        let found = self.find_file(handle);
+        if matches!(found, Err(Status::STALE)) {
+            self.server.nfsd.counts.stale.add(1);
+        }
+        found
     }
 
     fn handle(&self, file: &File) -> Outcome<Handle> {
@@ -661,6 +674,7 @@ impl Host for Files<'_> {
             }
         }
         file.accessed(done);
+        self.server.nfsd.counts.read.add(done);
         let size = file.path().map_or(0, |path| path.inode().metadata().size);
         Ok((pieces, offset.saturating_add(done as u64) >= size))
     }

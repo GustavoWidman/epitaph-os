@@ -27,8 +27,10 @@ pub struct Call<'a> {
 #[derive(Clone, Debug)]
 pub enum Record<'a> {
     Call(Call<'a>),
-    /// All that there is to say.
-    Answer(Outcome<Vec<Bytes>>),
+    /// One that asks for nothing, and the answer.
+    Ping(Outcome<Vec<Bytes>>),
+    /// One that is not carried out, and what to say to it.
+    Refused(Outcome<Vec<Bytes>>),
     /// An answer to a call of this server.
     Reply(rpc::Reply<'a>),
 }
@@ -39,20 +41,20 @@ pub fn read(record: Reader<'_>) -> Result<Record<'_>, Error> {
     let len = record.left();
     let call = match Heard::read(record)? {
         Heard::Call(call) => call,
-        Heard::Refused(xid, refusal) => return Ok(short(xid, Some(refusal))),
+        Heard::Refused(xid, refusal) => return Ok(refused(xid, refusal)),
         Heard::Reply(reply) => return Ok(Record::Reply(reply)),
     };
     let xid = call.xid;
     if let Err(refusal) = check_program(&call.target) {
-        return Ok(short(xid, Some(refusal)));
+        return Ok(refused(xid, refusal));
     }
     let Ok(caller) = call.credential.caller() else {
         let refusal = Refusal::Auth(denied::BAD_CREDENTIAL);
-        return Ok(short(xid, Some(refusal)));
+        return Ok(refused(xid, refusal));
     };
     match call.target.procedure {
         // Asks whether there is anybody.
-        0 => Ok(short(xid, None)),
+        0 => Ok(Record::Ping(answer::short(xid, None))),
         COMPOUND => Ok(match Request::read(call.arguments) {
             Ok(request) => Record::Call(Call {
                 xid,
@@ -60,14 +62,14 @@ pub fn read(record: Reader<'_>) -> Result<Record<'_>, Error> {
                 request,
                 len,
             }),
-            Err(_) => short(xid, Some(Refusal::GarbledArguments)),
+            Err(_) => refused(xid, Refusal::GarbledArguments),
         }),
-        _ => Ok(short(xid, Some(Refusal::ProcedureMissing))),
+        _ => Ok(refused(xid, Refusal::ProcedureMissing)),
     }
 }
 
-fn short<'a>(xid: u32, refusal: Option<Refusal>) -> Record<'a> {
-    Record::Answer(answer::short(xid, refusal))
+fn refused<'a>(xid: u32, refusal: Refusal) -> Record<'a> {
+    Record::Refused(answer::short(xid, Some(refusal)))
 }
 
 fn check_program(target: &Target) -> Result<(), Refusal> {

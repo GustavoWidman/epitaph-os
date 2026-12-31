@@ -301,6 +301,7 @@ impl Files<'_> {
         shed(open, &cred)?;
         let count = write_all(open, open.flags() | sync, offset, data)?;
         shed(open, &cred)?;
+        self.server.nfsd.counts.written.add(count);
         if count > 0 {
             file.path.tell(WatchMask::IN_MODIFY);
         }

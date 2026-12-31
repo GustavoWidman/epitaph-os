@@ -18,6 +18,7 @@ mod changes;
 mod channel;
 mod connection;
 pub mod control;
+mod counts;
 mod files;
 mod identity;
 pub(super) mod list;
@@ -46,6 +47,7 @@ use self::{
     caches::Caches,
     connection::prepare,
     control::Control,
+    counts::Counts,
     server::{Listener, Server, BACKLOG},
 };
 use crate::{
@@ -80,6 +82,7 @@ struct Settings {
 /// The server of a network namespace, whether it runs or not.
 pub struct Nfsd {
     caches: Caches,
+    counts: Counts,
     settings: Mutex<Settings>,
     /// Held by who has a server start or end.
     running: Mutex<()>,
@@ -165,6 +168,7 @@ impl Nfsd {
     fn new() -> Nfsd {
         Nfsd {
             caches: Caches::new(),
+            counts: Counts::new(),
             settings: Mutex::new(Settings::new()),
             running: Mutex::new(()),
             ended: WaitQueue::new(),
