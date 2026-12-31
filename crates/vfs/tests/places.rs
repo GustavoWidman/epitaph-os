@@ -502,7 +502,7 @@ impl Files for Next {
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>> {
         self.find(filesystem)?.inode(inode)
     }
-    fn are_elsewhere(&self, _: u32) -> bool {
+    fn knows_numbers(&self, _: u32) -> bool {
         false
     }
 
@@ -895,7 +895,7 @@ impl Files for Remote {
     fn inode(&self, _: u32, inode: u64) -> Option<Arc<dyn Inode>> {
         Some(self.file(inode))
     }
-    fn are_elsewhere(&self, filesystem: u32) -> bool {
+    fn knows_numbers(&self, filesystem: u32) -> bool {
         filesystem != BOTTOM
     }
     fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
@@ -1028,7 +1028,7 @@ impl Files for SameAgain {
     fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
         None
     }
-    fn are_elsewhere(&self, _: u32) -> bool {
+    fn knows_numbers(&self, _: u32) -> bool {
         false
     }
 
@@ -1846,7 +1846,7 @@ fn a_filesystem_is_the_one_that_is_mounted() {
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
             None
         }
-        fn are_elsewhere(&self, _: u32) -> bool {
+        fn knows_numbers(&self, _: u32) -> bool {
             false
         }
         fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {
@@ -1901,7 +1901,7 @@ fn a_place_has_the_file_that_it_had() {
         fn inode(&self, _: u32, _: u64) -> Option<Arc<dyn Inode>> {
             None
         }
-        fn are_elsewhere(&self, _: u32) -> bool {
+        fn knows_numbers(&self, _: u32) -> bool {
             false
         }
         fn namespace(&self, _: u64, _: &Trees) -> Option<Arc<dyn Inode>> {

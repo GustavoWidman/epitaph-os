@@ -1304,6 +1304,7 @@ const DISK_PROGRAMS: &[&str] = &[
     "swap_stays",
     "login_stays",
     "made_disks",
+    "pause",
     "groups_stay",
     "networks_stay",
     "wireguard_stays",

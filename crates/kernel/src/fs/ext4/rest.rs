@@ -10,7 +10,11 @@ use alloc::{
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
-use handover::parts::{DiskFilesystem, UnnamedFile};
+use handover::{
+    parts::{DiskFilesystem, UnnamedFile},
+    Record, Why,
+};
+use vfs::Dev;
 
 use super::{mounted, report, resume, Shared, Without, ROOT_INO};
 use crate::{
@@ -24,6 +28,32 @@ pub(in crate::fs) fn in_use() -> impl Iterator<Item = Arc<dyn CanRest>> {
     let all = mounted().into_iter();
     let all = all.filter(|shared| !shared.mounts.is_gone());
     all.map(|shared| shared as _)
+}
+
+/// Adds the inodes of the files that `record` names to it, so that the next
+/// kernel reads none of them. The filesystems `on_disks` are at rest, and are
+/// there with their numbers, which rise.
+pub(in crate::fs) fn leave_inodes(
+    on_disks: &[(Dev, u32)],
+    record: &mut Record,
+) -> Result<(), Errno> {
+    let files = record.files_on_disks().map_err(|_| Errno::ENOMEM)?;
+    let all = mounted();
+    for (dev, number) in on_disks {
+        let mut all = all.iter().filter(|shared| !shared.mounts.is_gone());
+        let Some(shared) = all.find(|shared| shared.device.dev == *dev) else {
+            continue;
+        };
+        let first = files.partition_point(|(own, _)| own < number);
+        let own = files[first..].iter().take_while(|(own, _)| own == number);
+        let inodes = own.filter_map(|(_, inode)| {
+            let bytes = shared.left_of(*inode).transpose()?;
+            Some(bytes.map(|bytes| (*inode, bytes)))
+        });
+        let added = record.add_disk_inodes(*number, inodes);
+        added.map_err(|_| Errno::ENOMEM)?;
+    }
+    Ok(())
 }
 
 /// Nothing here waits for memory: programs stand still, so none of them gives
@@ -85,6 +115,19 @@ impl CanRest for Shared {
 }
 
 impl Shared {
+    /// What the disk has of `inode`, if that is in memory and has a name. The
+    /// next kernel reads any other one itself.
+    fn left_of(&self, inode: u64) -> Result<Option<Vec<u8>>, Why> {
+        let node = inode.try_into().ok();
+        let node = node.and_then(|ino: u32| self.nodes.lock().get(&ino).cloned());
+        let raw = node.map(|node| node.raw()).filter(|raw| raw.links != 0);
+        let bytes = raw.map(|raw| self.fs.read().bytes_of(&raw)).transpose();
+        match bytes {
+            Err(::ext4::Error::NoMemory) => Err(Why::NoMemory),
+            bytes => Ok(bytes.unwrap_or_default()),
+        }
+    }
+
     /// What the next kernel needs to go on with this filesystem, whose disk is
     /// known by `known`. A program froze it if it `is_frozen`.
     fn part(&self, known: ::ext4::Rest, is_frozen: bool) -> Result<DiskFilesystem, Errno> {
@@ -155,5 +198,19 @@ impl super::Ext4Fs {
     pub fn come_to_rest(&self) -> [Result<(), Errno>; 2] {
         let shared: &dyn CanRest = &*self.shared;
         [shared.sync(), shared.freeze()]
+    }
+
+    /// Whether the next kernel gets every inode in memory that has a name, each
+    /// as the disk at rest has it.
+    pub fn leaves_inodes_of_disk(&self) -> bool {
+        let shared = &self.shared;
+        let nodes: Vec<_> = shared.nodes.lock().values().cloned().collect();
+        let mut named = nodes.iter().filter(|node| node.raw().links != 0);
+        named.all(|node| {
+            let bytes = shared.left_of(node.ino.into()).ok().flatten();
+            let fs = shared.fs.read();
+            let left = bytes.and_then(|bytes| fs.inode_from(node.ino, &bytes).ok());
+            left.is_some() && left == fs.inode(node.ino).ok()
+        })
     }
 }

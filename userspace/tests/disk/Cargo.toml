@@ -124,6 +124,10 @@ name = "swap_stays"
 path = "src/swap_stays.rs"
 
 [[bin]]
+name = "pause"
+path = "src/pause.rs"
+
+[[bin]]
 name = "made_disks"
 path = "src/made_disks.rs"
 

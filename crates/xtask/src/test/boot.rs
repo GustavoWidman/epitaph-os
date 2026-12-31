@@ -21,9 +21,9 @@ use super::catalog::{
     KEXEC_CAIRN_TEST, KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND,
     KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST,
     MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST,
-    NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PIDFDS_TEST,
-    PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST, SCREEN_PANIC,
-    SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
+    NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PAUSE_TEST,
+    PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST,
+    SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
     SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
     TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
@@ -256,6 +256,7 @@ fn run_kexec_alone(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         (KEXEC_SWAP_TEST, run_swap),
         (LOGIN_TEST, run_login),
         (MADE_DISKS_TEST, run_made_disks),
+        (PAUSE_TEST, run_pause),
         (GROUPS_TEST, run_groups),
         (PIDS_TEST, run_pids),
         (NETWORKS_TEST, run_networks),
@@ -558,6 +559,15 @@ fn run_made_disks(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String
     if console.to_lowercase().contains("passphrase") {
         return Err("somebody asks for a passphrase".to_string());
     }
+    boot.root_fs().fsck(&work_dir.join(DISK))
+}
+
+/// Has programs go on with files in hundreds of directories, while the next
+/// kernel reads none of those from the disk.
+fn run_pause(boot: &Boot, work_dir: &Path, log: &Path) -> Result<(), String> {
+    const DONE: &str = "kexec: no program waited for the disk under 4 kernels";
+    let options = "init=/libexec/pause panic=1";
+    run_until(boot, options, DONE, work_dir, log)?;
     boot.root_fs().fsck(&work_dir.join(DISK))
 }
 

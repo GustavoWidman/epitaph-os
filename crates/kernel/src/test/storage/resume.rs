@@ -45,7 +45,7 @@ type Arrived = (Resumed, Arc<BlockDevice>, Arc<RamDisk>);
 /// Goes on with `left` as the next kernel, which writes nothing for that.
 fn arrive(left: &Left) -> Result<Arrived, &'static str> {
     let (device, ram) = ram_device(left.image.clone(), 128);
-    let resumed = resume::one(device.clone(), &left.part);
+    let resumed = resume::one(device.clone(), &left.part, Default::default());
     let resumed = resumed.map_err(|_| "a filesystem at rest does not go on")?;
     check(
         *ram.bytes.lock() == left.image,
@@ -88,6 +88,10 @@ pub(super) fn with_open_files() -> TestResult {
         fill(&files[1], &contents[1])?;
         fill(&files[2], &contents[2])?;
         let left = leave(&ram)?;
+        check(
+            fs.leaves_inodes_of_disk(),
+            "an inode in memory is not that on the disk",
+        )?;
         let inodes = files.each_ref().map(|file| file.metadata().ino);
         drop(files);
         fs.unmounted();
@@ -291,7 +295,7 @@ pub(super) fn no_other_disk() -> TestResult {
         let mut part = left.part.clone();
         change(&mut part);
         let (device, ram) = ram_device(left.image.clone(), 128);
-        let resumed = resume::one(device, &part);
+        let resumed = resume::one(device, &part, Default::default());
         let error = resumed.err().ok_or("another disk was gone on with")?;
         check(error.contains(why), "another reason than expected")?;
         check(*ram.bytes.lock() == left.image, "a refusal wrote")?;
@@ -299,11 +303,11 @@ pub(super) fn no_other_disk() -> TestResult {
     let locked = |disk: &mut Disk| disk.features.read_only = true;
     let (device, _) = ram_device_with(left.image.clone(), left.part.len, locked);
     check(
-        resume::one(device, &left.part).is_err(),
+        resume::one(device, &left.part, Default::default()).is_err(),
         "a disk that takes no writes was gone on with to write",
     )?;
     let (resumed, device, _) = arrive(&left)?;
-    let twice = resume::one(device, &left.part);
+    let twice = resume::one(device, &left.part, Default::default());
     check(twice.is_err(), "a disk in use was gone on with")?;
     drop(resumed);
     Ok(())
