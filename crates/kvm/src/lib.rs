@@ -12,9 +12,16 @@ extern crate std;
 
 pub mod control;
 pub mod cpuid;
+pub mod msr;
 pub mod slots;
 
 /// A guest or its owner asked for what it may not have: `#GP` for the one,
 /// `EINVAL` for the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused;
+
+/// Whether the CPU takes `address` with 48 bits, of which the last repeats.
+pub fn is_canonical(address: u64) -> bool {
+    let high = address as i64 >> 47;
+    high == 0 || high == -1
+}
