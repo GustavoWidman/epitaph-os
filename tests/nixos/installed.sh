@@ -946,6 +946,7 @@ EOF
         started epitaph strict
         confirmed
         last_try
+        runs_already
         # A shutdown gives the entry its try back.
         next frozen
         ;;

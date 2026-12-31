@@ -101,7 +101,9 @@ impl Entry {
         };
         let program = self.program.replace('\\', "/").to_lowercase();
         let kernel = path("epitaph.kernel");
-        if kernel.is_none() && !program.starts_with("/efi/epitaph/") {
+        // The kernel of the NixOS to return to is in the same directory.
+        let is_loader = program.starts_with("/efi/epitaph/") && program.ends_with(".efi");
+        if kernel.is_none() && !is_loader {
             return Err(format!(
                 "The default boot entry {} does not start Epitaph, and only the firmware can \
                  start another system. Use systemctl reboot.",

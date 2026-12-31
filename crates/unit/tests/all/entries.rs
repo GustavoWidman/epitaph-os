@@ -160,4 +160,8 @@ fn an_entry_without_names_has_the_default_files() {
 fn another_system_is_refused() {
     let entry = Entry::parse("nixos-1.conf", NIXOS).unwrap();
     assert!(entry.kernel("x86_64").unwrap_err().contains("nixos-1.conf"));
+    // The installed machine keeps the one to return to beside Epitaph's files.
+    let kept = "linux /EFI/epitaph/aa-linux\ninitrd /EFI/epitaph/bb-initrd\noptions quiet\n";
+    let entry = Entry::parse("epitaph-nixos-1.conf", kept).unwrap();
+    assert!(entry.kernel("x86_64").is_err());
 }

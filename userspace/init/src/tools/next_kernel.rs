@@ -297,16 +297,16 @@ fn is_of_these_units(next: &Next) -> Result<(), String> {
     }
 }
 
-/// Whether the kernel of the default boot entry is the one that runs, which this
-/// says then. One without a build ID is another one. The service manager and the
+/// Whether the kernel of the last switch or of the default boot entry is the one
+/// that runs, which this says then. One without a build ID is another one. The service manager and the
 /// initramfs do not count, as they stay what they are under another kernel.
 fn says_that_it_runs() -> bool {
-    let Ok(next) = kexec::find_default() else {
+    let runs = |next: &Next| is_the_running_one(next).unwrap_or(false);
+    // Its entry may have no try left, and then the default one is for a crash.
+    let spent = kexec::find_spent().filter(runs);
+    let Some(next) = spent.or_else(|| kexec::find_default().ok().filter(runs)) else {
         return false;
     };
-    if !is_the_running_one(&next).unwrap_or(false) {
-        return false;
-    }
     say(&format!(
         "The kernel of the boot entry {} runs already.",
         next.entry()
