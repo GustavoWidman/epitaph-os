@@ -372,9 +372,9 @@
           nixos-aarch64-mixed-bash = tested system "aarch64" (mixedTests true);
           nixos-x86_64-systemd = tested system "x86_64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
           nixos-aarch64-systemd = tested system "aarch64" (homeTests ++ [ ./nixos/test-esp.nix ./nixos/agenix-tests.nix ]);
-          nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ];
+          nixos-x86_64-server = tested system "x86_64" [ ./nixos/server.nix ./nixos/test-esp.nix ];
           nixos-x86_64-server-epitaph = tested system "x86_64" [ ./nixos/server.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
-          nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ];
+          nixos-aarch64-server = tested system "aarch64" [ ./nixos/server.nix ./nixos/test-esp.nix ];
           nixos-aarch64-server-epitaph = tested system "aarch64" [ ./nixos/server.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
           nixos-x86_64-mail = tested system "x86_64" [ ./nixos/mail.nix ];
           nixos-x86_64-mail-epitaph = tested system "x86_64" [ ./nixos/mail.nix ./nixos/epitaph.nix ./nixos/compiled-tests.nix ];
