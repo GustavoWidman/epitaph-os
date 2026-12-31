@@ -24,8 +24,10 @@ use spin::Once;
 use vfs::Dev;
 
 use self::store::Store;
+pub use self::store::{Frame, Stock};
 use super::{
-    Backend, BlockDevice, Disk, Features, Limits, Media, Request, PAGE_SECTORS, SECTOR_SIZE,
+    Backend, BlockDevice, Disk, Features, Limits, Media, Request, Segment, PAGE_SECTORS,
+    SECTOR_SIZE,
 };
 use crate::{
     device::{Device, What},
@@ -55,6 +57,32 @@ pub struct Zram {
     /// The most bytes that what is written may take, or 0 for as many as there
     /// are.
     limit: AtomicU64,
+}
+
+/// A disk with a size that somebody has open, for swap, which writes and reads
+/// its pages without a request.
+pub struct Direct {
+    driver: Arc<Zram>,
+    store: Arc<Store>,
+}
+
+impl Direct {
+    /// Writes the page at `from` to `page`, and returns how many more frames
+    /// the disk has for that. `ENOMEM` if there is no room for it.
+    pub fn write(&self, page: u32, from: Segment, stock: &mut Stock) -> Result<i64, Errno> {
+        let limit = self.driver.limit();
+        self.store.write_page(page.into(), from, stock, limit)
+    }
+
+    /// Reads `page` to the one at `to`.
+    pub fn read(&self, page: u32, to: Segment) -> Result<(), Errno> {
+        self.store.read_page(page.into(), to)
+    }
+
+    /// Has `page` be empty. What this returns is dropped with nothing locked.
+    pub fn forget(&self, page: u32) -> Option<Frame> {
+        self.store.forget(page.into())
+    }
 }
 
 fn block(entry: &Device) -> &Arc<BlockDevice> {
@@ -158,6 +186,13 @@ pub(crate) fn in_the_way() -> Vec<String> {
 impl Zram {
     fn store(&self) -> Option<Arc<Store>> {
         self.store.lock().clone()
+    }
+
+    /// The disk for swap, which has it open. `None` without a size.
+    pub fn direct(self: &Arc<Self>) -> Option<Direct> {
+        let store = self.store()?;
+        let driver = self.clone();
+        Some(Direct { driver, store })
     }
 
     pub(super) fn submit(&self, requests: Vec<Request>) {

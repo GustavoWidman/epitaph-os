@@ -10,12 +10,16 @@ use core::{
 
 use abi::Errno;
 use handover::Why;
-use swap::{Header, Slots, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
+use swap::{Header, Slots, Worth, AREAS as MOST_AREAS, PAGE as HEADER_BYTES};
 use vfs::{FileType, Path, Swapping};
 
-use super::{frame_of, uncache, Gone, CACHED, IO, SLOT_BYTES, TABLE};
+use super::{frame_of, uncache, Gone, CACHED, IO, PAGES_OUT, SLOT_BYTES, TABLE};
 use crate::{
-    block::{self, Batch, BlockDevice, BlockFile, Op, Segment, SECTOR_SIZE},
+    block::{
+        self,
+        zram::{Direct, Stock},
+        Batch, BlockDevice, BlockFile, Op, Segment, SECTOR_SIZE,
+    },
     cgroup::memory::{self, Reclaimer},
     fs, log,
     mm::{
@@ -24,6 +28,7 @@ use crate::{
     },
     process, sched,
     sync::{IrqSpinLock, Mutex},
+    time,
 };
 
 /// Sectors in a page.
@@ -37,6 +42,10 @@ pub struct Area {
     pub is_file: bool,
     pub priority: i32,
     device: Arc<BlockDevice>,
+    /// The device, if it is a disk in memory. A slot is a page of it then.
+    memory: Option<Direct>,
+    /// Whether it is worth something to send pages to that.
+    worth: Worth,
     /// The page that starts each run of the area's pages on the device, by
     /// page, and the run's first sector.
     runs: Vec<(u32, u64)>,
@@ -117,6 +126,53 @@ impl Area {
         self.taking.store(taking, Ordering::Release);
     }
 
+    pub(super) fn is_in_memory(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    /// Whether it has slots, but pages that go there free next to no memory.
+    pub(super) fn is_spent(&self) -> bool {
+        self.is_in_memory() && self.worth.is_spent(time::now().as_nanos())
+    }
+
+    /// Has the next pages say anew whether it is spent.
+    pub(super) fn look_again(&self) {
+        self.worth.look_again();
+    }
+
+    /// Writes the page in `frame` to `slot` of an area in memory, for which the
+    /// write of that has started, and ends it. Returns how many more frames the
+    /// area has for it, or `None` if it did not take the page.
+    pub(super) fn write_one(&self, slot: u32, frame: PhysAddr, stock: &mut Stock) -> Option<i64> {
+        let memory = self.memory.as_ref()?;
+        let written = memory.write(slot, segment_of(frame), stock);
+        let now = time::now().as_nanos();
+        let mut slots = self.slots.lock();
+        match written {
+            Ok(_) => slots.end_write(slot, true),
+            Err(_) => slots.declined(slot),
+        }
+        drop(slots);
+        IO.wake_all();
+        match written {
+            Ok(more) => {
+                PAGES_OUT.fetch_add(1, Ordering::Relaxed);
+                self.worth.note(more.max(0) as u32, now);
+            }
+            Err(_) => self.worth.rest(now),
+        }
+        written.ok()
+    }
+
+    /// What goes with `slot`, of which the lock is held, once that let go of
+    /// `frame`. If it returned an `owner` the slot is free, and a disk in memory
+    /// has nothing there before anybody gets the slot again.
+    pub(super) fn gone(&self, slot: u32, owner: Option<u32>, frame: Option<PhysAddr>) -> Gone {
+        let memory = self.memory.as_ref().filter(|_| owner.is_some());
+        let kept = memory.and_then(|memory| memory.forget(slot));
+        Gone { owner, frame, kept }
+    }
+
     /// The pages it holds, and how many of them are in use.
     pub fn size(&self) -> (u64, u64) {
         let slots = self.slots.lock();
@@ -160,8 +216,11 @@ impl Area {
     }
 
     /// Reads the pages of `slots` into their frames; whether all went well.
-    pub(super) fn read(&self, slots: impl Iterator<Item = (u32, PhysAddr)>) -> bool {
-        self.transfer(slots, Op::Read)
+    pub(super) fn read(&self, mut slots: impl Iterator<Item = (u32, PhysAddr)>) -> bool {
+        match &self.memory {
+            Some(memory) => slots.all(|(slot, frame)| memory.read(slot, segment_of(frame)).is_ok()),
+            None => self.transfer(slots, Op::Read),
+        }
     }
 
     /// Writes the frames of `slots` there; whether all went well.
@@ -172,10 +231,7 @@ impl Area {
     fn transfer(&self, slots: impl Iterator<Item = (u32, PhysAddr)>, op: Op) -> bool {
         let mut batch = Batch::new(&self.device);
         for (slot, frame) in slots {
-            let segment = Segment {
-                phys: frame.as_u64(),
-                len: SLOT_BYTES,
-            };
+            let segment = segment_of(frame);
             let sector = self.sector(slot);
             let added = match op {
                 Op::Read => batch.read(sector, segment),
@@ -186,6 +242,14 @@ impl Area {
             }
         }
         batch.submit().wait().is_ok()
+    }
+}
+
+/// The memory of the page in `frame`.
+fn segment_of(frame: PhysAddr) -> Segment {
+    Segment {
+        phys: frame.as_u64(),
+        len: SLOT_BYTES,
     }
 }
 
@@ -251,6 +315,7 @@ pub(super) struct Opened {
     path: Path,
     is_file: bool,
     device: Arc<BlockDevice>,
+    memory: Option<Direct>,
     runs: Vec<(u32, u64)>,
     bad: Vec<u32>,
     pub(super) slots: Slots,
@@ -270,7 +335,9 @@ impl Opened {
 
     fn on(path: Path, device: Arc<BlockDevice>, is_known: bool) -> Result<Self, Errno> {
         let claim = BlockFile::open(device.clone(), true)?;
-        check(&device, is_known)?;
+        // It has a size for as long as the claim lasts.
+        let memory = device.disk.in_memory().and_then(|disk| disk.direct());
+        check(&device, memory.is_some(), is_known)?;
         let mut first = page()?;
         device.cache.read(&device, 0, &mut first)?;
         let header = Header::parse(&first, device.bytes() / PAGE_SIZE as u64, false)?;
@@ -280,7 +347,8 @@ impl Opened {
         let hold = Hold::Device {
             _claim: Claim::new(claim),
         };
-        Self::new((path, hold), device, runs, header, &first)
+        let opened = Self::new((path, hold), device, runs, header, &first)?;
+        Ok(Self { memory, ..opened })
     }
 
     fn file(path: Path, is_known: bool) -> Result<Self, Errno> {
@@ -291,7 +359,7 @@ impl Opened {
             let found = Header::parse(first, size / PAGE_SIZE as u64, true)?;
             Ok(header.insert(found).pages)
         })?;
-        check(&device, is_known)?;
+        check(&device, false, is_known)?;
         let mut header = header.expect("it gave the slots");
         let runs;
         (runs, header.pages) = found.finish()?;
@@ -313,6 +381,7 @@ impl Opened {
             path,
             is_file: matches!(hold, Hold::File { .. }),
             device,
+            memory: None,
             runs,
             slots: Slots::new(header.pages, &header.bad).map_err(|_| Errno::ENOMEM)?,
             bad: header.bad,
@@ -351,6 +420,8 @@ impl Opened {
             is_file: self.is_file,
             priority,
             device: self.device,
+            memory: self.memory,
+            worth: Worth::default(),
             runs: self.runs,
             bad: self.bad,
             header: self.header,
@@ -396,11 +467,7 @@ fn sum_of(first: &[u8]) -> u32 {
 fn header_on(device: &BlockDevice, sector: u64) -> Result<u32, Errno> {
     let frame = frame::alloc_frame(Purpose::Kernel).ok_or(Errno::ENOMEM)?;
     let mut batch = Batch::new(device);
-    let segment = Segment {
-        phys: frame.as_u64(),
-        len: SLOT_BYTES,
-    };
-    let read = batch.read(sector, segment);
+    let read = batch.read(sector, segment_of(frame));
     let read = read.and_then(|()| batch.submit().wait());
     // SAFETY: the frame is this function's alone, and the read of it is over.
     let first = unsafe { slice::from_raw_parts(frame.to_virt().as_ptr::<u8>(), PAGE_SIZE) };
@@ -423,10 +490,11 @@ pub fn is_left_on(device: &BlockDevice, header: u32) -> Result<(), String> {
 /// blocks are larger than a page, or for one that is a loop device or made
 /// of one, whether the area is the device or a file on it: the driver of a
 /// loop device reads and writes a file through pages it allocates, which
-/// memory that runs short cannot wait for. A disk in memory allocates for what
-/// is written as well. `BLKROSET` does not stop one that is on, and so
+/// memory that runs short cannot wait for. A disk in memory is one if it is the
+/// area itself, which `is_memory` says, as the area knows then what a page takes
+/// there and may keep it. `BLKROSET` does not stop one that is on, and so
 /// `is_known`.
-fn check(device: &BlockDevice, is_known: bool) -> Result<(), Errno> {
+fn check(device: &BlockDevice, is_memory: bool, is_known: bool) -> Result<(), Errno> {
     let takes_writes = match is_known {
         true => device.takes_writes(),
         false => !device.read_only(),
@@ -434,12 +502,13 @@ fn check(device: &BlockDevice, is_known: bool) -> Result<(), Errno> {
     if !takes_writes {
         return Err(Errno::EPERM);
     }
-    device.disk.visit(
-        &mut |disk| match disk.loop_device().is_some() || disk.in_memory().is_some() {
+    device.disk.visit(&mut |disk| {
+        let is_other = disk.in_memory().is_some() && !is_memory;
+        match disk.loop_device().is_some() || is_other {
             true => Err(Errno::EINVAL),
             false => Ok(()),
-        },
-    )?;
+        }
+    })?;
     if u64::from(device.disk.logical()) > PAGE_SIZE as u64 {
         return Err(Errno::EINVAL);
     }
@@ -590,7 +659,7 @@ fn empty(area: &Area) -> Result<(), Errno> {
                 if let Some(frame) = frame {
                     uncache(frame);
                 }
-                gone[count] = Some(Gone { owner, frame });
+                gone[count] = Some(area.gone(slot, owner, frame));
                 count += 1;
             }
             from = match (busy, found) {
@@ -599,7 +668,7 @@ fn empty(area: &Area) -> Result<(), Errno> {
                 (None, _) => end,
             };
         }
-        gone.into_iter().flatten().for_each(Gone::finish);
+        Gone::finish_all(&mut gone);
         if let Some(slot) = busy {
             let idle = || (!area.slots.lock().get(slot).is_busy()).then_some(());
             IO.wait_until(idle);
@@ -708,13 +777,17 @@ fn read_all(area: &Area) -> Result<(), Errno> {
                 if failed.is_some() {
                     uncache(frame);
                 }
-                gone[at] = Some(Gone {
-                    owner,
-                    frame: failed.map(|_| frame),
-                });
+                let mut left = area.gone(slot, owner, failed.map(|_| frame));
+                if let Some(memory) = area.memory.as_ref().filter(|_| ok) {
+                    // Memory would have all pages twice before the first is back
+                    // in its address space.
+                    slots.is_only_in_frame(slot);
+                    left.kept = memory.forget(slot);
+                }
+                gone[at] = Some(left);
             }
         }
-        gone.into_iter().flatten().for_each(Gone::finish);
+        Gone::finish_all(&mut gone);
         IO.wake_all();
         if !ok {
             log!(Error, "Epitaph swap: {} failed a read", area.device.name);
