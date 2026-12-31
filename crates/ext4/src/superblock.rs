@@ -17,6 +17,7 @@ pub(crate) const CHECKSUM_AT: usize = 0x3FC;
 
 pub(crate) const COMPAT_HAS_JOURNAL: u32 = 0x4;
 pub(crate) const COMPAT_DIR_INDEX: u32 = 0x20;
+pub(crate) const COMPAT_RESIZE_INODE: u32 = 0x10;
 pub(crate) const COMPAT_SPARSE_SUPER2: u32 = 0x200;
 pub(crate) const COMPAT_STABLE_INODES: u32 = 0x800;
 
@@ -152,7 +153,7 @@ impl Defaults {
 }
 
 /// The superblock fields the reader uses, checked against each other.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Superblock {
     pub block_size: u32,
     /// `block_size == 1 << block_shift`.
@@ -175,6 +176,8 @@ pub(crate) struct Superblock {
     pub backup_bgs: Option<[u32; 2]>,
     pub sparse_super: bool,
     pub flex_bg: bool,
+    /// The groups whose tables lie together, 1 if none do.
+    pub groups_per_flex: u32,
     pub is_64bit: bool,
     pub huge_file: bool,
     pub filetype: bool,
@@ -350,6 +353,10 @@ impl Superblock {
                 .then(|| [le32(b, 0x24C), le32(b, 0x250)]),
             sparse_super: ro_compat & RO_COMPAT_SPARSE_SUPER != 0,
             flex_bg: incompat & INCOMPAT_FLEX_BG != 0,
+            groups_per_flex: match incompat & INCOMPAT_FLEX_BG {
+                0 => 1,
+                _ => 1u32.checked_shl(b[0x174].into()).unwrap_or(1),
+            },
             is_64bit,
             huge_file: ro_compat & RO_COMPAT_HUGE_FILE != 0,
             filetype: incompat & INCOMPAT_FILETYPE != 0,

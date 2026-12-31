@@ -149,7 +149,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Brings group `group`'s descriptor into the transaction and checks the
     /// counts of `g`, so that [`Filesystem::put_group`] with it cannot fail
     /// once the group's bitmaps have changed.
-    fn ready_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+    pub(super) fn ready_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
         g.check_counts(&self.sb)?;
         let (block, _) = self.sb.desc_location(group)?;
         self.block_mut(block).map(drop)
@@ -158,7 +158,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Writes `g`'s counts, flags and unused count into group `group`'s
     /// descriptor and its checksum, and marks the group's bitmaps for their
     /// checksums at commit.
-    fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
+    pub(super) fn put_group(&mut self, group: u32, g: &Group) -> Result<(), Error> {
         // Only counts and flags change. The table locations were checked
         // when the descriptor first came from disk.
         g.check_counts(&self.sb)?;
@@ -245,7 +245,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     pub(super) fn group_first_block(&self, group: u32) -> u64 {
-        self.sb.first_data_block as u64 + group as u64 * self.sb.blocks_per_group as u64
+        self.sb.first_block_of(group)
     }
 
     /// The blocks group `group` has: all but the last have

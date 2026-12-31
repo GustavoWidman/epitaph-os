@@ -47,6 +47,16 @@ impl Longest {
         Self(alloc::vec![u32::MAX; groups as usize])
     }
 
+    /// Makes sure of the memory for `groups` more.
+    pub(super) fn make_room(&mut self, groups: usize) -> Result<(), Error> {
+        self.0.try_reserve(groups).map_err(|_| Error::NoMemory)
+    }
+
+    /// Knows of `groups` groups, as many as there were or more.
+    pub(super) fn grow(&mut self, groups: u32) {
+        self.0.resize(groups as usize, u32::MAX);
+    }
+
     pub(super) fn forget(&mut self, group: u32) {
         self.0[group as usize] = u32::MAX;
     }

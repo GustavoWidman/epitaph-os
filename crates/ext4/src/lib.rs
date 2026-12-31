@@ -56,8 +56,8 @@ pub use inode::{Inode, Time, BLOCK_LEN, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use listing::Entry;
 pub use superblock::{DataMode, Defaults, OnError};
 pub use write::{
-    AllTold, Attr, Checkpoint, Commit, Fault, Faults, Named, NewNode, NoResume, NodeKind, Rename,
-    Renamed, Rest, Run, Told, Trim, Trimming, Unlinked, XattrSet,
+    AllTold, Attr, Backups, Checkpoint, Commit, Fault, Faults, Growth, Named, NewNode, NoResume,
+    NodeKind, Rename, Renamed, Rest, Run, Told, Trim, Trimming, Unlinked, XattrSet,
 };
 pub use xattr::Xattr;
 
@@ -178,6 +178,22 @@ pub trait BlockDevice: BlockSource {
     fn write_durable(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
         self.write(blocks)?;
         self.flush()
+    }
+
+    /// Fills the byte ranges of `runs`, each a start and a length, with zeros
+    /// as `write` would. They are made of whole filesystem blocks and may be
+    /// far longer than a write.
+    fn zero(&self, runs: &[(u64, u64)]) -> Result<(), Error> {
+        const ZEROS: [u8; 4096] = [0; 4096];
+        for &(start, len) in runs {
+            let mut at = start;
+            while at < start + len {
+                let piece = (4096 - at % 4096).min(start + len - at);
+                self.write(&[(at, &ZEROS[..piece as usize])])?;
+                at += piece;
+            }
+        }
+        Ok(())
     }
 
     /// Tells the device that the byte ranges of `runs`, each a start and a

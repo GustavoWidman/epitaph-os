@@ -200,8 +200,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Whether the log has room for a transaction with `blocks` more, which
-    /// are of the map of one file.
-    pub(super) fn has_place_for_map(&self, blocks: usize) -> bool {
+    /// belong to one change.
+    pub(super) fn has_place_for(&self, blocks: usize) -> bool {
         let has_journal = self.running_sequence().is_some();
         !has_journal || self.pending_blocks() + blocks <= 7 * self.transaction_limit() / 2
     }
