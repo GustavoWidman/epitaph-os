@@ -1019,7 +1019,7 @@ The kernel asks `rpc.mountd` over a file, `channel`, with a line for each questi
 
 `/proc/net/rpc/nfsd` counts requests, bytes and operations for `nfsstat -s`, in the lines that Linux has. What Linux counts and this server does not have, such as versions 2 and 3, is 0 or left out.
 
-[Another kernel](boot.md#programs-that-go-on-under-the-next-kernel) is not started under programs that go on while the filesystem `nfsd` is mounted, whether the server runs or not.
+The server goes on under [another kernel](boot.md#programs-that-go-on-under-the-next-kernel). `rest.rs` has each thread stand still between two requests, wakes those that sleep, and waits for nobody if there is nothing to do. `State` in the `nfsd` crate then comes apart into what is known of each client, each session and each open file, and the next kernel puts one together from that. It checks before it makes anything that the numbers are its server's, that nothing is there twice, and that an open file belongs to a client that is there. The record holds the answers that sessions keep and, for one that is not kept, the hash by which a repeated request is told from another one with the same number. If the next kernel gives a client less than the one before, it takes what is there and only refuses more. The secret of those hashes goes on too, and so does the number in the names of states that tells one start of the server from another. `Locks` in the record has the locks of programs alone, and those of clients are with their open files, so that a machine without a server writes what a kernel can read that knows of none.
 
 ## PCI and virtio
 
