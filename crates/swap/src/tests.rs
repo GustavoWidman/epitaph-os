@@ -307,3 +307,23 @@ fn a_swap_file_needs_a_slot_beside_the_header() {
         assert_eq!(runs(8, extents), Err(Errno::EINVAL), "{extents:?}");
     }
 }
+
+#[test]
+fn balance_of_programs_and_files() {
+    let split = |value| {
+        let swappiness = Swappiness::new(value);
+        (
+            swappiness.before_files(1400),
+            swappiness.from_mapped_files(1200),
+        )
+    };
+    assert_eq!(split(0), (0, 1200));
+    assert_eq!(split(15), (0, 900));
+    assert_eq!(split(Swappiness::USUAL), (0, 0));
+    assert_eq!(split(100), (400, 0));
+    assert_eq!(split(Swappiness::MOST), (1400, 0));
+    assert_eq!(split(u32::MAX), split(Swappiness::MOST));
+    assert_eq!(Swappiness::new(200).before_files(u64::MAX), u64::MAX);
+    let spares = [0, 1, 200].map(|value| Swappiness::new(value).spares_programs());
+    assert_eq!(spares, [true, false, false]);
+}

@@ -11,6 +11,7 @@ use core::{
 };
 
 use ::cgroup::memory::Kind;
+use ::swap::Swappiness;
 use abi::Timespec;
 use cred::{Capability, NsKind, UserNs, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
@@ -1262,6 +1263,13 @@ static SYS_VM: Table = Table {
             Entry::Control(
                 || limit(&cgroup::memory::PANIC),
                 |text| set_within(&cgroup::memory::PANIC, 0..=2, text),
+            ),
+        ),
+        (
+            "swappiness",
+            Entry::Control(
+                || limit(&mm::swap::SWAPPINESS),
+                |text| set_policy(&mm::swap::SWAPPINESS, 0..=Swappiness::MOST, text),
             ),
         ),
     ],

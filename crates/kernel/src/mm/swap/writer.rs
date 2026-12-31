@@ -13,7 +13,7 @@ use core::{
 use ::swap::AREAS as MOST_AREAS;
 use order::store_first;
 
-use super::{area, drop_clean, frame_of, record::is_held, write_out, Pushed, TABLE};
+use super::{area, drop_clean, frame_of, record::is_held, swappiness, write_out, Pushed, TABLE};
 use crate::{
     arch::{CurrentArch, Platform},
     cgroup::memory::{self, Account, Choice, Looks},
@@ -95,12 +95,19 @@ impl Hand {
     /// Goes on until `pages` frames are free or it was at the end more than
     /// [`TURNS`] times, and returns how many it freed. Only pages of
     /// `choice` go, and with `users`, which are sorted, it passes every
-    /// other address space without a look.
-    fn go_on(&self, choice: &Choice, users: Option<&[Weak<Mm>]>, pages: u64) -> u64 {
+    /// other address space without a look. It ends after `scans` tables in any
+    /// case.
+    fn go_on(
+        &self,
+        choice: &Choice,
+        users: Option<&[Weak<Mm>]>,
+        pages: u64,
+        mut scans: u64,
+    ) -> u64 {
         let (mut place, mut from) = self.get();
         let mut out = Vec::new();
         let (mut freed, mut turns) = (0, 0);
-        while freed < pages && !caller_is_killed() && !is_held() {
+        while freed < pages && scans > 0 && !caller_is_killed() && !is_held() {
             // Held only for one scan: an address space that its program let
             // go of meanwhile goes with its slots in swap then, not when this
             // reclaim ends, after it waited for writes.
@@ -123,6 +130,7 @@ impl Hand {
                 (place, from) = (place + 1, 0);
                 continue;
             }
+            scans -= 1;
             let scanned = mm.with(|space| space.scan(&mut from, SCAN, choice, &mut out));
             drop(mm);
             if scanned.is_over {
@@ -288,11 +296,13 @@ fn make_room() -> bool {
         sched::reschedule_if_needed();
         let mut is_full = false;
         let take = |choice: &Choice| {
-            let files = memory::reclaim_files(choice, want);
-            is_full = files < want && !may_take(None);
-            match files < want && !is_full {
-                true => files + reclaim(choice, want - files),
-                false => files,
+            let idle = reclaim_idle(choice, swappiness().before_files(want));
+            let gone = idle + memory::reclaim_files(choice, want.saturating_sub(idle));
+            let is_enough = gone >= want || gone > 0 && swappiness().spares_programs();
+            is_full = !is_enough && !may_take(None);
+            match is_enough || is_full {
+                true => gone,
+                false => gone + reclaim(choice, want - gone),
             }
         };
         let gone = memory::above_low(take);
@@ -312,16 +322,39 @@ fn make_room() -> bool {
 /// and for another reclaim that runs, but only until the caller is killed, as
 /// it has no use for the memory then.
 pub fn reclaim(choice: &Choice, pages: u64) -> u64 {
-    take(choice, pages, false)
+    take(choice, pages, Extent::Room)
+}
+
+/// [`reclaim`] at a bounded cost, of pages that programs did not use since the
+/// clock last came by. It may find none though some could go.
+pub fn reclaim_idle(choice: &Choice, pages: u64) -> u64 {
+    match pages > 0 && may_take(choice.account()) {
+        true => take(choice, pages, Extent::Idle),
+        false => 0,
+    }
 }
 
 /// [`reclaim`] for the machine before a process ends: also into what is free
 /// of a swap that was full.
 pub fn reclaim_rest(choice: &Choice, pages: u64) -> u64 {
-    take(choice, pages, true)
+    take(choice, pages, Extent::Rest)
 }
 
-fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
+/// How far a reclaim goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// Over some tables for each page.
+    Idle,
+    /// Until nothing is left, unless swap is full.
+    Room,
+    /// Also into what is free of a swap that was full.
+    Rest,
+}
+
+fn take(choice: &Choice, pages: u64, extent: Extent) -> u64 {
+    /// The pages of addresses that a bounded reclaim looks at for each that it
+    /// wants.
+    const VISITS: u64 = 16;
     if !has_areas() {
         return 0;
     }
@@ -334,18 +367,23 @@ fn take(choice: &Choice, pages: u64, takes_rest: bool) -> u64 {
     if freed >= pages || is_held() {
         return freed;
     }
-    if account.is_none() && is_full() && !takes_rest {
+    let hand = account.map_or(&HAND, |account| &account.owner.hand);
+    if extent == Extent::Idle {
+        let left = pages - freed;
+        let scans = left.saturating_mul(VISITS).div_ceil(SCAN);
+        return freed + hand.go_on(choice, users.as_deref(), left, scans);
+    }
+    if account.is_none() && is_full() && extent != Extent::Rest {
         HOPELESS.store(freed == 0 && !choice.may_deepen(), Ordering::Relaxed);
         return freed;
     }
-    let hand = account.map_or(&HAND, |account| &account.owner.hand);
-    freed += hand.go_on(choice, users.as_deref(), pages - freed);
+    freed += hand.go_on(choice, users.as_deref(), pages - freed, u64::MAX);
     if caller_is_killed() {
         return freed;
     }
     if account.is_some() && freed == 0 && may_take(account) {
         // What processes that went to other groups left charged here.
-        freed = hand.go_on(choice, None, pages);
+        freed = hand.go_on(choice, None, pages, u64::MAX);
     }
     if account.is_none() {
         HOPELESS.store(freed == 0 && !choice.may_deepen(), Ordering::Relaxed);

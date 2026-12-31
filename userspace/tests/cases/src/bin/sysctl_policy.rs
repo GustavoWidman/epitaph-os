@@ -69,6 +69,7 @@ fn main() {
         &[16, min],
         &["7", "17"],
     );
+    setting("vm/swappiness", 0o644, 60, &[0, 100, 200], &["201", "-1"]);
     setting(
         "kernel/perf_event_paranoid",
         0o644,

@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod balance;
 mod entry;
 mod header;
 mod runs;
@@ -14,6 +15,7 @@ mod slots;
 #[cfg(test)]
 mod tests;
 
+pub use balance::Swappiness;
 pub use entry::{Entry, AREAS, SLOTS};
 pub use header::{Header, MAX_BAD_PAGES, PAGE};
 pub use runs::Runs;

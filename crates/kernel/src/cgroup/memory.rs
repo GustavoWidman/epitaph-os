@@ -1849,14 +1849,24 @@ fn take_back(choice: &Choice, short: Short, pages: u64, busy: bool, kept: u64) -
         swap::wake_writer();
         return Some(Room::Soon);
     }
-    let gone = reclaim(choice, short, want, spared, busy, swap_first);
+    let swappiness = swap::swappiness();
+    let idle = match busy {
+        true => 0,
+        false => swap::reclaim_idle(choice, swappiness.before_files(want)),
+    };
+    let left = want.saturating_sub(idle);
+    let mut gone = idle + reclaim(choice, short, left, spared, busy, swap_first);
+    if gone == 0 && swap_first && swappiness.spares_programs() && short.files() > spared {
+        gone = caches::drop_idle(choice, usize::try_from(want).unwrap_or(usize::MAX)) as u64;
+    }
     if is_machine && gone >= want {
         found_enough();
     }
     // With swap, a few pages are no reason to look for a few more: what is
     // missing comes from the programs, or it shows that nothing is left.
     let has_swap = short.is_for_need();
-    let is_enough = || !has_swap || !swaps && short.excess(pages) == 0;
+    let is_enough =
+        || !has_swap || !swaps && short.excess(pages) == 0 || swappiness.spares_programs() && !busy;
     if gone >= want || gone > 0 && is_enough() {
         return Some(Room::Made);
     }
@@ -2007,9 +2017,9 @@ fn count_in(group: Id, event: Event) {
 /// so do those that are mapped and those that a disk must have first. `busy`
 /// leaves out the latter, and for the machine the look at all of the cache.
 /// There a page that is mapped goes only if no program used it for a while;
-/// [`caches::drop_used`] takes the others. With `swap_first`, only those that
-/// nobody uses go. Of pages, only those that `choice` has go, which is one for
-/// `short`.
+/// [`caches::drop_used`] takes the others. With `swap_first`, only as many of
+/// those that are mapped go as `vm.swappiness` says. Of pages, only those that
+/// `choice` has go, which is one for `short`.
 fn reclaim(
     choice: &Choice,
     short: Short,
@@ -2022,8 +2032,13 @@ fn reclaim(
     let more = || !swap_first && short.files() > spared;
     let Some(account) = short.account() else {
         let mut taken = caches::drop_unused(choice, want);
-        if taken < want && more() {
-            taken += caches::drop_mapped(choice, want - taken);
+        let left = want.saturating_sub(taken);
+        let mapped = match swap_first {
+            true => swap::swappiness().from_mapped_files(left as u64) as usize,
+            false => left,
+        };
+        if mapped > 0 && short.files() > spared {
+            taken += caches::drop_mapped(choice, mapped);
         }
         // The rest takes long, so it waits until swap has no room.
         if taken > 0 || busy || !more() || swap::may_take(None) {
@@ -2068,11 +2083,15 @@ fn reclaim(
 /// Takes up to `pages` of files of `choice`, which is one for the machine,
 /// back, and returns how many went: what the swap writer frees first, for a
 /// bounded cost. Those that programs map only go while swap has no room, down
-/// to what the processes run.
+/// to what the processes run, or as `vm.swappiness` says.
 pub fn reclaim_files(choice: &Choice, pages: u64) -> u64 {
     let short = Short::Machine;
     let swap_first = swap_first(short);
-    reclaim(choice, short, pages, short.spared(), true, swap_first)
+    let gone = reclaim(choice, short, pages, short.spared(), true, swap_first);
+    if gone > 0 || !swap::swappiness().spares_programs() || short.files() <= short.spared() {
+        return gone;
+    }
+    caches::drop_idle(choice, usize::try_from(pages).unwrap_or(usize::MAX)) as u64
 }
 
 /// Takes `pages` back for `memory.reclaim`, of files and then to swap:

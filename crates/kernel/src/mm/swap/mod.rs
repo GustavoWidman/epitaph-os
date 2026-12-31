@@ -18,13 +18,13 @@ mod writer;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ::swap::{Entry, AREAS as MOST_AREAS};
+use ::swap::{Entry, Swappiness, AREAS as MOST_AREAS};
 
 pub use self::{
     area::{is_left_on, opened, reopens, swapoff, swapon, Area},
     writer::{
-        is_full, is_scarce, may_take, reclaim, reclaim_rest, wake_writer, was_full, was_scarce,
-        write, Hand,
+        is_full, is_scarce, may_take, reclaim, reclaim_idle, reclaim_rest, wake_writer, was_full,
+        was_scarce, write, Hand,
     },
 };
 use super::{
@@ -72,6 +72,13 @@ static IO: WaitQueue = WaitQueue::new();
 pub static CLUSTER: AtomicU32 = AtomicU32::new(3);
 /// The most `CLUSTER` gives.
 const MOST_CLUSTER: usize = 5;
+
+/// `/proc/sys/vm/swappiness`.
+pub static SWAPPINESS: AtomicU32 = AtomicU32::new(Swappiness::USUAL);
+
+pub fn swappiness() -> Swappiness {
+    Swappiness::new(SWAPPINESS.load(Ordering::Relaxed))
+}
 
 /// What `/proc/meminfo` and `/proc/vmstat` say of swap.
 #[derive(Clone, Copy, Debug, Default)]
