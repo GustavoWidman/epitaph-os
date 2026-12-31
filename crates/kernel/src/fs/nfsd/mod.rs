@@ -20,6 +20,7 @@ mod connection;
 pub mod control;
 mod files;
 mod identity;
+pub(super) mod list;
 mod losses;
 pub(super) mod nodes;
 mod patience;
@@ -80,6 +81,8 @@ struct Settings {
 pub struct Nfsd {
     caches: Caches,
     settings: Mutex<Settings>,
+    /// Held by who has a server start or end.
+    running: Mutex<()>,
     /// Those who wait for a server to be gone.
     ended: WaitQueue,
     /// The filesystem that it is run by.
@@ -163,6 +166,7 @@ impl Nfsd {
         Nfsd {
             caches: Caches::new(),
             settings: Mutex::new(Settings::new()),
+            running: Mutex::new(()),
             ended: WaitQueue::new(),
             control: Mutex::new(Weak::new()),
         }
@@ -177,6 +181,7 @@ impl Nfsd {
     fn run(self: &Arc<Self>, net: &NetNs, workers: usize) -> Result<()> {
         let most = (mm::stats().total_bytes / WORKER).clamp(LEAST_WORKERS, MOST_WORKERS);
         let workers = workers.min(most as usize);
+        let _running = self.running.lock();
         let server = loop {
             if let Some(server) = self.server() {
                 if workers > 0 && !server.is_over() {

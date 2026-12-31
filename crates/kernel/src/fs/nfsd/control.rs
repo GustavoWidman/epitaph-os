@@ -281,18 +281,26 @@ impl Content for Seconds {
 }
 
 /// Whether the time is over in which clients say what they had before the
-/// server started. There is none, as nobody has anything that another client
-/// could take.
+/// server started. It is once somebody writes so.
 struct EndGrace(Arc<Nfsd>);
 
 impl Content for EndGrace {
     fn text(&self) -> Result<Vec<u8>> {
-        line(if self.0.server().is_some() { 'Y' } else { 'N' })
+        let has_ended = |server: Arc<Server>| {
+            let checked = server.with_state(|state| state.check_grace());
+            checked.is_ok()
+        };
+        let has_ended = self.0.server().is_some_and(has_ended);
+        line(if has_ended { 'Y' } else { 'N' })
     }
 
     fn take(&self, text: &[u8]) -> Result<()> {
         match (text, self.0.server()) {
-            (b"Y" | b"y" | b"1", Some(_)) => Ok(()),
+            (b"Y" | b"y" | b"1", Some(server)) => {
+                server.with_state(State::end_grace);
+                server.update_list();
+                Ok(())
+            }
             (b"Y" | b"y" | b"1", None) => Err(Errno::EBUSY),
             _ => Err(Errno::EINVAL),
         }

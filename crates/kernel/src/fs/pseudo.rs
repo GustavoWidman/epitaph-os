@@ -13,7 +13,12 @@ use vfs::{
     SetAttr,
 };
 
-use super::{attributes::Attributes, next_dev, nfsd::nodes::Directory, Kernel};
+use super::{
+    attributes::Attributes,
+    next_dev,
+    nfsd::{list, nodes::Directory},
+    Kernel,
+};
 use crate::lkdtm;
 
 #[derive(Default)]
@@ -57,8 +62,8 @@ fn pages(value: &str) -> Result<u64> {
 }
 
 /// The directories of rpc_pipefs that `rpc.idmapd` and `nfsdcld` watch for the
-/// pipe that each talks to the kernel through. They end without them. The
-/// kernel makes neither pipe, so both rest.
+/// pipe that each talks to the kernel through. They end without them. There is
+/// never one for the first, so that rests.
 const WATCHED: [&[u8]; 2] = [b"nfs", b"nfsd"];
 
 /// Whether a filesystem of `kind` has options.
@@ -219,8 +224,10 @@ impl Inode for Root {
             crate::kcov::NAME => Ok(self.debugs()?.coverage.clone()),
             _ => {
                 let place = self.watched.iter().position(|watched| *watched == name);
-                let ino = 2 + place.ok_or(Errno::ENOENT)? as u64;
-                Ok(Arc::new(Directory::new(ino, || Ok(Vec::new()))))
+                match place.ok_or(Errno::ENOENT)? {
+                    0 => Ok(Arc::new(Directory::new(2, || Ok(Vec::new())))),
+                    _ => Ok(list::directory()),
+                }
             }
         }
     }
