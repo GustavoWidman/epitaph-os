@@ -41,7 +41,7 @@ use crate::{
     cgroup::memory::{self, Choice, Reclaimer},
     dev, device,
     dma::Shared,
-    fs::{self, caches, ext4 as ext4fs, served},
+    fs::{self, caches, clock::MAX_NAMES, ext4 as ext4fs, served},
     log,
     mm::{self, frame, PhysAddr},
     pci::Function,
@@ -95,6 +95,7 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_inodes_that_could_go", ext4_inodes_that_could_go),
     ("names_give_inodes_back", names_give_inodes_back),
     ("names_of_directories_go", names_of_directories_go),
+    ("names_go_one_by_one", names_go_one_by_one),
     ("inodes_go_after_nothing_did", inodes_go_after_nothing_did),
     ("a_first_look_is_short", a_first_look_is_short),
     ("inodes_go_before_programs", inodes_go_before_programs),
@@ -2349,6 +2350,30 @@ fn names_of_directories_go() -> TestResult {
         check(ext4fs::names_kept() == 0, "names of a directory stay")?;
     }
     Ok(())
+}
+
+/// A directory that keeps as many names as it may lets one go for the next,
+/// and not all of them while somebody waits.
+pub(super) fn one_name_goes(root: &dyn Inode, kept: fn() -> usize) -> TestResult {
+    let ask = |number: usize| match root.lookup(format!("none-{number}").as_bytes()) {
+        Err(Errno::ENOENT) => Ok(()),
+        _ => Err("a name that is not there was found"),
+    };
+    (0..MAX_NAMES).try_for_each(ask)?;
+    let full = kept();
+    check(full >= MAX_NAMES, "a directory forgot names early")?;
+    for more in 1..=3 {
+        ask(MAX_NAMES + more)?;
+        check(
+            kept() == full,
+            "a full directory does not keep as many names",
+        )?;
+    }
+    Ok(())
+}
+
+fn names_go_one_by_one() -> TestResult {
+    one_name_goes(&*writable()?.root(), ext4fs::names_kept)
 }
 
 /// Memory of programs goes to swap when [`caches::drop_unused`] finds too

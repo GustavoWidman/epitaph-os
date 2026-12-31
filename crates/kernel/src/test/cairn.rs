@@ -20,7 +20,7 @@ use vfs::{
 use super::{
     check, rounds_of_race,
     sched::Join,
-    storage::{new_node, pattern, ram_device_with, short_of_memory},
+    storage::{new_node, one_name_goes, pattern, ram_device_with, short_of_memory},
     MostMemory, Test, TestResult,
 };
 use crate::{
@@ -52,6 +52,7 @@ pub(super) const TESTS: &[Test] = &[
     ("reclaimed_while_they_go", reclaimed_while_they_go),
     ("synced_beside_removals", synced_beside_removals),
     ("large_files_go", large_files_go),
+    ("names_go_one_by_one", names_go_one_by_one),
     ("ends_a_truncation", ends_a_truncation),
     ("synced_survives", synced_survives),
     ("found_in_the_log", found_in_the_log),
@@ -461,6 +462,11 @@ fn mount(sectors: Sectors) -> Result<(Arc<cairnfs::CairnFs>, Arc<Fragile>), &'st
     let fs =
         cairnfs::mount(device, b"ram".to_vec(), false).map_err(|_| "the volume did not mount")?;
     Ok((fs, disk))
+}
+
+/// See [`one_name_goes`].
+fn names_go_one_by_one() -> TestResult {
+    one_name_goes(&*writable()?.root(), cairnfs::names_kept)
 }
 
 /// An empty volume, which is mounted.

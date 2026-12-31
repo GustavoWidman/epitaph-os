@@ -103,7 +103,7 @@ use super::{
         dirty_for_disks, dirty_thresholds, make_room, may_be_dirty, ForMemory, Inodes, Share,
         DIRTY, DIRTY_PERIODS, WRITING,
     },
-    clock::{self, forget_names, Clock, Clocked, Forgettable, HasPages, Pieces, Table},
+    clock::{self, forget_names, Clock, Clocked, Forgettable, HasPages, Pieces, Table, MAX_NAMES},
     mounts::{self, Found, Mount, Mounts, OnDisk},
 };
 
@@ -2311,10 +2311,7 @@ pub(super) fn unknown() -> usize {
 /// How many names all directories keep that they were asked for.
 #[cfg(feature = "ktest")]
 pub fn names_kept() -> usize {
-    let of_one = |shared: &Arc<Shared>| -> usize {
-        let nodes: Vec<Arc<Node>> = shared.nodes.lock().values().cloned().collect();
-        nodes.iter().map(|node| node.names.lock().len()).sum()
-    };
+    let of_one = |shared: &Arc<Shared>| shared.table().names_kept(|node| &node.names);
     mounted().iter().map(of_one).sum()
 }
 
@@ -3468,10 +3465,6 @@ struct Node {
 /// What a directory was asked for; see [`Node::names`].
 type Names = clock::Names<u32>;
 
-/// The most names a directory keeps, so that a program that asks for ever
-/// more of them does not fill memory.
-const MAX_NAMES: usize = 1 << 16;
-
 impl HasPages for Node {
     fn pages(&self) -> &Pages {
         &self.pages
@@ -3616,7 +3609,7 @@ impl Node {
             faults: SpinLock::new(None),
             marks: Marks::default(),
             runs: AtomicBool::new(false),
-            names: SpinLock::new(BTreeMap::new()),
+            names: SpinLock::new(Names::new()),
             was_used: AtomicBool::new(false),
             known: Known::default(),
             tag: Tag::default(),
@@ -3641,15 +3634,7 @@ impl Node {
     fn name(&self, name: &[u8], ino: Option<u32>) {
         let _for_all = ForAll::begin();
         let mut names = self.names.lock();
-        if let Some(entry) = names.get_mut(name) {
-            *entry = ino;
-            return;
-        }
-        let gone = match names.len() >= MAX_NAMES {
-            true => core::mem::take(&mut *names),
-            false => Names::new(),
-        };
-        names.insert(name.to_vec(), ino);
+        let gone = names.insert(name, ino, MAX_NAMES);
         self.pages.note_filled();
         drop(names);
         drop(gone);

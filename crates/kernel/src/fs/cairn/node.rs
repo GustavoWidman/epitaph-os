@@ -2,7 +2,6 @@
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -23,7 +22,7 @@ use vfs::{
 };
 
 use super::{
-    super::clock::{self, forget_names},
+    super::clock::{self, forget_names, MAX_NAMES},
     disk::Disk,
     errno,
     file::{Promised, Unsaved, UNIT},
@@ -139,10 +138,6 @@ pub(super) struct Node {
 /// What a directory was asked for; see [`Node::names`].
 type Names = clock::Names<u64>;
 
-/// The most names a directory keeps, so that a program that asks for ever
-/// more of them does not fill memory.
-const MAX_NAMES: usize = 1 << 16;
-
 fn timespec(time: i64) -> Timespec {
     Timespec {
         tv_sec: time.div_euclid(SECOND),
@@ -251,7 +246,7 @@ impl Node {
             faults: SpinLock::new(None),
             marks: Marks::default(),
             runs: AtomicBool::new(false),
-            names: SpinLock::new(BTreeMap::new()),
+            names: SpinLock::new(Names::new()),
             was_used: AtomicBool::new(false),
             known: Known::default(),
             tag: Tag::default(),
@@ -423,15 +418,7 @@ impl Node {
     fn name(&self, name: &[u8], id: Option<u64>) {
         let _for_all = ForAll::begin();
         let mut names = self.names.lock();
-        if let Some(entry) = names.get_mut(name) {
-            *entry = id;
-            return;
-        }
-        let gone = match names.len() >= MAX_NAMES {
-            true => core::mem::take(&mut *names),
-            false => Names::new(),
-        };
-        names.insert(name.to_vec(), id);
+        let gone = names.insert(name, id, MAX_NAMES);
         self.pages.note_filled();
         drop(names);
         drop(gone);

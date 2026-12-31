@@ -1148,6 +1148,13 @@ pub(super) fn unknown() -> usize {
         .sum()
 }
 
+/// See [`super::ext4::names_kept`].
+#[cfg(feature = "ktest")]
+pub fn names_kept() -> usize {
+    let of_one = |shared: &Arc<Shared>| shared.table().names_kept(|node| &node.names);
+    mounted().iter().map(of_one).sum()
+}
+
 /// About how many bytes of the trees could go when memory is short.
 pub(super) fn reclaimable() -> usize {
     volume::reclaimable()
