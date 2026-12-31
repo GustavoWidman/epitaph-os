@@ -16,7 +16,9 @@ use nfsd::{
     address::Address,
     limits::{Limits, SESSIONS, SLOTS, UNCONFIRMED, UNCONFIRMED_BESIDE},
     request::{Introduction, NewSession, Protection},
-    state::{ClientKey, NewClient, OpenedSession, Peer, Random, Shape, Started, State, Ticket},
+    state::{
+        ClientKey, NewClient, OpenedSession, Peer, Random, Shape, Started, State, Ticket, EXPIRED,
+    },
     Outcome,
 };
 
@@ -302,7 +304,7 @@ fn a_silent_client_keeps_what_nobody_wants() {
         .unwrap();
     let late = NOW + 91 * SECOND;
     let (second, _) = client(state, late, &peer(2), "b").unwrap();
-    state.expire(late);
+    assert!(!state.expire(late));
     let has = |state: &Known, key| state.clients(late).any(|about| about.key == key);
     assert!(has(state, first) && !has(state, idle));
     // To read is no conflict.
@@ -320,6 +322,41 @@ fn a_silent_client_keeps_what_nobody_wants() {
         .open(later, second, b"three", &handle, 2, 0, Rc::new(3))
         .unwrap();
     assert!(!has(state, first));
+}
+
+/// Many whose leases end at once go a few at a time.
+#[test]
+fn silent_clients_go_in_parts() {
+    let state = &mut state(limits());
+    for at in 0..EXPIRED + 5 {
+        client(state, NOW, &peer(at as u8), &format!("client{at}")).unwrap();
+    }
+    let late = NOW + 91 * SECOND;
+    assert!(state.expire(late));
+    assert_eq!(state.clients(late).count(), 5);
+    assert!(!state.expire(late));
+    assert_eq!((state.clients(late).count(), state.used()), (0, 0));
+}
+
+/// The one that wants a file asks again while silent clients that have it go.
+#[test]
+fn silent_clients_in_the_way_go_in_parts() {
+    let state = &mut state(limits());
+    let handle = Handle::new(b"file").unwrap();
+    for at in 0..10_u8 {
+        let (key, _) = client(state, NOW, &peer(at), &format!("client{at}")).unwrap();
+        for owner in 0..100_u8 {
+            state
+                .open(NOW, key, &[owner], &handle, 1, 0, Rc::new(0))
+                .unwrap();
+        }
+    }
+    let late = NOW + 91 * SECOND;
+    let (key, _) = client(state, late, &peer(99), "late").unwrap();
+    let mut open = || state.open(late, key, b"one", &handle, 1, 1, Rc::new(0));
+    assert_eq!(open().err(), Some(Status::DELAY));
+    assert!(open().is_ok());
+    assert_eq!(state.clients(late).count(), 1);
 }
 
 #[test]
