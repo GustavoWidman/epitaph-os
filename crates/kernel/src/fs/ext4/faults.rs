@@ -6,7 +6,7 @@
 //! Whoever finds it may be a reclaim, or hold any lock of the filesystem. So
 //! that only leaves word, and the flusher does the rest.
 
-use alloc::sync::Arc;
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::{self, Display},
     mem,
@@ -15,14 +15,15 @@ use core::{
 };
 
 use abi::Errno;
-use ext4::{Error, Fault, Faults, Filesystem, OnError};
+use ext4::{AllTold, Error, Fault, Faults, Filesystem, OnError, Told};
 use klog::RateLimit;
 
-use super::{now, report, Node, Shared, Source, Without};
+use super::{mounted, now, report, Node, Shared, Source, Without};
 use crate::{
     log,
     sched::{self, TaskId, WaitQueue},
     sync::SpinLock,
+    sysfs::file::File,
     time,
 };
 
@@ -106,6 +107,10 @@ impl Found {
             has_watch: AtomicBool::new(false),
             is_over: AtomicBool::new(false),
         }
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_over.load(Ordering::Acquire)
     }
 
     /// Lets the thread go that waits to panic.
@@ -388,7 +393,7 @@ fn panic_for_damage(shared: &Shared) {
     let is_asked = || found.has_ended() && found.on_error() == OnError::Panic;
     found
         .flusher
-        .wait_until(|| (is_asked() || found.is_over.load(Ordering::Acquire)).then_some(()));
+        .wait_until(|| (is_asked() || found.is_over()).then_some(()));
     if !is_asked() {
         return;
     }
@@ -406,6 +411,54 @@ fn panic_for_damage(shared: &Shared) {
         shared.device.name
     );
 }
+
+/// A mounted filesystem, for its directory in `/sys/fs/ext4`.
+pub(crate) struct Watched(Arc<Shared>);
+
+impl Watched {
+    /// The one on the device `name`.
+    pub(crate) fn on(name: &str) -> Option<Self> {
+        let mut all = mounted().into_iter().rev();
+        all.find(|shared| shared.device.name == name && !shared.found.is_over())
+            .map(Self)
+    }
+
+    pub(crate) fn names() -> Vec<String> {
+        let all = mounted().into_iter();
+        all.filter(|shared| !shared.found.is_over())
+            .map(|shared| shared.device.name.clone())
+            .collect()
+    }
+
+    fn say<T: Display>(&self, what: impl Fn(&AllTold) -> T) -> vfs::Result<String> {
+        let fs = self.0.fs.read();
+        let faults = *self.0.found.faults.lock();
+        let told = fs.told(&faults).map_err(super::errno)?;
+        Ok(format!("{}\n", what(&told)))
+    }
+}
+
+fn name_of(told: &Told) -> String {
+    let name = told.what.split(|&byte| byte == 0).next();
+    String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
+}
+
+/// What the superblock tells of damage, under the names of Linux.
+pub(crate) const FILES: &[File<Watched>] = &[
+    File::text("errors_count", |of| of.say(|all| all.count)),
+    File::text("first_error_time", |of| of.say(|all| all.first.time)),
+    File::text("first_error_ino", |of| of.say(|all| all.first.ino)),
+    File::text("first_error_block", |of| of.say(|all| all.first.block)),
+    File::text("first_error_func", |of| of.say(|all| name_of(&all.first))),
+    File::text("first_error_line", |of| of.say(|all| all.first.line)),
+    File::text("first_error_errcode", |of| of.say(|all| all.first.code)),
+    File::text("last_error_time", |of| of.say(|all| all.last.time)),
+    File::text("last_error_ino", |of| of.say(|all| all.last.ino)),
+    File::text("last_error_block", |of| of.say(|all| all.last.block)),
+    File::text("last_error_func", |of| of.say(|all| name_of(&all.last))),
+    File::text("last_error_line", |of| of.say(|all| all.last.line)),
+    File::text("last_error_errcode", |of| of.say(|all| all.last.code)),
+];
 
 impl Node {
     /// [`Shared::report`] of what was done with this file.

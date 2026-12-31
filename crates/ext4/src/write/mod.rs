@@ -50,7 +50,7 @@ use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesyste
 use crate::{Time, Xattr};
 use bitmap::{Damaged, Runs};
 pub use commit::{Checkpoint, Commit};
-pub use faults::{Fault, Faults};
+pub use faults::{AllTold, Fault, Faults, Told};
 pub use rest::{NoResume, Rest, Unlinked};
 use search::Longest;
 use trim::Trims;
