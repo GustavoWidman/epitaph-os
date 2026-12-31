@@ -1,0 +1,532 @@
+//! What a client asks for (`COMPOUND4args`): a row of operations, read one at a
+//! time. How long the row is and what is in it is up to the client, so nothing
+//! is taken for true before it is there.
+
+use nfs::{
+    attr::{Attribute, Bitmap},
+    handle::{Handle, StateId},
+    ops::{share, Channel, Listing, Operation, SessionId, Turn, Verifier},
+    rpc::{AUTH_NONE, AUTH_SYS},
+    xdr::{Reader, View},
+    Error,
+};
+
+use crate::{limits, Outcome, Status};
+
+/// The newest minor version. The oldest is 1.
+pub const NEWEST_MINOR: u32 = 2;
+
+/// Bytes of the longest name of a file.
+pub const NAME_MAX: usize = 255;
+
+/// Operations that a version has are up to this one.
+const LAST_IN_1: u32 = 58;
+/// With the extended attributes of RFC 8276.
+const LAST_IN_2: u32 = 75;
+const FIRST: u32 = 3;
+
+/// The most of a credential that the server is to call back with.
+const MOST_CALLBACK_CREDENTIALS: usize = 8;
+const RPCSEC_GSS: u32 = 6;
+
+/// A request without what its operations are.
+#[derive(Clone, Debug)]
+pub struct Request<'a> {
+    /// The client's name for it, which goes back with the answer.
+    pub tag: View<'a>,
+    pub minor: u32,
+    /// How many operations it says it has.
+    pub count: u32,
+    operations: Reader<'a>,
+}
+
+impl<'a> Request<'a> {
+    /// An error if not even this much is there.
+    pub fn read(mut reader: Reader<'a>) -> Result<Request<'a>, Error> {
+        Ok(Request {
+            tag: reader.opaque(limits::TAG)?,
+            minor: reader.u32()?,
+            count: reader.u32()?,
+            operations: reader,
+        })
+    }
+
+    /// The next operation. It is illegal if there is none left, and an error if
+    /// what it needs is not there or makes no sense. After either there is no
+    /// way to go on.
+    pub fn operation(&mut self) -> (Operation, Outcome<Arguments<'a>>) {
+        let last = if self.minor < NEWEST_MINOR {
+            LAST_IN_1
+        } else {
+            LAST_IN_2
+        };
+        match self.operations.u32() {
+            Err(_) => (Operation::ILLEGAL, Err(Status::BADXDR)),
+            Ok(number) if (FIRST..=last).contains(&number) => {
+                let operation = Operation(number);
+                let arguments = Arguments::read(operation, &mut self.operations);
+                (operation, arguments)
+            }
+            Ok(_) => (Operation::ILLEGAL, Err(Status::OP_ILLEGAL)),
+        }
+    }
+
+    /// The bytes that no operation has taken.
+    pub fn left(&self) -> usize {
+        self.operations.left()
+    }
+
+    /// Tells it from others of the same client: the bytes of its operations up
+    /// to `most` of them.
+    pub fn start(&self, most: usize) -> View<'a> {
+        let mut reader = self.operations.clone();
+        let count = reader.left().min(most);
+        // There are as many.
+        reader.raw(count).unwrap_or(View::new(&[]))
+    }
+}
+
+/// The name of a file as it arrived.
+#[derive(Clone, Copy, Debug)]
+pub struct Name<'a>(View<'a>);
+
+impl<'a> Name<'a> {
+    /// Its bytes in one piece, which `place` is for.
+    pub fn copy_to<'b>(&self, place: &'b mut [u8; NAME_MAX]) -> &'b [u8] {
+        let Some(place) = place.get_mut(..self.0.len()) else {
+            return &[];
+        };
+        self.0.copy_to(place);
+        place
+    }
+
+    /// One that a file can have. Whether it is UTF-8 is not asked.
+    fn read(view: View<'a>) -> Outcome<Name<'a>> {
+        if view.is_empty() {
+            return Err(Status::INVAL);
+        }
+        if view.len() > NAME_MAX {
+            return Err(Status::NAMETOOLONG);
+        }
+        let name = Name(view);
+        let mut place = [0; NAME_MAX];
+        let bytes = name.copy_to(&mut place);
+        let is_bad =
+            matches!(bytes, b"." | b"..") || bytes.iter().any(|byte| matches!(byte, 0 | b'/'));
+        match is_bad {
+            true => Err(Status::BADNAME),
+            false => Ok(name),
+        }
+    }
+}
+
+/// How a client says who it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Introduction<'a> {
+    /// Another one after it restarted.
+    pub verifier: Verifier,
+    /// The same after it restarted.
+    pub name: View<'a>,
+    /// See [`exchange`](nfs::ops::exchange).
+    pub flags: u32,
+    /// Whether its state is to be protected by more than its number.
+    pub protection: Protection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    None,
+    /// By the credential of its machine.
+    Machine,
+    /// By a secret that both sides know.
+    Secret,
+}
+
+/// The session that a client wants.
+#[derive(Clone, Copy, Debug)]
+pub struct NewSession {
+    pub client: u64,
+    pub sequence: u32,
+    /// See [`session`](nfs::ops::session).
+    pub flags: u32,
+    pub fore: Channel,
+    pub back: Channel,
+    /// The program that calls back are for.
+    pub program: u32,
+}
+
+/// The directions that a connection is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Directions {
+    pub fore: bool,
+    pub back: bool,
+    /// Whether one of two is enough.
+    pub or_less: bool,
+}
+
+/// A file that is to be opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Opening<'a> {
+    /// See [`share`].
+    pub access: u32,
+    /// What others may not do.
+    pub deny: u32,
+    pub owner: View<'a>,
+    pub claim: Claim<'a>,
+}
+
+/// Which file is opened, and by what right.
+#[derive(Clone, Copy, Debug)]
+pub enum Claim<'a> {
+    /// The one with this name in the current directory.
+    Name(Name<'a>),
+    /// The current file.
+    Current,
+    /// The current file, which was open when the server restarted.
+    Previous,
+    /// By a delegation.
+    Delegation(StateId),
+}
+
+/// The states that a client asks about.
+#[derive(Clone, Debug)]
+pub struct States<'a> {
+    reader: Reader<'a>,
+    pub count: usize,
+}
+
+impl Iterator for States<'_> {
+    type Item = StateId;
+
+    fn next(&mut self) -> Option<StateId> {
+        StateId::read(&mut self.reader).ok()
+    }
+}
+
+/// An operation with its arguments.
+#[derive(Clone, Debug)]
+pub enum Arguments<'a> {
+    Access(u32),
+    Close(StateId),
+    GetAttributes(Bitmap),
+    GetHandle,
+    LookUp(Name<'a>),
+    LookUpParent,
+    /// Goes on if the file has these, or if it has not all of them.
+    Compare {
+        wants_same: bool,
+        attributes: Bitmap,
+        /// Has attributes that mean nothing here.
+        has_more: bool,
+        values: View<'a>,
+    },
+    Open(Opening<'a>),
+    PutHandle(Handle),
+    PutRoot,
+    Read {
+        state: StateId,
+        offset: u64,
+        count: u32,
+    },
+    List(Listing),
+    ReadLink,
+    Restore,
+    Save,
+    /// How to come to a file with this name.
+    Security(Name<'a>),
+    /// How to come to the current file, or to the directory that it is in.
+    SecurityHere {
+        of_parent: bool,
+    },
+    CallBackBy(u32),
+    BindConnection(SessionId, Directions),
+    Introduce(Introduction<'a>),
+    CreateSession(NewSession),
+    DestroySession(SessionId),
+    FreeState(StateId),
+    Sequence(Turn, bool),
+    TestStates(States<'a>),
+    DestroyClient(u64),
+    ReclaimComplete {
+        one_filesystem: bool,
+    },
+    /// One that ends here with this, whatever it says.
+    Refused(Status),
+}
+
+impl<'a> Arguments<'a> {
+    fn read(operation: Operation, reader: &mut Reader<'a>) -> Outcome<Arguments<'a>> {
+        match read(operation, reader) {
+            Ok(arguments) => arguments,
+            Err(Error::Garbled) => Err(Status::BADXDR),
+            Err(Error::NoMemory) => Err(Status::DELAY),
+        }
+    }
+}
+
+/// The outer error is one of the form, the inner one of the meaning.
+type Read<T> = Result<Outcome<T>, Error>;
+
+fn read<'a>(operation: Operation, reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
+    Ok(Ok(match operation {
+        Operation::ACCESS => Arguments::Access(reader.u32()?),
+        Operation::CLOSE => {
+            // A number that sessions have taken the place of.
+            reader.u32()?;
+            Arguments::Close(StateId::read(reader)?)
+        }
+        Operation::GETATTR => Arguments::GetAttributes(Bitmap::read(reader)?),
+        Operation::GETFH => Arguments::GetHandle,
+        Operation::LOOKUP => return read_name(reader).map(|name| name.map(Arguments::LookUp)),
+        Operation::LOOKUPP => Arguments::LookUpParent,
+        Operation::VERIFY => read_comparison(reader, true)?,
+        Operation::NVERIFY => read_comparison(reader, false)?,
+        Operation::OPEN => return read_opening(reader),
+        Operation::PUTFH => Arguments::PutHandle(Handle::read(reader)?),
+        // There is no public file but the root.
+        Operation::PUTPUBFH | Operation::PUTROOTFH => Arguments::PutRoot,
+        Operation::READ => Arguments::Read {
+            state: StateId::read(reader)?,
+            offset: reader.u64()?,
+            count: reader.u32()?,
+        },
+        Operation::READDIR => Arguments::List(Listing {
+            cookie: reader.u64()?,
+            verifier: reader.fixed()?,
+            names: reader.u32()?,
+            most: reader.u32()?,
+            attributes: Bitmap::read(reader)?,
+        }),
+        Operation::READLINK => Arguments::ReadLink,
+        Operation::RESTOREFH => Arguments::Restore,
+        Operation::SAVEFH => Arguments::Save,
+        Operation::SECINFO => return read_name(reader).map(|name| name.map(Arguments::Security)),
+        Operation::SECINFO_NO_NAME => match reader.u32()? {
+            0 => Arguments::SecurityHere { of_parent: false },
+            1 => Arguments::SecurityHere { of_parent: true },
+            _ => return Err(Error::Garbled),
+        },
+        Operation::BACKCHANNEL_CTL => {
+            let program = reader.u32()?;
+            return Ok(read_callback_credentials(reader)?.map(|()| Arguments::CallBackBy(program)));
+        }
+        Operation::BIND_CONN_TO_SESSION => read_binding(reader)?,
+        Operation::EXCHANGE_ID => Arguments::Introduce(read_introduction(reader)?),
+        Operation::CREATE_SESSION => return read_new_session(reader),
+        Operation::DESTROY_SESSION => Arguments::DestroySession(reader.fixed()?),
+        Operation::FREE_STATEID => Arguments::FreeState(StateId::read(reader)?),
+        Operation::SEQUENCE => {
+            let turn = Turn {
+                session: reader.fixed()?,
+                sequence: reader.u32()?,
+                slot: reader.u32()?,
+                highest: reader.u32()?,
+            };
+            Arguments::Sequence(turn, reader.bool()?)
+        }
+        // Nobody has asked for a secret and got it.
+        Operation::SET_SSV => Arguments::Refused(Status::INVAL),
+        Operation::TEST_STATEID => {
+            const STATE: usize = 16;
+            let count = reader.count(STATE)?;
+            let bytes = count.checked_mul(STATE).ok_or(Error::Garbled)?;
+            Arguments::TestStates(States {
+                reader: reader.raw(bytes)?.into(),
+                count,
+            })
+        }
+        Operation::DESTROY_CLIENTID => Arguments::DestroyClient(reader.u64()?),
+        Operation::RECLAIM_COMPLETE => Arguments::ReclaimComplete {
+            one_filesystem: reader.bool()?,
+        },
+        // Nothing can be changed.
+        Operation::CREATE
+        | Operation::LINK
+        | Operation::REMOVE
+        | Operation::RENAME
+        | Operation::SETATTR
+        | Operation::WRITE => Arguments::Refused(Status::ROFS),
+        _ => Arguments::Refused(Status::NOTSUPP),
+    }))
+}
+
+fn read_name<'a>(reader: &mut Reader<'a>) -> Read<Name<'a>> {
+    let name = reader.opaque(usize::MAX)?;
+    Ok(Name::read(name))
+}
+
+fn read_comparison<'a>(reader: &mut Reader<'a>, wants_same: bool) -> Result<Arguments<'a>, Error> {
+    let (attributes, has_more) = Bitmap::read_all(reader)?;
+    Ok(Arguments::Compare {
+        wants_same,
+        attributes,
+        has_more,
+        values: reader.opaque(usize::MAX)?,
+    })
+}
+
+fn read_opening<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
+    // Again a number without a meaning.
+    reader.u32()?;
+    let (access, deny) = (reader.u32()?, reader.u32()?);
+    // The client's own number, which its session says already.
+    reader.u64()?;
+    let owner = reader.opaque(limits::NAME)?;
+    // What delegation the client would like, and when it would be told of one
+    // that comes later.
+    const WISHES: u32 = 0x3_ff00;
+    if access & !(share::BOTH | WISHES) != 0 || access & share::BOTH == 0 || deny > share::BOTH {
+        return Ok(Err(Status::INVAL));
+    }
+    match reader.u32()? {
+        0 => {}
+        1 => return Ok(Ok(Arguments::Refused(Status::ROFS))),
+        _ => return Err(Error::Garbled),
+    }
+    let claim = match reader.u32()? {
+        0 => match read_name(reader)? {
+            Ok(name) => Claim::Name(name),
+            Err(status) => return Ok(Err(status)),
+        },
+        1 => {
+            // The kind of the delegation that there was.
+            reader.u32()?;
+            Claim::Previous
+        }
+        2 => {
+            let state = StateId::read(reader)?;
+            if let Err(status) = read_name(reader)? {
+                return Ok(Err(status));
+            }
+            Claim::Delegation(state)
+        }
+        4 => Claim::Current,
+        5 => Claim::Delegation(StateId::read(reader)?),
+        // Delegations that a client had before it restarted itself.
+        3 | 6 => return Ok(Ok(Arguments::Refused(Status::NOTSUPP))),
+        _ => return Err(Error::Garbled),
+    };
+    Ok(Ok(Arguments::Open(Opening {
+        access,
+        deny,
+        owner,
+        claim,
+    })))
+}
+
+fn read_binding<'a>(reader: &mut Reader<'a>) -> Result<Arguments<'a>, Error> {
+    let session = reader.fixed()?;
+    let (fore, back, or_less) = match reader.u32()? {
+        1 => (true, false, false),
+        2 => (false, true, false),
+        3 | 7 => (true, true, true),
+        _ => return Err(Error::Garbled),
+    };
+    // Whether it would like RDMA, which it does not get.
+    reader.bool()?;
+    let directions = Directions {
+        fore,
+        back,
+        or_less,
+    };
+    Ok(Arguments::BindConnection(session, directions))
+}
+
+fn read_introduction<'a>(reader: &mut Reader<'a>) -> Result<Introduction<'a>, Error> {
+    let verifier = reader.fixed()?;
+    let name = reader.opaque(limits::NAME)?;
+    let flags = reader.u32()?;
+    let skip_operations = |reader: &mut Reader<'a>| {
+        Bitmap::read(reader)?;
+        Bitmap::read(reader).map(drop)
+    };
+    let protection = match reader.u32()? {
+        0 => Protection::None,
+        1 => {
+            skip_operations(reader)?;
+            Protection::Machine
+        }
+        2 => {
+            skip_operations(reader)?;
+            // The algorithms of a hash and of a cipher.
+            for _ in 0..2 {
+                for _ in 0..reader.count(4)? {
+                    reader.opaque(usize::MAX)?;
+                }
+            }
+            reader.u64()?;
+            Protection::Secret
+        }
+        _ => return Err(Error::Garbled),
+    };
+    // Which program the client is, and of when.
+    match reader.u32()? {
+        0 => {}
+        1 => {
+            reader.opaque(limits::NAME)?;
+            reader.opaque(limits::NAME)?;
+            reader.raw(12)?;
+        }
+        _ => return Err(Error::Garbled),
+    }
+    Ok(Introduction {
+        verifier,
+        name,
+        flags,
+        protection,
+    })
+}
+
+fn read_new_session<'a>(reader: &mut Reader<'a>) -> Read<Arguments<'a>> {
+    let mut new = NewSession {
+        client: reader.u64()?,
+        sequence: reader.u32()?,
+        flags: reader.u32()?,
+        fore: Channel::read(reader)?,
+        back: Channel::read(reader)?,
+        program: 0,
+    };
+    new.program = reader.u32()?;
+    Ok(read_callback_credentials(reader)?.map(|()| Arguments::CreateSession(new)))
+}
+
+/// Reads what the server is to call back with, one of which has to be
+/// something that it can do.
+fn read_callback_credentials(reader: &mut Reader<'_>) -> Read<()> {
+    let count = reader.count(4)?;
+    if count > MOST_CALLBACK_CREDENTIALS {
+        return Err(Error::Garbled);
+    }
+    let mut has_any = count == 0;
+    for _ in 0..count {
+        match reader.u32()? {
+            AUTH_NONE => has_any = true,
+            AUTH_SYS => {
+                nfs::rpc::Caller::read(reader)?;
+                has_any = true;
+            }
+            RPCSEC_GSS => {
+                reader.u32()?;
+                reader.opaque(usize::MAX)?;
+                reader.opaque(usize::MAX)?;
+            }
+            _ => return Err(Error::Garbled),
+        }
+    }
+    Ok(match has_any {
+        true => Ok(()),
+        false => Err(Status::ENCR_ALG_UNSUPP),
+    })
+}
+
+/// Whether these may be compared with those of a file.
+pub fn check_comparison(attributes: Bitmap, has_more: bool, supported: Bitmap) -> Outcome<()> {
+    let writes = Bitmap::of(&[Attribute::TIME_ACCESS_SET, Attribute::TIME_MODIFY_SET]);
+    if attributes.has(Attribute::RDATTR_ERROR) || !attributes.and(writes).is_empty() {
+        return Err(Status::INVAL);
+    }
+    match has_more || !attributes.without(supported).is_empty() {
+        true => Err(Status::ATTRNOTSUPP),
+        false => Ok(()),
+    }
+}
