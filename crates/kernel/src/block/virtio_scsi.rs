@@ -696,23 +696,18 @@ impl Watched for Host {
     fn check(&self, expired: &dyn Fn(u32) -> bool) -> bool {
         let mut late = false;
         for (index, queue) in self.queues().iter().enumerate() {
-            let is_late = {
+            let indices = {
                 let mut queue = queue.lock();
                 queue.held = false;
                 self.start(&mut queue);
-                queue.has(expired)
+                queue.queue.ring.indices()
             };
-            if is_late {
-                // It may have ended with its interrupt lost.
-                self.interrupt(index);
-                match queue.lock().has(expired) {
-                    true => late = true,
-                    false => log!(
-                        Warning,
-                        "Epitaph virtio-scsi: a command ended without an interrupt"
-                    ),
-                }
-            }
+            late |= watchdog::finds_expired(
+                &format_args!("virtio-scsi queue {index} ({indices})"),
+                expired,
+                &|sent| queue.lock().has(sent),
+                &|| self.interrupt(index),
+            );
         }
         if late {
             log!(
