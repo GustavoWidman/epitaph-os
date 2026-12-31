@@ -1319,6 +1319,20 @@ impl TcpSocket {
     }
 
     pub fn accept(&self, nonblocking: bool) -> Result<Arc<TcpSocket>, Errno> {
+        let child = self.next_accepted(nonblocking)?;
+        self.set_owner(&child, Owner::current(), super::supplementary_groups());
+        Ok(child)
+    }
+
+    /// Accepts a connection for the kernel, whose sockets belong to nobody,
+    /// if there is one.
+    pub fn accept_for_kernel(&self) -> Result<Arc<TcpSocket>, Errno> {
+        let child = self.next_accepted(true)?;
+        self.set_owner(&child, Owner::default(), None);
+        Ok(child)
+    }
+
+    fn next_accepted(&self, nonblocking: bool) -> Result<Arc<TcpSocket>, Errno> {
         let take = || -> Option<Result<Arc<TcpSocket>, Errno>> {
             let mut state = self.state.lock();
             let Phase::Listening(listen) = &mut state.phase else {
@@ -1326,24 +1340,25 @@ impl TcpSocket {
             };
             listen.pop().map(Ok)
         };
-        let child = match take() {
-            Some(result) => result?,
-            None if nonblocking => return Err(Errno::EAGAIN),
+        match take() {
+            Some(result) => result,
+            None if nonblocking => Err(Errno::EAGAIN),
             None => {
                 let deadline = self.timeout(false);
                 self.head
                     .wait(READABLE, deadline, Restart::unless_timed(deadline), take)?
-                    .ok_or(Errno::EAGAIN)??
+                    .ok_or(Errno::EAGAIN)?
             }
-        };
-        {
-            let mut state = child.state.lock();
-            state.options.common.owner = Owner::current();
-            state.groups = super::supplementary_groups();
-            state.released = false;
-            state.hold = Some(self.net.hold());
         }
-        Ok(child)
+    }
+
+    /// Gives `child`, which this one accepted, to its owner.
+    fn set_owner(&self, child: &TcpSocket, owner: Owner, groups: Option<Arc<[u32]>>) {
+        let mut state = child.state.lock();
+        state.options.common.owner = owner;
+        state.groups = groups;
+        state.released = false;
+        state.hold = Some(self.net.hold());
     }
 
     fn timeout(&self, send: bool) -> Option<crate::time::Instant> {
