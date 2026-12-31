@@ -5,9 +5,15 @@ use crate::{cpuid::Allowed, Refused};
 
 pub const CR0_PE: u64 = 1 << 0;
 pub const CR0_WP: u64 = 1 << 16;
+/// Always on.
+pub const CR0_ET: u64 = 1 << 4;
 const CR0_NW: u64 = 1 << 29;
 const CR0_CD: u64 = 1 << 30;
 pub const CR0_PG: u64 = 1 << 31;
+
+/// Those that there are. A write to another one does nothing.
+const CR0_BITS: u64 =
+    CR0_PE | 0b1110 | CR0_ET | 1 << 5 | CR0_WP | 1 << 18 | CR0_NW | CR0_CD | CR0_PG;
 
 pub const CR4_PSE: u64 = 1 << 4;
 pub const CR4_PAE: u64 = 1 << 5;
@@ -70,6 +76,26 @@ impl Control {
             || is_long && (!has(cr4, CR4_PAE) || cr3 >> allowed.address_bits != 0)
             || !is_long && (is_long_code || has(cr4, CR4_PCIDE));
         refuse_if(is_wrong)
+    }
+
+    /// What the guest has once it writes `value` to `CR0`, from code of 64
+    /// bits if `is_long_code`.
+    pub fn write_cr0(&self, value: u64, is_long_code: bool) -> Result<Control, Refused> {
+        let has = |bits: u64| value & bits == bits;
+        let turns_paging = (value ^ self.cr0) & CR0_PG != 0;
+        let is_long = has(CR0_PG) && self.efer & EFER_LME != 0;
+        let is_wrong = value >> 32 != 0
+            || has(CR0_NW) && !has(CR0_CD)
+            || has(CR0_PG) && !has(CR0_PE)
+            || turns_paging && is_long_code
+            || turns_paging && is_long && self.cr4 & CR4_PAE == 0
+            || !has(CR0_PG) && self.cr4 & CR4_PCIDE != 0;
+        refuse_if(is_wrong)?;
+        Ok(Control {
+            cr0: value & CR0_BITS | CR0_ET,
+            efer: self.efer & !EFER_LMA | if is_long { EFER_LMA } else { 0 },
+            ..*self
+        })
     }
 
     /// What the guest gets in `CR4` when it writes `value`.
@@ -208,6 +234,33 @@ mod tests {
             (X87 | 1 << 9, false),
         ] {
             assert_eq!(check_xcr0(value, &ALLOWED).is_ok(), is_fine, "{value:b}");
+        }
+    }
+
+    #[test]
+    fn paging_turns_64_bits_on_and_off() {
+        const ON: u64 = CR0_PG | CR0_PE | CR0_ET;
+        let off = control(CR0_PE | CR0_ET, 0x1000, CR4_PAE, EFER_LME);
+        let on = control(ON, 0x1000, CR4_PAE, LONG);
+        assert_eq!(off.write_cr0(ON, false), Ok(on));
+        assert_eq!(on.write_cr0(CR0_PE, false), Ok(off));
+        // Without `LME` it is paging of 32 bits, and this bit takes no write.
+        let short = control(0, 0x1000, 0, 0);
+        let paged = control(ON, 0x1000, 0, 0);
+        assert_eq!(short.write_cr0(CR0_PG | CR0_PE | 1 << 8, false), Ok(paged));
+
+        let without_pae = control(CR0_PE, 0x1000, 0, EFER_LME);
+        let numbered = control(ON, 0x1000, CR4_PAE | CR4_PCIDE, LONG);
+        for (control, value, is_long_code) in [
+            (off, 1 << 32 | CR0_PE, false),
+            (off, CR0_NW, false),
+            (off, CR0_PG, false),
+            (without_pae, ON, false),
+            // The next instruction would have no address.
+            (on, CR0_PE, true),
+            (numbered, CR0_PE, false),
+        ] {
+            assert_eq!(control.write_cr0(value, is_long_code), Err(Refused));
         }
     }
 }
