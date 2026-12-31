@@ -57,6 +57,8 @@ pub fn datagram_queues() {
 
 /// Where a kernel that started through UEFI has the firmware's variables.
 const VARIABLES: &str = "/sys/firmware/efi/efivars";
+/// Where the last lines of a kernel that failed are.
+const CRASHES: &str = "/sys/fs/pstore";
 
 /// Mounts what the kernel offers, unless it is there already.
 pub fn mount_kernel_filesystems() -> Vec<String> {
@@ -107,6 +109,10 @@ pub fn mount_kernel_filesystems() -> Vec<String> {
     // The firmware may have no variables that a system can read.
     if Path::new(VARIABLES).is_dir() && !is_mount_point(VARIABLES) {
         let _ = sys::mount("efivarfs", VARIABLES, "efivarfs", safe, "");
+    }
+    // Linux has it only with a module, which may come later.
+    if Path::new(CRASHES).is_dir() && !is_mount_point(CRASHES) {
+        let _ = sys::mount("pstore", CRASHES, "pstore", safe, "");
     }
     problems
 }
