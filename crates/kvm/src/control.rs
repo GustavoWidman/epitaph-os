@@ -4,10 +4,12 @@
 use crate::{cpuid::Allowed, Refused};
 
 pub const CR0_PE: u64 = 1 << 0;
+pub const CR0_WP: u64 = 1 << 16;
 const CR0_NW: u64 = 1 << 29;
 const CR0_CD: u64 = 1 << 30;
 pub const CR0_PG: u64 = 1 << 31;
 
+pub const CR4_PSE: u64 = 1 << 4;
 pub const CR4_PAE: u64 = 1 << 5;
 pub const CR4_UMIP: u64 = 1 << 11;
 pub const CR4_FSGSBASE: u64 = 1 << 16;
