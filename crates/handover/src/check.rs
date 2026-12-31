@@ -9,11 +9,11 @@ use alloc::vec::Vec;
 use crate::{
     order::sort_by_key,
     parts::{
-        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskSettings, FatVolume,
-        File, GoesOn, Gone, Handlers, Host, Interest, Interests, Life, Mapping, Marks, News,
-        Object, Owner, Phase, Pipe, Place, PortShare, Process, ProcessTimer, Run, RunMarks, Runs,
-        Setting, Space, TcpConnection, TcpEnds, TcpLife, TcpSocket, TcpStage, Thread, TimerClock,
-        TimerTells, To, Worker,
+        Address, Clock, Contents, Countdown, Descriptors, DiskFilesystem, DiskInode, DiskInodes,
+        DiskKind, DiskSettings, FatVolume, File, GoesOn, Gone, Handlers, Host, Interest, Interests,
+        Life, Mapping, Marks, News, Object, Owner, Phase, Pipe, Place, PortShare, Process,
+        ProcessTimer, Run, RunMarks, Runs, Setting, Space, TcpConnection, TcpEnds, TcpLife,
+        TcpSocket, TcpStage, Thread, TimerClock, TimerTells, To, Worker,
     },
     record::place_of,
     section::Section,
@@ -62,6 +62,7 @@ mod wireguard;
 
 pub(crate) use disks::filesystem_of_file;
 pub use disks::inode_of_file;
+pub(crate) use mounts::filesystem_of;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many epolls may be around another.
@@ -325,6 +326,7 @@ impl Record {
                 None => Ok(()),
             }
         })?;
+        self.check_disk_inodes()?;
         tmpfs::check(self)?;
         mounts::check(self)?;
         swap::check_areas(self)?;
@@ -957,6 +959,28 @@ impl Record {
 }
 
 impl Record {
+    /// The next kernel finds each by its number, and looks at the bytes itself.
+    fn check_disk_inodes(&self) -> Result<(), Error> {
+        each(&self.disk_inodes, |own| {
+            let on = find(&self.disk_filesystems, |at| at.number, own.filesystem);
+            let on = on.ok_or("no such filesystem")?;
+            let is_ext4 = matches!(on.kind(&self.cairn_volumes), DiskKind::Ext4);
+            let is_long = |own: &DiskInode| (128..=1 << 16).contains(&own.bytes.0.len());
+            match is_ext4 && !own.inodes.is_empty() && own.inodes.iter().all(is_long) {
+                true => Ok(()),
+                false => Err("no inodes of ext4"),
+            }
+        })?;
+        let all = self.disk_inodes.iter().flat_map(|own| {
+            let inodes = own.inodes.iter();
+            inodes.map(|inode| (own.filesystem, inode.inode))
+        });
+        match all.is_sorted_by(|one, next| one < next) {
+            true => Ok(()),
+            false => Err(Why::Value("inodes out of order").of(DiskInodes::NAME)),
+        }
+    }
+
     /// Several filesystems may be on partitions of one disk.
     fn check_disks(&self) -> Result<(), Error> {
         each(&self.disk_filesystems, |filesystem| {

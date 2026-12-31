@@ -23,6 +23,7 @@ extern crate alloc;
 mod batches;
 pub mod bitmap;
 mod check;
+pub mod inodes;
 mod need;
 pub mod note;
 mod order;

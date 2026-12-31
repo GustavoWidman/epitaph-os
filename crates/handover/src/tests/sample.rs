@@ -1394,6 +1394,16 @@ fn disk_filesystem() -> DiskFilesystem {
     }
 }
 
+fn disk_inode(inode: u64, kind: u8) -> DiskInode {
+    let mut slot = [0; 128];
+    slot[1] = kind << 1;
+    slot[127] = inode as u8;
+    DiskInode {
+        inode,
+        bytes: bytes(&slot),
+    }
+}
+
 /// The filesystem, its inodes, names and attributes.
 type Files = (
     MemoryFilesystem,
@@ -3128,6 +3138,10 @@ fn machine_and_program() -> Record {
         disk_filesystems: vec![disk_filesystem()],
         cairn_volumes: Vec::new(),
         memory_filesystems: vec![filesystem],
+        disk_inodes: vec![DiskInodes {
+            filesystem: 1,
+            inodes: vec![disk_inode(2, 0o40), disk_inode(30, 0o100)],
+        }],
         memory_inodes,
         memory_names,
         memory_attributes,

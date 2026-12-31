@@ -47,6 +47,21 @@ fields! {
         pub len: u64,
     }
 
+    /// What an ext4 filesystem has in its inode table of files that somebody has
+    /// or watches, in the order of their numbers. The last kernel had them in
+    /// memory, and the next one reads none of them. There may be several sections
+    /// for one filesystem, one after the other.
+    pub struct DiskInodes {
+        pub filesystem: u32,
+        pub inodes: Vec<DiskInode>,
+    }
+
+    pub struct DiskInode {
+        pub inode: u64,
+        /// As long as every inode is there, with the checksum if they have one.
+        pub bytes: Bytes,
+    }
+
     /// What a driver finds and a mapped disk or a loop disk is on. The next
     /// kernel knows it by what it starts with, as it may have no filesystem that
     /// anybody could read.
