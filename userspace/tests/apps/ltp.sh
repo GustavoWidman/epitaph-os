@@ -19,6 +19,90 @@ if [ -f /etc/test-ltp ]; then
     set -- $(cat /etc/test-ltp)
     [ "$#" -gt 0 ] || fail "empty EPITAPH_LTP"
 fi
+if [ -f /etc/test-ltp-lists ]; then
+    # Their races look for minutes for the moment that shows a fault. A tenth
+    # of that is enough to see that the calls work.
+    export LTP_LISTS="$(cat /etc/test-ltp-lists)" LTP_LIMIT=45 LTP_RUNTIME_MUL=0.1
+    # Files on a disk, for direct transfers and for the space.
+    export TMPDIR=/ltp
+    # Scripts name it.
+    [ -e /bin/bash ] || ln -s "$(command -v bash)" /bin/bash
+    ltp-tests "$@" <<'SKIP'
+# Run for one or two minutes.
+gf15 gf16 gf17 gf18 gf20 gf21 gf22 gf23 gf24 gf25 gf26 gf29 gf30 iogen01
+rwtest01 rwtest02 rwtest03 rwtest04
+
+# Linux on x86_64.
+# Take longer than 45 seconds, some of them only on Linux or on a busy host.
+cve-2011-0999 cve-2014-0196 cve-2016-8655 cve-2017-15649 cve-2018-18559 dio28
+dio30 sched_stress starvation
+# Flaky on Linux: fsync returns EINVAL at times, when ext4 fails to convert an
+# extent.
+ftest05 ftest07
+# For another architecture.
+cve-2011-2496 cve-2017-7616
+# LTP could not verify the required kernel configuration.
+cve-2018-10124
+# Missing kernel module or device.
+cve-2017-1000380 cve-2018-1000204 cve-2018-7566 cve-2021-3609 cve-2026-46331
+# Missing TTY line discipline.
+cve-2017-2636 cve-2020-11494 cve-2020-14416
+# Missing network protocol or socket option.
+cve-2017-16939 cve-2018-5803 cve-2018-9568 cve-2021-22555 cve-2021-26708
+cve-2023-0461 cve-2023-1829 cve-2025-21756 cve-2026-43284 cve-2026-43494
+cve-2026-46300 cve-2026-46300-skb-segment cve-2026-64564
+# No cryptography for sockets.
+cve-2017-17805 cve-2017-17806 cve-2017-18075 cve-2018-19854 cve-2019-8912
+cve-2026-31431
+# Unprivileged BPF disabled.
+cve-2021-3444 cve-2021-4204 cve-2022-23222
+# The control groups are mounted without nsdelegate.
+cve-2021-4197_2
+# No performance counter.
+cve-2015-3290 cve-2020-25704
+# No XFS.
+cve-2026-64600
+# No binfmt_misc.
+binfmt_misc01 binfmt_misc02
+# Missing tools.
+cve-2016-4470 isofs quota_remount_test01 squashfs01
+# Not built, as it belongs to the real-time tests.
+sched_football
+# A write to a read-only mapping through /proc/self/mem returns EIO.
+cve-2017-1000405
+# lio_listio gives other results than growfiles expects.
+gf10 gf11
+
+# Epitaph on x86_64.
+# No ksm.
+cve-2011-2183
+# LTP reads the kernel configuration.
+cve-2015-7550
+# No /proc/self/attr/fscreate.
+cve-2017-2618
+# The log does not have the address that it looks for.
+cve-2017-5754
+# MCAST_JOIN_GROUP on a TCP socket returns EPROTO.
+cve-2017-8890
+# With nothing free below the stack, mmap finds no place above it.
+cve-2017-1000364
+# userfaultfd returns ENOSYS.
+cve-2022-2590
+# No kprobes.
+cve-2023-52879
+# PR_SET_MM_MAP returns EINVAL.
+cve-2026-43499
+# IPV6_RTHDR returns ENOPROTOOPT.
+cve-2026-53362
+# Unix sockets have no urgent data.
+cve-2025-38236
+# No kernel.sched_rt_period_us.
+proc_sched_rt01
+# No autogroups.
+autogroup01
+SKIP
+    exit
+fi
 ltp-tests "$@" <<'SKIP'
 # Standalone CVE reproducers.
 dirtyc0w dirtyc0w_shmem dirtypipe

@@ -392,6 +392,7 @@ impl Image {
             Self::Hello => Duration::from_secs(660),
             Self::Xfstests => XFSTESTS_DEADLINE + Duration::from_secs(60),
             Self::Containers => CONTAINERS_DEADLINE + Duration::from_secs(90),
+            Self::Apps if asks_for_lists() => LTP_LISTS_DEADLINE + Duration::from_secs(60),
             Self::Apps
             | Self::Server
             | Self::ServerEpitaph
@@ -426,6 +427,7 @@ impl Image {
             Self::Hello => Duration::from_secs(600),
             Self::Xfstests => XFSTESTS_DEADLINE,
             Self::Containers => CONTAINERS_DEADLINE,
+            Self::Apps if asks_for_lists() => LTP_LISTS_DEADLINE,
             Self::Apps | Self::Server | Self::ServerEpitaph | Self::Mail | Self::MailEpitaph => {
                 Duration::from_secs(60)
             }
@@ -678,11 +680,13 @@ impl Image {
                 etc.push(("test-run",run));
                 etc
             }
-            Self::Apps => std::env::var("EPITAPH_LTP")
-                .ok()
-                .map(|names| ("test-ltp", names))
-                .into_iter()
-                .collect(),
+            Self::Apps => [
+                ("test-ltp", "EPITAPH_LTP"),
+                ("test-ltp-lists", LTP_LISTS),
+            ]
+            .into_iter()
+            .filter_map(|(file, name)| Some((file, std::env::var(name).ok()?)))
+            .collect(),
             Self::Xfstests => [
                 ("test-xfstests", "EPITAPH_XFSTESTS"),
                 ("test-xfstests-mkfs", "EPITAPH_XFSTESTS_MKFS"),
@@ -1102,6 +1106,15 @@ pub(crate) const SWAP_FAILED_READS: std::ops::Range<u64> = 257..513;
 const XFSTESTS_DEADLINE: Duration = Duration::from_secs(1080);
 /// How long the one of the containers boot may take.
 const CONTAINERS_DEADLINE: Duration = Duration::from_secs(300);
+/// The variable with the lists of LTP to run instead of the usual ones.
+const LTP_LISTS: &str = "EPITAPH_LTP_LISTS";
+/// How long `apps::ltp` may take with them.
+const LTP_LISTS_DEADLINE: Duration = Duration::from_secs(420);
+
+fn asks_for_lists() -> bool {
+    std::env::var_os(LTP_LISTS).is_some()
+}
+
 /// The blank disks of the xfstests boot, in the order it finds them after its
 /// root's, and their sizes in GiB: `TEST_DEV`, which keeps its filesystem from
 /// one test to the next, `SCRATCH_DEV`, which each test makes anew, and

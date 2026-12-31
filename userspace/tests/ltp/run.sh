@@ -1,20 +1,33 @@
 #!/bin/sh
 # ltp-tests [name ...] reads exceptions on stdin. Only the release lists
-# supply commands and arguments.
+# supply commands and arguments. LTP_LISTS names other lists than the usual
+# ones, and LTP_LIMIT is how many seconds a case may take.
 set -eu
 set -f
 if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
+    line=$2
     set -- $2
     name=$1
     shift
+    # The list of vulnerabilities names a case by the number of one.
+    case $name in
+    cve-*) case=$1 ;;
+    *) case=$name ;;
+    esac
+    # Some lines are for a shell.
+    case $line in
+    *\$* | *\;*) set -- bash -c "${line#"$name"}" ;;
+    esac
     # A free loop number is a hint. Serialize device users before the
     # timeout starts so two tests cannot pick the same number.
-    case $name in
+    case $case in
     # Lease breaks need a filesystem other than tmpfs. The apps root
     # already has ext4, so these tests need no loop device.
     fcntl33|fcntl33_64)
         export TMPDIR=/ltp
         ;;
+    acl_file_ops01|acl_inherit01|acl_link01|acl_mask01|acl_other01|\
+    acl_user_obj01|fs_fill|inode01|\
     cachestat01|cachestat04|chdir01|chmod09|close_range01|copy_file_range01|\
     copy_file_range02|creat09|execveat03|fallocate01|fallocate04|fallocate05|\
     fallocate06|fanotify01|fanotify03|fanotify05|fanotify06|fanotify09|\
@@ -55,11 +68,11 @@ if [ "${1-}" = --one ] && [ -n "${LTPROOT-}" ]; then
     status=0
     # The namespace's init takes the entire test with it, even children
     # that have made their own process group.
-    limit=4
+    limit=${LTP_LIMIT:-4}
     case $name in
     # It forks for each of its 5000 locks, which takes more than 4 seconds on
     # Linux while other cases run.
-    fcntl14|fcntl14_64) limit=10 ;;
+    fcntl14|fcntl14_64) [ "$limit" -ge 10 ] || limit=10 ;;
     esac
     timeout -s KILL $limit unshare --pid --fork --kill-child --mount-proc --ipc --uts \
         sh -ec 'mount -t tmpfs -o mode=1777 none /dev/shm; "$@" & wait $!' sh "$@" \
@@ -106,6 +119,10 @@ LTPROOT=$(dirname "$(dirname "$(readlink -f "$0")")")
 # Without a configuration to read, what a test needs shows when it runs.
 [ -e /proc/config.gz ] || export KCONFIG_SKIP_CHECK=1
 export LTPROOT PATH="$LTPROOT/testcases/bin:$PATH" LTP_COLORIZE_OUTPUT=0
+files=
+for file in ${LTP_LISTS:-syscalls pty watchqueue fcntl-locktests}; do
+    files="$files $LTPROOT/runtest/$file"
+done
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
 awk -v names="$*" '
@@ -114,7 +131,6 @@ awk -v names="$*" '
     FILENAME=="-" { for (i=1; i<=NF; i++) skip[$i]=1; next }
     (n ? ($1 in wanted) : !($1 in skip)) { print; delete wanted[$1] }
     END { for (name in wanted) { print "unknown LTP test " name > "/dev/stderr"; bad=1 }; exit bad }
-' - "$LTPROOT"/runtest/syscalls "$LTPROOT"/runtest/pty \
-    "$LTPROOT"/runtest/watchqueue "$LTPROOT"/runtest/fcntl-locktests > "$list"
+' - $files > "$list"
 [ -s "$list" ]
 tr '\n' '\0' < "$list" | xargs -0 -P 4 -n 1 "$0" --one
