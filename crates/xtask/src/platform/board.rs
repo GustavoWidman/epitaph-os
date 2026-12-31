@@ -1,10 +1,11 @@
 //! The boards of QEMU's that a test can ask for instead of the usual one of
-//! its architecture. A console script names one for `aarch64`.
+//! its architecture. A console script names one.
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use super::Target;
 use crate::utils::{make_writable, path_as_str, required_env, run_command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub(crate) enum Board {
     /// `sbsa-ref`, which has its devices where no other board has them, and
     /// whose firmware makes its tables.
     SbsaRef,
+    /// `q35` with a CPU of AMD's that runs guests, which not every host has.
+    Guests,
     /// `q35` with all memory but 512 MiB above 4 GiB, where the usual one has
     /// none if it has less than 2.75 GiB.
     HighMemory,
@@ -30,6 +33,7 @@ impl Board {
             "virt-unknown" => Self::Unknown,
             "virt-screen" => Self::Screen,
             "sbsa-ref" => Self::SbsaRef,
+            "q35-guests" => Self::Guests,
             _ => return None,
         })
     }
@@ -41,13 +45,22 @@ impl Board {
             Self::Unknown => "virt,gic-version=3,x-oem-id=NOBODY",
             Self::Screen => "virt,gic-version=3",
             Self::SbsaRef => "sbsa-ref",
+            Self::Guests => "q35",
             Self::HighMemory => "q35,max-ram-below-4g=512M",
+        }
+    }
+
+    /// The machines that have the board.
+    pub(crate) fn target(self) -> Target {
+        match self {
+            Self::Guests | Self::HighMemory => Target::X86_64,
+            Self::Hypervisor | Self::Unknown | Self::Screen | Self::SbsaRef => Target::Aarch64,
         }
     }
 
     /// Whether only an emulated CPU has what it takes.
     pub(crate) fn is_emulated(self) -> bool {
-        matches!(self, Self::Hypervisor | Self::SbsaRef)
+        matches!(self, Self::Hypervisor | Self::SbsaRef | Self::Guests)
     }
 
     /// Its memory, as QEMU's `-m` takes it, if the usual is too little.

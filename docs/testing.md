@@ -1689,7 +1689,7 @@ expect ^hello-42$
 | `least <seconds>` | The next `expect` fails if its match comes more than a quarter of a second sooner than that, as xtask may have seen the line before it late |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
-| `machine <name>` | Another board of QEMU's than the usual one, on aarch64 alone and in a boot of its own: `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, `virt-screen`, which has a screen and no `console=` on the kernel's command line, or `sbsa-ref`, with the firmware that QEMU's own tests take. It needs `kernel epitaph` |
+| `machine <name>` | Another board of QEMU's than the usual one, only on the architecture that has it and in a boot of its own. On aarch64 that is `virt-el2`, whose firmware runs at EL2, `virt-unknown`, whose tables do not say that QEMU made them, `virt-screen`, which has a screen and no `console=` on the kernel's command line, or `sbsa-ref`, with the firmware that QEMU's own tests take. On x86_64 it is `q35-guests`, whose CPU is always emulated and can run virtual machines. It needs `kernel epitaph` |
 | `sendraw <text>` | Type the text alone |
 | `report` | Look into the machine as for a hung boot, and add the report to the console output; needs `kernel epitaph` |
 | `reset` | Last: wait for the machine to reset, before which it may print nothing more. With `options`, a `ktest` boot then needs no end of its suite |

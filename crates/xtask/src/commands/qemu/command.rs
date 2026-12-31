@@ -83,10 +83,11 @@ impl Machine<'_> {
 /// The emulated x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
 /// random pool at boot; without it, getrandom blocks for seconds after boot.
 /// Epitaph reads its clock with RDTSCP. SMEP and SMAP keep each kernel from
-/// running or touching user pages outside its user-access routines. The rest
-/// makes it x86-64-v3, which programs are built for.
+/// running or touching user pages outside its user-access routines. A guest of
+/// its own needs `npt`, besides the `svm` that the CPU has. The rest makes it
+/// x86-64-v3, which programs are built for.
 const X86_64_CPU: &str = concat!(
-    "qemu64,+rdrand,+rdtscp,+smep,+smap",
+    "qemu64,+rdrand,+rdtscp,+smep,+smap,+npt",
     ",+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+lahf-lm",
     ",+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+abm,+movbe,+xsave,+xsaveopt"
 );
