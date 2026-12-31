@@ -155,12 +155,14 @@ fn a_copy_is_private_until_it_is_whole() {
         let made = loop {
             match fs::metadata(root.join("copy")) {
                 Ok(made) => break made,
+                Err(_) if copy.is_finished() => panic!("no copy: {:?}", copy.join().unwrap()),
                 Err(_) => std::thread::sleep(Duration::from_millis(1)),
             }
         };
-        assert_eq!(made.mode() & 0o077, 0);
+        // It would wait for this even if a check failed.
         fs::write(&source, "secret").unwrap();
         assert_eq!(copy.join().unwrap(), [""; 0]);
+        assert_eq!(made.mode() & 0o077, 0);
     });
     let copy = root.join("copy");
     assert_eq!(fs::read_to_string(&copy).unwrap(), "secret");
