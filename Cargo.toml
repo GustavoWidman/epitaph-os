@@ -43,6 +43,7 @@ members = [
   "crates/mapper",
   "crates/net",
   "crates/nfs",
+  "crates/nfsd",
   "crates/nvme",
   "crates/order",
   "crates/overlay",
