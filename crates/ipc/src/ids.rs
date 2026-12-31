@@ -4,7 +4,7 @@
 //! that changes when places are used again, so the id of an object that is
 //! gone does not name the next one.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use abi::Errno;
 use cred::{Cred, UserNs};
@@ -26,6 +26,8 @@ pub struct Ids<T> {
     /// The user namespace whose administrators may use every object.
     owner: UserNs,
     entries: BTreeMap<u32, Entry<T>>,
+    /// The key of each object that has one, with its place.
+    keys: BTreeSet<(i32, u32)>,
     /// The place to try first for the next object.
     next: u32,
     /// The id that the next object is to have.
@@ -67,6 +69,7 @@ impl<T> Ids<T> {
         Ids {
             owner,
             entries: BTreeMap::new(),
+            keys: BTreeSet::new(),
             next: 0,
             requested: None,
             last: None,
@@ -117,13 +120,22 @@ impl<T> Ids<T> {
         if self.entries.contains_key(&index) {
             return Err(Errno::EEXIST);
         }
+        self.enter(index, sequence, perm, object);
+        Ok(())
+    }
+
+    /// Puts an object in the free place `index`, and returns its id.
+    fn enter(&mut self, index: u32, sequence: u32, perm: Perm, object: T) -> i32 {
+        if perm.key != IPC_PRIVATE {
+            self.keys.insert((perm.key, index));
+        }
         let entry = Entry {
             sequence,
             perm,
             object,
         };
         self.entries.insert(index, entry);
-        Ok(())
+        id_of(index, sequence)
     }
 
     pub fn owner(&self) -> &UserNs {
@@ -152,8 +164,9 @@ impl<T> Ids<T> {
         if key == IPC_PRIVATE {
             return Ok(None);
         }
-        let found = self.entries.iter().find(|(_, entry)| entry.perm.key == key);
-        let Some((&index, entry)) = found else {
+        let found = self.keys.range((key, 0)..=(key, u32::MAX)).next();
+        let found = found.and_then(|&(_, index)| Some((index, self.entries.get(&index)?)));
+        let Some((index, entry)) = found else {
             return match flags & IPC_CREAT {
                 0 => Err(Errno::ENOENT),
                 _ => Ok(None),
@@ -183,15 +196,7 @@ impl<T> Ids<T> {
             let index = (id & INDEX_MASK..=INDEX_MASK)
                 .find(|idx| !self.entries.contains_key(idx))
                 .ok_or(Errno::ENOSPC)?;
-            self.entries.insert(
-                index,
-                Entry {
-                    sequence,
-                    perm,
-                    object,
-                },
-            );
-            return Ok(id_of(index, sequence));
+            return Ok(self.enter(index, sequence, perm, object));
         }
         let end = (count as u32 * 3 / 2).clamp(CYCLE, 1 << INDEX_BITS);
         let start = if self.next < end { self.next } else { 0 };
@@ -203,13 +208,7 @@ impl<T> Ids<T> {
             self.sequence = (self.sequence + 1) % SEQUENCES;
         }
         self.last = Some(index);
-        let entry = Entry {
-            sequence: self.sequence,
-            perm,
-            object,
-        };
-        self.entries.insert(index, entry);
-        Ok(id_of(index, self.sequence))
+        Ok(self.enter(index, self.sequence, perm, object))
     }
 
     fn entry(&self, id: i32) -> Result<&Entry<T>> {
@@ -249,8 +248,19 @@ impl<T> Ids<T> {
         }
     }
 
-    pub fn remove(&mut self, id: i32) -> Result<T> {
+    /// Has no key lead to the object `id` any more, as if it was made without.
+    pub fn forget_key(&mut self, id: i32) -> Result<()> {
         self.entry(id)?;
+        let index = index_of(id)?;
+        if let Some(entry) = self.entries.get_mut(&index) {
+            self.keys.remove(&(entry.perm.key, index));
+            entry.perm.key = IPC_PRIVATE;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: i32) -> Result<T> {
+        self.forget_key(id)?;
         let entry = self.entries.remove(&index_of(id)?);
         Ok(entry.expect("it was there just now").object)
     }
@@ -365,6 +375,17 @@ mod tests {
         assert_eq!(find(&ids, 9, 0o600, &other), Err(Errno::EACCES));
         assert_eq!(find(&ids, 9, 0, &other), Ok(Some(id)));
         assert_eq!(ids.find(9, 0, &owner, |_| false), Err(Errno::EINVAL));
+
+        ids.forget_key(id).unwrap();
+        assert_eq!(ids.get(id).unwrap().0.key, IPC_PRIVATE);
+        assert_eq!(find(&ids, 9, 0, &owner), Err(Errno::ENOENT));
+        let id = add(&mut ids, 9, 5);
+        assert_eq!(find(&ids, 9, 0, &owner), Ok(Some(id)));
+        assert_eq!(find(&ids, 8, 0, &owner), Err(Errno::ENOENT));
+        ids.remove(id).unwrap();
+        assert_eq!(find(&ids, 9, 0, &owner), Err(Errno::ENOENT));
+        ids.put(id, Perm::new(9, &owner, 0o600), 5).unwrap();
+        assert_eq!(find(&ids, 9, 0, &owner), Ok(Some(id)));
     }
 
     #[test]
