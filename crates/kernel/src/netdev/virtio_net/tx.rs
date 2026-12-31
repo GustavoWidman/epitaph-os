@@ -84,7 +84,7 @@ impl Ring for Tx {
 
     fn interrupts(&mut self, enable: bool) -> bool {
         if enable {
-            self.queue.ring.enable_interrupts()
+            self.queue.ring.enable_late_interrupts()
         } else {
             self.queue.ring.disable_interrupts();
             false

@@ -45,7 +45,8 @@ pub trait Ring {
     fn kick(&mut self);
     /// Bytes completed since the last call.
     fn reclaim(&mut self) -> usize;
-    /// True if a completion raced with enabling interrupts.
+    /// Has the card interrupt once there is room for a good part of what waits,
+    /// or not at all. True if there was before it knew.
     fn interrupts(&mut self, enable: bool) -> bool;
 }
 
