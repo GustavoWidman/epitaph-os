@@ -188,8 +188,6 @@ pub struct Arrived(
 
 struct One {
     number: u32,
-    /// The filesystem of each layer.
-    layers: Vec<u32>,
     left: Option<Left>,
     made: Option<overlay::Arrived>,
 }
@@ -221,7 +219,6 @@ impl Arrived {
             let options = String::from_utf8_lossy(&own.options.0);
             let layers = part.layers.iter();
             let layers = layers.map(|layer| filesystem_of(record, layer.mount));
-            let layers: Vec<u32> = layers.collect::<Result<_, _>>()?;
             let left = Left {
                 dev: Dev::decode(own.device),
                 // With a comma before each.
@@ -230,14 +227,13 @@ impl Arrived {
                     false => format!(",{options}"),
                 },
                 mounter: credentials(record, part.mounter)?,
-                layers: layers.clone(),
+                layers: layers.collect::<Result<_, _>>()?,
                 files: core::iter::from_fn(|| files.next_if(|own| own.filesystem == number))
                     .collect(),
                 part,
             };
             let one = One {
                 number,
-                layers,
                 left: Some(left),
                 made: None,
             };
@@ -269,13 +265,6 @@ impl Arrived {
         if let Ok(at) = at {
             self.0[at].made = Some(made);
         }
-    }
-
-    /// Whether the filesystem `number` is an overlay with a layer that is one
-    /// of `those`.
-    pub fn has_layer(&self, number: u32, those: impl Fn(u32) -> bool) -> bool {
-        let own = self.with_number(number);
-        own.is_some_and(|own| own.layers.iter().any(|layer| those(*layer)))
     }
 
     /// The file with this number in the overlay with that one.

@@ -37,7 +37,7 @@ use super::{
     cairn::CairnFs,
     devpts::DevPts,
     efivars,
-    ext4::Ext4Fs,
+    ext4::{self, Ext4Fs},
     fuse::{self, FuseFs},
     memory,
     nfs::{self, NfsFs},
@@ -418,7 +418,8 @@ impl Filesystems {
         sort_by_key(&mut elsewhere, |(filesystem, _)| *filesystem);
         nfs::record::leave_all(&self.served, &elsewhere, record, credentials)?;
         fuse::record::leave_all(&self.of_programs, &elsewhere, record)?;
-        memory::leave_all(&self.in_memory, below.nameless, record, kept)
+        memory::leave_all(&self.in_memory, below.nameless, record, kept)?;
+        ext4::rest::leave_inodes(&self.on_disks, record)
     }
 }
 
@@ -936,11 +937,15 @@ impl Files for Arrived {
         is_groups.then(|| cgroup::files::with_number(inode))?
     }
 
-    fn are_elsewhere(&self, filesystem: u32) -> bool {
-        let is_served = |number| self.served.has(number);
-        is_served(filesystem)
-            || self.of_programs.has(filesystem)
-            || self.overlays.has_layer(filesystem, is_served)
+    fn knows_numbers(&self, filesystem: u32) -> bool {
+        match self.on_disks.with_number(filesystem) {
+            Some(disk) => disk.knows_numbers(),
+            None => {
+                self.served.has(filesystem)
+                    || self.of_programs.has(filesystem)
+                    || self.overlays.made(filesystem).is_some()
+            }
+        }
     }
 
     fn namespace(&self, inode: u64, trees: &Trees) -> Option<Arc<dyn Inode>> {

@@ -32,12 +32,13 @@ pub trait Files {
     fn internal(&self, filesystem: u32) -> Option<Path>;
 
     /// A file of the filesystem that no name leads to, or any of one whose
-    /// files are [elsewhere](Files::are_elsewhere).
+    /// files are [known](Files::knows_numbers).
     fn inode(&self, filesystem: u32, inode: u64) -> Option<Arc<dyn Inode>>;
 
-    /// Whether a server has the files of the filesystem or of a layer of it, and
-    /// is not to be asked for their names.
-    fn are_elsewhere(&self, filesystem: u32) -> bool;
+    /// Whether every file in the record that is of this filesystem is found by
+    /// its number, so that no name is looked for: a server, a program or a disk
+    /// would take its time to answer, while no program runs.
+    fn knows_numbers(&self, filesystem: u32) -> bool;
 
     /// The file of the namespace whose number is `inode`. Those of mounts are
     /// among `trees`, by their numbers in the record.
@@ -339,12 +340,12 @@ impl Names {
             Some(directory) => {
                 let own = || {
                     let inode = part.inode.and_then(|inode| files.inode(filesystem, inode));
-                    inode.ok_or(Why::Value("a file without a name that is not there"))
+                    inode.ok_or(Why::Value("a file that is not there"))
                 };
                 match (&part.made, part.is_gone) {
                     (Some(made), is_gone) => made_again(&directory, name, made, is_gone)?,
                     (None, true) => Dentry::unnamed(&directory, name, own()?),
-                    (None, false) if files.are_elsewhere(filesystem) => {
+                    (None, false) if files.knows_numbers(filesystem) => {
                         directory.instantiate(name, own()?)
                     }
                     (None, false) => named(&directory, name)?.ok_or(NO_NAME)?,

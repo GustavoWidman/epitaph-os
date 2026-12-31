@@ -153,8 +153,9 @@ pub(super) fn records_have_numbers_of_disks() -> TestResult {
 
 /// Goes on with the disks of `record`. The bytes that those below start with
 /// are looked at only when a driver finds one.
-fn arrive(record: &Record) -> (OnDisks, Cleared) {
-    let on_disks = resume::all(record, resume::order(record), &Default::default());
+fn arrive(record: &mut Record) -> (OnDisks, Cleared) {
+    let order = resume::order(record);
+    let on_disks = resume::all(record, order, &Default::default());
     (on_disks, Cleared)
 }
 
@@ -235,7 +236,7 @@ pub(super) fn disks_are_made_again() -> TestResult {
         },
         target(WIPED, 64, crypt(on(ram, 64), CryptKey::Wiped(32))),
     ];
-    let (held, _cleared) = arrive(&record);
+    let (held, _cleared) = arrive(&mut record);
 
     let (device, secret) = mapped(SECRET)?;
     check(

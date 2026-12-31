@@ -11,9 +11,10 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+use core::mem::take;
 
 use handover::{
-    parts::{CairnVolume, DiskFilesystem, DiskKind, DiskPart, LoopDisk, LoopOn},
+    parts::{CairnVolume, DiskFilesystem, DiskInodes, DiskKind, DiskPart, LoopDisk, LoopOn},
     stack::{inode_of_file, lower_first, Step},
     Record,
 };
@@ -87,13 +88,15 @@ pub enum Resumed {
 }
 
 impl Resumed {
+    /// `inodes` has those that the last kernel had in memory.
     fn new(
         device: Arc<BlockDevice>,
         part: &DiskFilesystem,
         volumes: &[CairnVolume],
+        inodes: &Arc<Vec<DiskInodes>>,
     ) -> Result<Self, String> {
         match part.kind(volumes) {
-            DiskKind::Ext4 => ext4::resume::one(device, part).map(Self::Ext4),
+            DiskKind::Ext4 => ext4::resume::one(device, part, inodes.clone()).map(Self::Ext4),
             DiskKind::Fat(_) => vfat::resume::one(device, part).map(Self::Fat),
             DiskKind::Cairn(volume) => cairn::resume::one(device, part, volume).map(Self::Cairn),
         }
@@ -106,6 +109,12 @@ impl Resumed {
             Self::Fat(own) => own.mount(),
             Self::Cairn(own) => own.mount(),
         }
+    }
+
+    /// Whether a file is found by its number at once, and not by a look at all
+    /// directories.
+    pub fn knows_numbers(&self) -> bool {
+        !matches!(self, Self::Fat(_))
     }
 
     /// The file with this number, whether or not it has a name.
@@ -144,10 +153,12 @@ pub fn order(record: &Record) -> Vec<Step> {
 }
 
 /// Goes on with all filesystems in `record` that are on disks, and with the
-/// disks between them, in this `order`. Files that some of those are made of
-/// may be `in_memory`. There is no way back: if that fails, the machine stops
-/// with the reason, and its disks are at rest.
-pub fn all(record: &Record, order: Vec<Step>, in_memory: &memory::Arrived) -> OnDisks {
+/// disks between them, in this `order`, and takes the inodes on those out of it.
+/// Files that some of them are made of may be `in_memory`. There is no way back:
+/// if that fails, the machine stops with the reason, and its disks are at rest.
+pub fn all(record: &mut Record, order: Vec<Step>, in_memory: &memory::Arrived) -> OnDisks {
+    let inodes = Arc::new(take(&mut record.disk_inodes));
+    let record = &*record;
     let free = mm::stats().free_bytes;
     // A driver may take a while to find what the others are made of.
     record.lower_disks.iter().for_each(|disk| {
@@ -158,7 +169,7 @@ pub fn all(record: &Record, order: Vec<Step>, in_memory: &memory::Arrived) -> On
         match step {
             Step::Filesystem(at) => {
                 let part = &record.disk_filesystems[at];
-                let own = filesystem(part, &record.cairn_volumes);
+                let own = filesystem(part, &record.cairn_volumes, &inodes);
                 resumed.filesystems.push((part.number, own));
             }
             Step::Mapped(at) => {
@@ -222,9 +233,13 @@ fn file_of(
     found.map(Some).ok_or_else(|| "its file is gone".into())
 }
 
-fn filesystem(part: &DiskFilesystem, volumes: &[CairnVolume]) -> Resumed {
+fn filesystem(
+    part: &DiskFilesystem,
+    volumes: &[CairnVolume],
+    inodes: &Arc<Vec<DiskInodes>>,
+) -> Resumed {
     let device = known::find(&part.disk.0, part.device);
-    let resumed = device.and_then(|device| Resumed::new(device, part, volumes));
+    let resumed = device.and_then(|device| Resumed::new(device, part, volumes, inodes));
     resumed.unwrap_or_else(|why| {
         let disk = name_of(&part.disk.0, part.partition);
         fail(format_args!("cannot go on with the files of {disk}: {why}"))

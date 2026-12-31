@@ -12,7 +12,10 @@ use alloc::{
 use core::sync::atomic::Ordering;
 
 use ext4::{Filesystem, NoResume, Rest, Unlinked};
-use handover::parts::DiskFilesystem;
+use handover::{
+    inodes::on_disk,
+    parts::{DiskFilesystem, DiskInodes},
+};
 use vfs::{FileSystem, Inode};
 
 use super::{
@@ -23,6 +26,7 @@ use crate::{
     cgroup::memory::ForAll,
     fs::resume::may_go_on,
     log,
+    sync::Mutex,
 };
 
 /// A filesystem of the last kernel, which stays mounted for as long as this is
@@ -32,6 +36,13 @@ pub struct Resumed {
     /// for them, so they go first.
     unnamed: Vec<Arc<Node>>,
     fs: Arc<Ext4Fs>,
+    /// The number of this filesystem in the record, and what that has of the
+    /// inodes on all disks.
+    number: u32,
+    inodes: Arc<Vec<DiskInodes>>,
+    /// Those that were made of the record. If one were changed and then left
+    /// memory, the record would give what it was before.
+    made: Mutex<Vec<Arc<Node>>>,
 }
 
 impl Resumed {
@@ -49,9 +60,27 @@ impl Resumed {
         if let Ok(at) = unnamed.binary_search_by_key(&number, |node| node.ino.into()) {
             return Some(unnamed[at].clone());
         }
-        let node = Node::get(self.fs.shared.filesystem(), number.try_into().ok()?);
-        let node = node.ok()?;
+        let node = self.left(number);
+        let node = node.or_else(|| {
+            let node = Node::get(self.fs.shared.filesystem(), number.try_into().ok()?);
+            node.ok()
+        })?;
         (node.metadata().nlink != 0).then_some(node as _)
+    }
+
+    /// The same out of the record, if that has it, so that nothing is read.
+    fn left(&self, number: u64) -> Option<Arc<Node>> {
+        let bytes = on_disk(&self.inodes, self.number, number)?;
+        let shared = self.fs.shared.filesystem();
+        let ino = number.try_into().ok()?;
+        if let Some(node) = shared.nodes.lock().get(&ino) {
+            return Some(node.clone());
+        }
+        let fs = shared.fs.read();
+        let raw = fs.inode_from(ino, bytes).ok()?;
+        let node = Node::insert(shared, &fs, raw);
+        self.made.lock().push(node.clone());
+        Some(node)
     }
 }
 
@@ -69,8 +98,13 @@ impl Resumed {
     }
 }
 
-/// Goes on with the filesystem `part` on `device`.
-pub fn one(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Resumed, String> {
+/// Goes on with the filesystem `part` on `device`. The last kernel had `inodes`
+/// in memory, some of them of this one.
+pub fn one(
+    device: Arc<BlockDevice>,
+    part: &DiskFilesystem,
+    inodes: Arc<Vec<DiskInodes>>,
+) -> Result<Resumed, String> {
     let claim = BlockFile::open(device, true).map_err(|err| format!("it is in use: {err:?}"))?;
     let options = MountOptions::parse(&part.options.0);
     let options = options.map_err(|_| "its options are not known".to_string())?;
@@ -97,7 +131,13 @@ pub fn one(device: Arc<BlockDevice>, part: &DiskFilesystem) -> Result<Resumed, S
         unnamed.push(node);
     }
     let fs = start(shared).map_err(|err| format!("it does not start: {err:?}"))?;
-    let resumed = Resumed { fs, unnamed };
+    let resumed = Resumed {
+        fs,
+        unnamed,
+        number: part.number,
+        inodes,
+        made: Mutex::new(Vec::new()),
+    };
     log!(
         Info,
         "Epitaph ext4: {}: going on, with {} open files that have no name",
