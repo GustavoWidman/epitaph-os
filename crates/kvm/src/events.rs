@@ -58,7 +58,48 @@ pub struct Events {
     returning: Option<u64>,
 }
 
+/// [`Events`] as an owner reads and sets them, to move a guest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waiting {
+    pub exception: Option<(u8, Option<u32>)>,
+    pub interrupt: Option<u8>,
+    /// An NMI on the way to its handler.
+    pub has_nmi: bool,
+    /// How many more there are.
+    pub nmis: u8,
+    pub in_nmi: bool,
+}
+
 impl Events {
+    pub fn waiting(&self) -> Waiting {
+        let mut waiting = Waiting {
+            exception: self.exception,
+            interrupt: self.interrupt,
+            has_nmi: false,
+            nmis: self.nmis,
+            in_nmi: self.in_nmi,
+        };
+        match self.broken_off {
+            Some(Event::Exception(vector, error)) => waiting.exception = Some((vector, error)),
+            Some(Event::Interrupt(vector)) => waiting.interrupt = Some(vector),
+            Some(Event::Nmi) => waiting.has_nmi = true,
+            None => {}
+        }
+        waiting
+    }
+
+    /// Has the guest get these and nothing else.
+    pub fn set_waiting(&mut self, waiting: &Waiting) {
+        *self = Events {
+            broken_off: waiting.has_nmi.then_some(Event::Nmi),
+            exception: waiting.exception,
+            interrupt: waiting.interrupt,
+            nmis: waiting.nmis.min(2),
+            in_nmi: waiting.in_nmi || waiting.has_nmi,
+            returning: None,
+        };
+    }
+
     /// The owner sends an interrupt. Its controller has only one at a time on
     /// the way.
     pub fn interrupt(&mut self, vector: u8) -> Result<(), Errno> {
@@ -332,5 +373,37 @@ mod tests {
             events.left(0, None);
             assert_eq!(events.enter(OPEN, false).event, Some(event));
         }
+    }
+
+    /// What an owner reads before the guest had everything, and sets on
+    /// another CPU, gets there in the same order.
+    #[test]
+    fn events_move_to_another_cpu() {
+        let mut events = Events::default();
+        assert_eq!(events.interrupt(0x30), Ok(()));
+        events.nmi();
+        events.nmi();
+        assert_eq!(events.enter(OPEN, false).event, Some(Event::Nmi));
+        // The CPU left the guest on the way to the handler.
+        events.left(0, Some(Event::Nmi));
+        let mut other = Events::default();
+        other.set_waiting(&events.waiting());
+        for events in [&mut events, &mut other] {
+            let plan = events.enter(OPEN, false);
+            assert_eq!(plan.event, Some(Event::Nmi));
+            events.left(0, None);
+            assert_eq!(events.enter(MASKED, false).event, None);
+            events.returns(7);
+            events.left(8, None);
+            assert_eq!(events.enter(OPEN, false).event, Some(Event::Nmi));
+            events.left(0, None);
+            assert_eq!(
+                events.enter(OPEN, false).event,
+                Some(Event::Interrupt(0x30))
+            );
+            assert_eq!(events.raise(14, Some(2)), Ok(()));
+        }
+        assert_eq!(events.waiting(), other.waiting());
+        assert_eq!(other.waiting().exception, Some((14, Some(2))));
     }
 }
