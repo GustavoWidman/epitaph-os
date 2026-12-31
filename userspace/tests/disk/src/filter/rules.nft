@@ -90,6 +90,17 @@ table inet kinds {
 		flags interval
 		elements = { 127.0.0.0/8 . 6000-6004, 198.51.100.0/24 . 6002-6009 }
 	}
+	set mixed {
+		type ipv4_addr . inet_service
+		comment "the ports are in another order than the addresses"
+		flags interval
+		elements = {
+			10.2.0.0/24 . 900-909, 10.2.1.0/24 . 1040-1049, 10.2.2.0/24 . 940-949,
+			10.2.3.0/24 . 1080-1089, 10.2.4.0/24 . 980-989, 10.2.5.0/24 . 1120-1129,
+			10.2.6.0/24 . 1020-1029, 10.2.7.0/24 . 920-929, 10.2.8.0/24 . 1060-1069,
+			10.2.9.0/24 . 960-969, 10.2.10.0/24 . 1100-1109, 10.2.11.0/24 . 1000-1009
+		}
+	}
 	set seen {
 		type inet_service
 		size 4096
@@ -127,6 +138,7 @@ table inet kinds {
 		ip saddr . udp dport @plain counter
 		ip saddr @ranges counter
 		ip saddr . udp dport @pairs counter
+		ip saddr . udp dport @mixed counter
 		meta mark set udp dport map @marks
 		meta mark 0x7-0x8 counter
 		update @seen { udp dport timeout 30m counter }
