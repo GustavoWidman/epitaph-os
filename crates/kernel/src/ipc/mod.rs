@@ -12,8 +12,11 @@ pub mod record;
 pub mod sem;
 pub mod shm;
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    iter,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use abi::Errno;
 use cred::{Cred, NsKind, UserNs};
@@ -31,6 +34,27 @@ use crate::{
 
 /// The number Linux keeps for the initial namespace.
 const INITIAL: u64 = 0xefffffff;
+
+/// The places in a table, which bound how many objects there can be.
+const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
+/// How many objects a piece of a table has.
+const MOST: usize = 128;
+
+/// All objects of a table that others use meanwhile. `piece` has up to as many
+/// as it is told from a place on, and `id` is that of an object.
+fn in_pieces<T>(
+    piece: impl Fn(u32, usize) -> Vec<T>,
+    id: impl Fn(&T) -> i32,
+) -> impl Iterator<Item = T> {
+    let mut from = Some(0);
+    let pieces = iter::from_fn(move || {
+        let piece = piece(from?, MOST);
+        let last = piece.last().map(|it| id(it) as u32 % PLACES as u32);
+        from = last.map(|place| place + 1);
+        Some(piece)
+    });
+    pieces.flatten()
+}
 
 /// The IPC objects some processes share, and the limits on them.
 pub struct Namespace {

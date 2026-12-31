@@ -13,7 +13,7 @@ use ::ipc::{
 use abi::Errno;
 use cred::{Capability, UserNs};
 
-use super::{now, Limit, Waiter};
+use super::{in_pieces, now, Limit, Waiter};
 use crate::{
     mm::asked,
     process::{current, signal, Pid, Restart},
@@ -404,9 +404,8 @@ impl Queues {
 
     /// How many queues there are, and the messages and bytes in them.
     pub fn totals(&self) -> [usize; 3] {
-        let table = self.table.lock();
-        let each = table.iter().map(|(_, perm, it)| it.status(perm));
-        each.fold([0; 3], |[queues, messages, bytes], queue| {
+        let each = in_pieces(|from, most| self.list(from, most), |(id, _)| *id);
+        each.fold([0; 3], |[queues, messages, bytes], (_, queue)| {
             [queues + 1, messages + queue.messages, bytes + queue.bytes]
         })
     }

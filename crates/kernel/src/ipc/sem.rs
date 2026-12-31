@@ -17,7 +17,7 @@ use ::ipc::{
 use abi::Errno;
 use cred::UserNs;
 
-use super::{now, Limit, Namespace};
+use super::{in_pieces, now, Limit, Namespace};
 use crate::{
     mm::asked,
     process::{self, current, Pid, Restart},
@@ -438,11 +438,12 @@ impl Undo {
             return;
         };
         let owner = undo.owner;
-        let sets: Vec<_> = {
+        let piece = |from, most| -> Vec<_> {
             let table = undo.namespace.sem.table.lock();
-            table.ids.iter().map(|(_, _, set)| set.clone()).collect()
+            let each = table.ids.iter_from(from).take(most);
+            each.map(|(id, _, set)| (id, set.clone())).collect()
         };
-        for set in sets {
+        for (_, set) in in_pieces(piece, |(id, _)| *id) {
             // One that was removed meanwhile has nothing to take back.
             let _ = set.with(|set, finished| {
                 let touched = match set.end(Caller { pid, owner }, finished) {

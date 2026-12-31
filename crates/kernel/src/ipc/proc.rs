@@ -7,13 +7,8 @@ use core::{fmt::Write, ops::RangeInclusive, str::FromStr};
 use ::ipc::mq::{LONGEST_MESSAGE, MOST_MESSAGES};
 use abi::Errno;
 
-use super::{Limit, Namespace};
+use super::{Limit, Namespace, MOST, PLACES};
 use crate::{mm::PAGE_SIZE, process, procfs::Piece};
-
-/// The places in a table, which bound how many objects there can be.
-const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
-/// How many objects a piece of a table has.
-const MOST: usize = 128;
 
 pub fn shm(piece: &mut Piece) {
     let header =
