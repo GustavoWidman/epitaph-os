@@ -28,13 +28,13 @@ impl Timing {
         }
     }
 
-    /// Stirs in the time now. Every step of it can be undone, so different
-    /// times leave different states. The state is no hash: it goes through
-    /// the pool's before it counts. Returns the time.
+    /// Stirs in the time `now` of an interrupt. Every step of it can be undone,
+    /// so different times leave different states. The state is no hash: it goes
+    /// through the pool's before it counts, which takes more of the stack than
+    /// an interrupted task may have left.
     #[inline]
-    pub(crate) fn interrupt(&self) -> u64 {
+    pub(crate) fn stir(&self, now: u64) {
         const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
-        let now = CurrentArch::timing();
         let [a, b] = self.state.get();
         let a = (a ^ now).wrapping_mul(ODD);
         let b = b.rotate_left(23).wrapping_add(a);
@@ -44,7 +44,6 @@ impl Timing {
         if count >= PER_BIT {
             self.give(now);
         }
-        now
     }
 
     #[cfg(feature = "ktest")]

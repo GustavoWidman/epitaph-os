@@ -23,7 +23,8 @@ use crate::{
 
 /// The size of every task's kernel stack, in pages: 20 KiB. The tests that start
 /// the next kernel fail if the thread that does so leaves less than 8 KiB. An
-/// interrupt adds the registers it saves and no more.
+/// interrupt adds the registers it saves and the few frames before it changes to
+/// a stack of its own.
 pub const TASK_STACK_PAGES: usize = 5;
 /// The size of the stacks of the few kernel threads that go deepest, such as
 /// the one that finishes the boot.

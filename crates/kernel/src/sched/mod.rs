@@ -328,7 +328,8 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Task) -> R) -> R {
 }
 
 /// Whether the caller, which serves no interrupt, finds `bytes` of its stack
-/// free. An interrupt takes no more of them than the registers that it saves.
+/// free. An interrupt takes few of them: for the registers that it saves, and for
+/// the way to its own stack.
 pub fn has_room(bytes: usize) -> bool {
     let here = 0u8;
     let here = core::ptr::from_ref(&here).addr();

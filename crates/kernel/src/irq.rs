@@ -195,10 +195,15 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let cpu = percpu::this();
     cpu.found.note(from);
-    cpu.served.enter(cpu.timing.interrupt(), cpu.is_idle());
+    let now = CurrentArch::timing();
+    cpu.served.enter(now, cpu.is_idle());
+    let mut serve = || {
+        cpu.timing.stir(now);
+        handle();
+    };
     // SAFETY: an interrupt masks the others and none is served yet, so the
     // stack is free.
-    unsafe { switch_stack(&mut handle) };
+    unsafe { switch_stack(&mut serve) };
     cpu.served.leave();
     smp::send_waiting_kicks();
     if let Some(interrupt) = interrupt {
