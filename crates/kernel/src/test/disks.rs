@@ -42,6 +42,7 @@ pub(super) const TESTS: &[Test] = &[
         "an_unplugged_controller_is_given_up",
         an_unplugged_controller_is_given_up,
     ),
+    ("a_controller_is_lent_memory", nvme::simulated::lends_memory),
     ("dead_disks_hold_nothing_up", dead_disks_hold_nothing_up),
     ("who_holds_a_stop_up_is_named", who_holds_a_stop_up_is_named),
     // The last one, as the first NVMe disk is gone after it.

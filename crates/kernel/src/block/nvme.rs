@@ -7,6 +7,9 @@
 //! commands are rare and wait for their completion by polling, so they
 //! work while interrupts may be what is broken.
 //!
+//! A controller without memory of its own may ask for some of the machine's.
+//! It has that until it is shut down, and a reset ends its accesses too.
+//!
 //! A command that never ends has the watchdog reset the controller, which
 //! stops all of its memory accesses, set it up again and send what was in
 //! flight once more. A controller that does not come back fails every
@@ -19,7 +22,10 @@ use core::{
     time::Duration,
 };
 
-use nvme::{Capabilities, Command, Identify, Names, Pair};
+use nvme::{
+    host::{self, Block},
+    Capabilities, Command, Completion, HostMemory, Identify, Names, Pair,
+};
 use spin::Once;
 
 #[cfg(feature = "ktest")]
@@ -30,15 +36,20 @@ use super::{
     Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE,
 };
 use crate::{
+    cmdline,
     device::{self, poll, Device, What},
     dma::Shared,
     irq::Handler,
     kprintln, log,
-    mm::frame,
+    mm::{
+        frame::{self, Purpose},
+        PhysAddr,
+    },
     mmio::Registers,
     pci::Function,
     percpu,
     sync::{IrqSpinLock, Mutex},
+    time,
     virtio_pci::bus_address,
 };
 
@@ -83,6 +94,12 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const LONGEST_SHUTDOWN: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The most that a controller is lent, in MiB, as on Linux.
+const HOST_MEMORY_OPTION: &str = "nvme.max_host_mem_size_mb";
+const HOST_MEMORY_MIB: u32 = 128;
+/// One part in so many of the free memory is the most, too.
+const HOST_MEMORY_SHARE: u64 = 4;
+
 static CONTROLLERS: AtomicU32 = AtomicU32::new(0);
 
 /// Pages a command's memory lies in. A list of [`LIST_ENTRIES`] aligned to
@@ -126,6 +143,14 @@ struct Admin {
     pair: Pair,
     memory: [u64; 2],
     page: Shared,
+    lent: Option<Lent>,
+}
+
+/// Memory for the controller's own tables, which it reads and writes whenever
+/// it likes. Once this goes, the memory is for others.
+struct Lent {
+    blocks: Vec<Block>,
+    list: Shared,
 }
 
 struct Controller {
@@ -179,6 +204,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
             pair,
             memory,
             page: Shared::new(nvme::PAGE as usize)?,
+            lent: None,
         }),
         queues: Once::new(),
         shutdown: Once::new(),
@@ -213,6 +239,10 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
         .collect::<Result<Vec<_>, _>>()?;
     let queues = controller.queues.call_once(|| queues);
     controller.create_queues(&mut admin, queues)?;
+    if limits.host_memory.preferred != 0 {
+        admin.lent = Lent::new(&limits.host_memory);
+        controller.lend(&mut admin, false)?;
+    }
     watchdog::watch(controller.clone());
 
     #[cfg(feature = "ktest")]
@@ -353,6 +383,35 @@ fn allocate_pair(entries: u16) -> Result<(Pair, [u64; 2]), &'static str> {
     Ok((pair, memory))
 }
 
+impl Lent {
+    /// What there is right now for a controller that asks for `wanted`, if it
+    /// can do something with that. Nothing else has to go for it.
+    fn new(wanted: &HostMemory) -> Option<Lent> {
+        let most = cmdline::value(HOST_MEMORY_OPTION)
+            .and_then(|most| most.parse::<u32>().ok())
+            .unwrap_or(HOST_MEMORY_MIB);
+        let most = (u64::from(most) << 20) / nvme::PAGE;
+        let most = most.min(frame::free_pages() as u64 / HOST_MEMORY_SHARE);
+        let list = Shared::new(nvme::PAGE as usize).ok()?;
+        // The controller expects nothing in it.
+        let take = |order| frame::alloc_block_once(order, Purpose::Program);
+        let blocks = wanted.gather(most, frame::MAX_ORDER, |order| Some(take(order)?.as_u64()));
+        for (index, word) in blocks.iter().flat_map(Block::entry).enumerate() {
+            list.store(8 * index, word);
+        }
+        let lent = Lent { blocks, list };
+        wanted.suffices(&lent.blocks).then_some(lent)
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        for block in &self.blocks {
+            frame::free_frames(PhysAddr::new(block.address), block.order);
+        }
+    }
+}
+
 impl Admin {
     /// What the last identify command returned.
     fn page(&self) -> Box<[u8; 4096]> {
@@ -431,6 +490,21 @@ impl Controller {
         admin: &mut Admin,
         make: impl FnOnce(u64) -> Command,
     ) -> Result<u32, &'static str> {
+        let done = self.ask(admin, ADMIN_TIMEOUT, make)?;
+        match done.status {
+            0 => Ok(done.result),
+            _ => Err("an admin command failed"),
+        }
+    }
+
+    /// Like [`Controller::command`], but for how the command ended, and gives
+    /// up after `limit`.
+    fn ask(
+        &self,
+        admin: &mut Admin,
+        limit: Duration,
+        make: impl FnOnce(u64) -> Command,
+    ) -> Result<Completion, &'static str> {
         let command = make(admin.page.address(0));
         admin
             .pair
@@ -438,16 +512,40 @@ impl Controller {
             .ok_or("the admin queue is full")?;
         self.ring_submission(0, admin.pair.tail());
         let mut done = None;
-        poll(ADMIN_TIMEOUT, || {
+        poll(limit, || {
             done = admin.pair.complete();
             done.is_some() || self.read(CSTS) == GONE
         });
         let done = done.ok_or("an admin command never ended")?;
         self.ring_completion(0, admin.pair.head());
-        match done.status {
-            0 => Ok(done.result),
-            _ => Err("an admin command failed"),
+        Ok(done)
+    }
+
+    /// Lends the controller the memory there is for it, which it had before its
+    /// reset if `is_returned`. If it refuses, it does without.
+    fn lend(&self, admin: &mut Admin, is_returned: bool) -> Result<(), &'static str> {
+        let index = self.index;
+        let Some(lent) = &admin.lent else {
+            log!(Info, "Epitaph nvme{index}: no memory to lend it");
+            return Ok(());
+        };
+        let command = Command::lend_memory(&lent.blocks, lent.list.address(0), is_returned);
+        let (kib, count) = (4 * host::pages(&lent.blocks), lent.blocks.len());
+        let done = self.ask(admin, ADMIN_TIMEOUT, |_| command)?;
+        if done.status != 0 {
+            admin.lent = None;
+            let status = done.status;
+            log!(
+                Warning,
+                "Epitaph nvme{index} refuses memory: status {status:#x}"
+            );
+        } else if !is_returned {
+            log!(
+                Info,
+                "Epitaph nvme{index}: lent it {kib} KiB in {count} blocks"
+            );
         }
+        Ok(())
     }
 
     /// Adds the active namespaces that the driver can use to `found`, those
@@ -642,7 +740,9 @@ impl Controller {
             io.request.done.complete(false);
         }
         if let Err(why) = self.restart(&mut admin) {
-            let _ = self.disable();
+            if self.disable().is_ok() {
+                admin.lent = None;
+            }
             self.give_up(why);
         }
     }
@@ -654,7 +754,11 @@ impl Controller {
         if (nvme::granted_queues(granted) as usize) < queues.len() {
             return Err("the controller grants fewer queues than before");
         }
-        self.create_queues(admin, queues)
+        self.create_queues(admin, queues)?;
+        match admin.lent {
+            Some(_) => self.lend(admin, true),
+            None => Ok(()),
+        }
     }
 
     /// Fails every request there is and every one to come.
@@ -784,7 +888,7 @@ impl Driver for Namespace {
 
     fn shut_down(&self, _how: super::Shutdown) {
         let controller = &self.controller;
-        let _admin = controller.admin.lock();
+        let mut admin = controller.admin.lock();
         if controller.is_shut_down.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -796,10 +900,19 @@ impl Driver for Namespace {
             })
         };
         poll(DRAIN_TIMEOUT, idle);
+        let limit = controller.shutdown_timeout();
+        let start = time::now();
+        if admin.lent.is_some() {
+            let done = controller.ask(&mut admin, limit, |_| Command::take_memory_back());
+            // It keeps memory that it may still write to.
+            if done.is_ok_and(|done| done.status == 0) {
+                admin.lent = None;
+            }
+        }
+        let limit = limit.saturating_sub(time::now().saturating_duration_since(start));
         controller.write(CC, controller.read(CC) | CC_SHUTDOWN);
-        let done = controller.wait_for(controller.shutdown_timeout(), |status| {
-            status & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE
-        });
+        let done =
+            controller.wait_for(limit, |status| status & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE);
         match done {
             Some(_) => kprintln!("Epitaph nvme{} shut down", controller.index),
             None => log!(
