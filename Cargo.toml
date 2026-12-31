@@ -51,6 +51,7 @@ members = [
   "crates/order",
   "crates/overlay",
   "crates/paged",
+  "crates/perf",
   "crates/pi",
   "crates/pids",
   "crates/places",
@@ -116,6 +117,7 @@ line = { path = "crates/line" }
 lock = { path = "crates/lock" }
 order = { path = "crates/order" }
 paged = { path = "crates/paged" }
+perf = { path = "crates/perf" }
 overlay = { path = "crates/overlay" }
 pi = { path = "crates/pi" }
 pressure = { path = "crates/pressure" }
