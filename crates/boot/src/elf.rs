@@ -31,6 +31,9 @@ pub const NOTE_HANDOVER: u32 = 2;
 /// another one had them, as the `handover` crate reads them.
 pub const NOTE_SETTINGS: u32 = 3;
 
+/// The name and the type of the note in which a linker puts the build ID.
+const NOTE_BUILD_ID: ([u8; 4], u32) = (*b"GNU\0", 3);
+
 /// A note in a kernel's file. Who starts the kernel cannot ask it once it
 /// runs.
 #[repr(C)]
@@ -152,7 +155,12 @@ impl<'a> KernelImage<'a> {
 
     /// What the project's note of the type `kind` holds, if the file has one.
     pub fn note(&self, kind: u32) -> Option<&'a [u8]> {
-        self.segments.note(kind)
+        self.segments.note(&NOTE_NAME, kind)
+    }
+
+    /// What tells this kernel from all others, if the file says it.
+    pub fn build_id(&self) -> Option<&'a [u8]> {
+        self.segments.note(&NOTE_BUILD_ID.0, NOTE_BUILD_ID.1)
     }
 
     pub fn entry(&self) -> u64 {
@@ -205,7 +213,7 @@ pub struct ProgramHeaders<'a> {
 }
 
 impl<'a> ProgramHeaders<'a> {
-    fn note(&self, kind: u32) -> Option<&'a [u8]> {
+    fn note(&self, name: &[u8], kind: u32) -> Option<&'a [u8]> {
         let headers = &self.data[self.offset..][..self.remaining * PROGRAM_HEADER_SIZE];
         let headers = headers.as_chunks::<PROGRAM_HEADER_SIZE>().0;
         headers.iter().find_map(|header| {
@@ -214,13 +222,18 @@ impl<'a> ProgramHeaders<'a> {
             }
             let start = to_usize(read_u64(header, 8)).ok()?;
             let len = to_usize(read_u64(header, 32)).ok()?;
-            note_in(self.data.get(start..start.checked_add(len)?)?, kind)
+            note_in(self.data.get(start..start.checked_add(len)?)?, name, kind)
         })
     }
 }
 
-/// Looks for the project's note of the type `wanted` among `notes`.
-fn note_in(mut notes: &[u8], wanted: u32) -> Option<&[u8]> {
+/// The build ID among `notes`, such as those of the running kernel.
+pub fn build_id(notes: &[u8]) -> Option<&[u8]> {
+    note_in(notes, &NOTE_BUILD_ID.0, NOTE_BUILD_ID.1)
+}
+
+/// Looks for the note with the name `whose` and the type `wanted` among `notes`.
+fn note_in<'a>(mut notes: &'a [u8], whose: &[u8], wanted: u32) -> Option<&'a [u8]> {
     loop {
         let name_len = read_u32(notes, 0).ok()? as usize;
         let value_len = read_u32(notes, 4).ok()? as usize;
@@ -228,7 +241,7 @@ fn note_in(mut notes: &[u8], wanted: u32) -> Option<&[u8]> {
         let value = 12usize.checked_add(name_len.checked_next_multiple_of(4)?)?;
         let next = value.checked_add(value_len.checked_next_multiple_of(4)?)?;
         let name = notes.get(12..12 + name_len)?;
-        if name == NOTE_NAME && kind == wanted {
+        if name == whose && kind == wanted {
             return notes.get(value..value.checked_add(value_len)?);
         }
         notes = notes.get(next..)?;
@@ -542,11 +555,45 @@ mod tests {
         let version = |file: &[u8]| KernelImage::parse(file).unwrap().boot_version();
         file[size..size + 8].copy_from_slice(&len.to_le_bytes());
         assert_eq!(version(&file), Some(77));
+        assert_eq!(KernelImage::parse(&file).unwrap().build_id(), None);
         file[size..size + 8].copy_from_slice(&(len - 1).to_le_bytes());
         assert_eq!(version(&file), None);
         file[size..size + 8].copy_from_slice(&len.to_le_bytes());
         file[first + 13] = b'x';
         assert_eq!(version(&file), None);
+    }
+
+    #[test]
+    fn finds_the_build_id_behind_other_notes() {
+        let note = |name: &[u8; 4], kind: u32, value: &[u8]| {
+            let words = [4, value.len() as u32, kind].map(u32::to_le_bytes);
+            [words.as_flattened(), name, value].concat()
+        };
+        let mut notes = note(b"GNU\0", 1, b"abcd");
+        notes.extend(note(b"Any\0", 3, b"efgh"));
+        assert_eq!(build_id(&notes), None);
+        notes.extend(note(b"GNU\0", 3, b"0123456789"));
+        assert_eq!(build_id(&notes), Some(&b"0123456789"[..]));
+        // It ends too early.
+        assert_eq!(build_id(&notes[..notes.len() - 1]), None);
+
+        let len = notes.len() as u64;
+        let mut file = file(&[
+            load(PF_X, TEXT, 0x20, 0x20),
+            Header {
+                kind: PT_NOTE,
+                flags: 0,
+                offset: 0x200,
+                virt: 0,
+                file_size: len,
+                memory_size: len,
+            },
+        ]);
+        file.resize(0x200, 0);
+        file.extend(notes);
+        let image = KernelImage::parse(&file).unwrap();
+        assert_eq!(image.build_id(), Some(&b"0123456789"[..]));
+        assert_eq!(image.boot_version(), None);
     }
 
     #[test]
@@ -559,8 +606,14 @@ mod tests {
             )
         };
         let notes = [&first[..], &second[..]].concat();
-        assert_eq!(note_in(&notes, NOTE_HANDOVER), Some(&first[20..]));
-        assert_eq!(note_in(&notes, NOTE_BOOT_VERSION), Some(&second[20..]));
-        assert_eq!(note_in(&notes, NOTE_SETTINGS), None);
+        assert_eq!(
+            note_in(&notes, &NOTE_NAME, NOTE_HANDOVER),
+            Some(&first[20..])
+        );
+        assert_eq!(
+            note_in(&notes, &NOTE_NAME, NOTE_BOOT_VERSION),
+            Some(&second[20..])
+        );
+        assert_eq!(note_in(&notes, &NOTE_NAME, NOTE_SETTINGS), None);
     }
 }
