@@ -20,11 +20,25 @@ let
     # crates, what was compiled against one build would not fit the next.
     commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
     RUSTFLAGS+=" --remap-path-prefix=''${PWD%/library}=/rustc/$commit"
-    # std's build script expects a single OS name.
-    cargo -Ztarget-applies-to-host -Zhost-config --config 'host.runner=["env","CARGO_CFG_TARGET_OS=linux"]' \
-      build --frozen --release -j "$NIX_BUILD_CORES" -p sysroot --features backtrace \
-        --target aarch64-unknown-epitaph --target x86_64-unknown-epitaph \
-        --message-format=json-render-diagnostics > artifacts
+    # What `-Cprofile-generate` links is C, which rust-src lacks. Rust's
+    # distribution has it compiled for musl, and on x86_64 it calls a function
+    # that only the C part of compiler-builtins has. The build takes one file,
+    # so each target is a build of its own.
+    for arch in aarch64 x86_64; do
+      musl=${rust}/lib/rustlib/$arch-unknown-linux-musl/lib
+      mkdir ../profiler-$arch
+      (
+        cd ../profiler-$arch
+        ${llvm.llvm}/bin/llvm-ar x $musl/libprofiler_builtins-*.rlib
+        ${llvm.llvm}/bin/llvm-ar x $musl/libcompiler_builtins-*.rlib
+        ${llvm.llvm}/bin/llvm-ar rcs libprofiler.a *InstrProf*.o *GCDA*.o *popcountdi2.o
+      )
+      # std's build script expects a single OS name.
+      LLVM_PROFILER_RT_LIB=''${PWD%/library}/profiler-$arch/libprofiler.a \
+        cargo -Ztarget-applies-to-host -Zhost-config --config 'host.runner=["env","CARGO_CFG_TARGET_OS=linux"]' \
+          build --frozen --release -j "$NIX_BUILD_CORES" -p sysroot --features backtrace,profiler \
+            --target $arch-unknown-epitaph --message-format=json-render-diagnostics
+    done > artifacts
 
     for arch in aarch64 x86_64; do
       target=$arch-unknown-epitaph
