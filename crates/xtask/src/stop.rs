@@ -39,7 +39,9 @@ pub(crate) fn stands_still(console: &str) -> bool {
     };
     let failed = before.trim_end().lines().next_back();
     let failed = failed.is_some_and(|line| FAILURES.iter().any(|kind| line.contains(kind)));
-    failed && after.ends_with('\n') && after.trim_end().lines().count() == 1
+    // The names of the calls are all that comes behind them.
+    let mut others = after.trim_end().lines().skip(1);
+    failed && after.ends_with('\n') && others.all(|line| line.starts_with("    "))
 }
 
 /// The first whole line of `console` that reports a panic or an exception,
@@ -116,6 +118,9 @@ mod tests {
     fn knows_a_machine_that_stands_still() {
         let stopped = "/ # Epitaph panic: no at lib.rs:3\r\nEpitaph stopped in 0xff20 0xff30\r\n";
         assert!(stands_still(stopped));
+        assert!(stands_still(&format!(
+            "{stopped}    kernel::a::b\r\n    c\r\n"
+        )));
         assert!(!stands_still(stopped.trim_end()));
         assert!(!stands_still(&format!(
             "{stopped}Epitaph resets in 3 s\r\n"

@@ -1,6 +1,8 @@
 //! The calls a kernel stack holds, as the kernel prints them when it stops
 //! for good or is asked what its tasks are doing. They are addresses in the
-//! kernel's code, which `cargo xtask test` names from the kernel's symbols.
+//! kernel's code, which `cargo xtask test` names from the kernel's symbols. A
+//! kernel that stops for good names them itself too, as it may do so where
+//! nobody has those.
 
 use alloc::vec::Vec;
 use core::{
@@ -9,6 +11,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use ::names::Names;
 use backtrace::Text;
 
 use crate::{
@@ -23,6 +26,9 @@ use crate::{
 
 /// The most calls shown for one stack.
 const MAX_CALLS: usize = 48;
+/// The most of them that are named, so that a screen has room for what comes
+/// before them.
+const MAX_NAMES: usize = 16;
 
 /// Writes ` in` and the return addresses among `words`, a stack from its
 /// pointer up, or nothing when there are none.
@@ -62,14 +68,41 @@ impl Stop {
         }
     }
 
-    /// Prints it as one line, for a caller that holds the console. Only the
+    /// Prints it, for a caller that holds the console: a line with the
+    /// addresses, and one with the name of each of the first ones. Only the
     /// first stop is printed: a later one may come from reading a broken
     /// stack here.
     pub(crate) fn print(&self) {
         static PRINTED: AtomicBool = AtomicBool::new(false);
         if fatal::has_notes() && !PRINTED.swap(true, Ordering::Relaxed) {
             console::print_unlocked(format_args!("{self}\n"));
+            let Some(names) = names() else {
+                return;
+            };
+            // Whatever is no code of the kernel has no name.
+            let at = self.at.map(|at| at as u64);
+            let at = at.into_iter().filter(|&at| text().contains(at));
+            // A call that never returns may be the last thing in its function.
+            let calls = self.calls().map(|call| call - 1);
+            for function in at
+                .chain(calls)
+                .filter_map(|at| names.at(at))
+                .take(MAX_NAMES)
+            {
+                console::print_unlocked(format_args!("    {}\n", function.name));
+            }
         }
+    }
+}
+
+impl Stop {
+    fn words(&self) -> impl Iterator<Item = u64> {
+        let link = self.link.map(|link| link as u64);
+        link.into_iter().chain(words(self.stack_pointer))
+    }
+
+    fn calls(&self) -> impl Iterator<Item = u64> {
+        text().calls(self.words()).take(MAX_CALLS)
     }
 }
 
@@ -79,8 +112,7 @@ impl fmt::Display for Stop {
         if let Some(at) = self.at {
             write!(f, " at {at:#x}")?;
         }
-        let link = self.link.map(|link| link as u64);
-        write(f, link.into_iter().chain(words(self.stack_pointer)))
+        write(f, self.words())
     }
 }
 
@@ -110,6 +142,22 @@ fn words(stack_pointer: usize) -> impl Iterator<Item = u64> {
 fn is_mapped(address: usize) -> bool {
     let root = kernel_root();
     root.as_u64() != 0 && paging::is_mapped(root, VirtAddr::new(address as u64))
+}
+
+/// The names of the kernel's functions, if its file came with them.
+pub(crate) fn names() -> Option<Names<'static>> {
+    extern "C" {
+        static __names_start: u8;
+    }
+    let start = &raw const __names_start;
+    // SAFETY: the linker script leaves four bytes there. Whoever puts a table in
+    // their place makes the segment as long, and the first four bytes of a table
+    // say how long that is. Nothing writes to it.
+    let table = unsafe {
+        let len = Names::len(start.cast::<[u8; 4]>().read());
+        core::slice::from_raw_parts(start, len)
+    };
+    Names::new(table)
 }
 
 /// The kernel's code.
