@@ -23,8 +23,8 @@ use disk::together::{at, out, send, Answer, Waiter, Words, Worker};
 use disk::written::Rng;
 
 use super::{
-    connect, datagrams, exchange, labels, netlink_sockets, packet_sockets, raw, raw_sockets,
-    tunnels, Socket, LOCALHOST, LOCALHOST6, SIGKILL,
+    connect, datagrams, exchange, labels, netlink_sockets, packet_rings, packet_sockets, raw,
+    raw_sockets, tunnels, Socket, LOCALHOST, LOCALHOST6, SIGKILL,
 };
 
 const POLLOUT: u64 = 4;
@@ -126,6 +126,7 @@ impl Moments {
         let cases = cases.into_iter().chain(datagrams::CASES);
         let cases = cases.chain(raw_sockets::CASES);
         let cases = cases.chain(packet_sockets::CASES);
+        let cases = cases.chain(packet_rings::CASES);
         let cases = cases.chain(netlink_sockets::CASES);
         let cases = cases.chain(labels::CASES);
         // Sockets of netlink hear of the addresses that tunnels get and lose, so

@@ -12,6 +12,7 @@ mod closes;
 mod datagrams;
 mod labels;
 mod netlink_sockets;
+mod packet_rings;
 mod packet_sockets;
 mod raw_sockets;
 mod streams;
