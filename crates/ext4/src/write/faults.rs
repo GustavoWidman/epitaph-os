@@ -7,8 +7,9 @@ use core::ops::Range;
 
 use super::{ERROR_FS, STATE_AT};
 use crate::crc::crc32c;
+use crate::journal::copy_of;
 use crate::superblock;
-use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem, Time};
+use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Time};
 
 /// How often damage was found.
 const COUNT_AT: usize = 0x194;
@@ -57,12 +58,28 @@ pub struct Fault {
     pub err: Error,
     /// The inode that it was found with, or 0.
     pub ino: u32,
+    /// The block that it was found in, or 0.
+    pub block: u64,
     pub time: Time,
+    /// The disk failed the journal.
+    pub is_of_journal: bool,
 }
 
 impl Fault {
+    /// Damage of which neither the inode nor the block is known.
+    pub fn new(err: Error, time: Time) -> Self {
+        Self {
+            err,
+            ino: 0,
+            block: 0,
+            time,
+            is_of_journal: false,
+        }
+    }
+
     fn what(&self) -> &'static str {
         match self.err {
+            _ if self.is_of_journal => "journal",
             Error::Corrupt(what) | Error::Checksum(what) => what,
             _ => "read",
         }
@@ -82,7 +99,7 @@ impl Fault {
         set32(sb, place.time, seconds as u32);
         sb[place.time_hi] = (seconds >> 32) as u8;
         set32(sb, place.ino, self.ino);
-        sb[place.block..place.block + 8].fill(0);
+        sb[place.block..place.block + 8].copy_from_slice(&self.block.to_le_bytes());
         set32(sb, place.line, 0);
         let what = self.what().as_bytes();
         let what = &what[..what.len().min(WHAT_LEN)];
@@ -128,22 +145,43 @@ impl Faults {
         };
         self.count = self.count.saturating_add(later.count);
     }
+
+    /// Adds them to what the superblock `sb` tells, whose checksum is the
+    /// caller's to bring up to date.
+    fn put(&self, sb: &mut [u8]) {
+        let Some((first, last)) = &self.ends else {
+            return;
+        };
+        set_errors(sb);
+        if le32(sb, FIRST.time) == 0 && sb[FIRST.time_hi] == 0 {
+            first.put(sb, &FIRST);
+        }
+        last.put(sb, &LAST);
+        let count = le32(sb, COUNT_AT).saturating_add(self.count);
+        set32(sb, COUNT_AT, count);
+    }
+}
+
+fn set_errors(sb: &mut [u8]) {
+    let state = le16(sb, STATE_AT) | ERROR_FS;
+    set16(sb, STATE_AT, state);
+}
+
+/// Has the superblock `to` tell what `from` does if that counts more damage.
+fn copy_told(from: &[u8], to: &mut [u8]) {
+    if le32(to, COUNT_AT) < le32(from, COUNT_AT) {
+        for told in TOLD {
+            to[told.clone()].copy_from_slice(&from[told]);
+        }
+    }
 }
 
 impl<S: BlockSource> Filesystem<S> {
     /// Has the superblock tell of `faults` with the next commit.
     pub fn tell_faults(&mut self, faults: &Faults) -> Result<(), Error> {
-        let Some((first, last)) = &faults.ends else {
-            return Ok(());
-        };
-        self.mark_errors()?;
-        let sb = self.sb_mut()?;
-        if le32(sb, FIRST.time) == 0 && sb[FIRST.time_hi] == 0 {
-            first.put(sb, &FIRST);
+        if !faults.is_empty() {
+            faults.put(self.sb_mut()?);
         }
-        last.put(sb, &LAST);
-        let count = le32(sb, COUNT_AT).saturating_add(faults.count);
-        set32(sb, COUNT_AT, count);
         Ok(())
     }
 
@@ -152,7 +190,10 @@ impl<S: BlockSource> Filesystem<S> {
     pub(super) fn tell_fault(&mut self, err: Error, ino: u32) -> Result<(), Error> {
         let time = self.state()?.now;
         let mut faults = Faults::new();
-        faults.add(Fault { err, ino, time });
+        faults.add(Fault {
+            ino,
+            ..Fault::new(err, time)
+        });
         self.tell_faults(&faults)
     }
 
@@ -171,24 +212,43 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let state = le16(sb, STATE_AT) | has_errors;
         set16(sb, STATE_AT, state);
-        if is_behind {
-            for told in TOLD {
-                sb[told.clone()].copy_from_slice(&place[told]);
-            }
-        }
+        copy_told(place, sb);
+        self.sum_superblock(sb);
+        Ok(())
+    }
+
+    fn sum_superblock(&self, sb: &mut [u8]) {
         if self.sb.csum_seed.is_some() {
             let sum = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
             set32(sb, superblock::CHECKSUM_AT, sum);
         }
-        Ok(())
     }
 
     /// Has the superblock say that the filesystem has errors, so that the next
     /// `e2fsck` looks at all of it.
     pub(super) fn mark_errors(&mut self) -> Result<(), Error> {
-        let sb = self.sb_mut()?;
-        let state = le16(sb, STATE_AT) | ERROR_FS;
-        set16(sb, STATE_AT, state);
+        set_errors(self.sb_mut()?);
         Ok(())
+    }
+}
+
+impl<S: BlockDevice> Filesystem<S> {
+    /// Has the superblock in its place tell of `faults`, past the journal, and
+    /// changes nothing else there: for a filesystem that ended its changes,
+    /// whose next mount replays what the journal has. It then tells, too, what
+    /// a commit told, or would have. No commit or checkpoint is on its way.
+    pub fn tell_faults_in_place(&self, faults: &Faults) -> Result<(), Error> {
+        let (number, at) = self.superblock_place();
+        let (offset, len) = (number << self.sb.block_shift, self.sb.block_size as usize);
+        let mut bytes = copy_of(&crate::read_exact(&self.source, offset, len)?)?;
+        let sb = &mut bytes[at..at + superblock::LEN];
+        let latest = self.state.as_ref().and_then(|state| state.latest(number));
+        if let Some(latest) = latest {
+            copy_told(&latest[at..at + superblock::LEN], sb);
+        }
+        set_errors(sb);
+        faults.put(sb);
+        self.sum_superblock(sb);
+        self.source.write_durable(&[(offset, &bytes)])
     }
 }

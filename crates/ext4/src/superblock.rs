@@ -96,6 +96,17 @@ pub enum DataMode {
     Writeback,
 }
 
+/// What is to come of a filesystem in which damage was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnError {
+    /// It goes on.
+    Continue,
+    /// It takes no changes any more.
+    RemountRo,
+    /// The machine panics.
+    Panic,
+}
+
 /// What the superblock asks of whoever mounts the filesystem without saying
 /// otherwise, as `tune2fs -o` and `tune2fs -E mount_opts` set it.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +115,7 @@ pub struct Defaults {
     /// New files get the group of their directory.
     pub grpid: bool,
     pub discard: bool,
+    pub on_error: OnError,
     /// Mount options in text, NUL-padded.
     options: [u8; 64],
 }
@@ -122,6 +134,12 @@ impl Defaults {
             },
             grpid: flags & BSDGROUPS != 0,
             discard: flags & DISCARD != 0,
+            // As on Linux, whatever is none of them stops the changes.
+            on_error: match le16(b, 0x3C) {
+                1 => OnError::Continue,
+                3 => OnError::Panic,
+                _ => OnError::RemountRo,
+            },
             options: b[0x200..0x240].try_into().expect("64 bytes"),
         }
     }
