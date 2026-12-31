@@ -2,7 +2,7 @@ extern crate std;
 
 use std::{format, string::String, vec, vec::Vec};
 
-use crate::{Broken, Opener, Packer, PAGE};
+use crate::{Broken, Zstd, MARGIN, PAGE};
 
 type Page = [u8; PAGE];
 
@@ -113,11 +113,8 @@ fn blocks() -> Vec<(&'static str, &'static [u8])> {
     .to_vec()
 }
 
-fn tools() -> (Packer, Opener) {
-    (
-        Packer::new().expect("there is memory"),
-        Opener::new().expect("there is memory"),
-    )
+fn zstd() -> Zstd {
+    Zstd::new().expect("there is memory")
 }
 
 /// A page with parts of others, repeats and noise.
@@ -147,9 +144,9 @@ fn mixed(rng: &mut Rng, known: &[(&str, Page)]) -> Page {
     page
 }
 
-fn packed(packer: &mut Packer, page: &Page) -> Vec<u8> {
+fn packed(zstd: &mut Zstd, page: &Page) -> Vec<u8> {
     let mut out = vec![0; 2 * PAGE];
-    let len = packer.pack(page, &mut out).expect("there is room");
+    let len = zstd.pack(page, &mut out).expect("there is room");
     out.truncate(len);
     out
 }
@@ -166,27 +163,27 @@ fn write_known_pages() {
 
 #[test]
 fn opens_blocks_of_the_other_zstd() {
-    let (_, mut opener) = tools();
+    let mut zstd = zstd();
     let known = known();
     for (name, block) in blocks() {
         let (of, _) = name.rsplit_once('.').expect("it has a level");
         let (_, wanted) = known.iter().find(|(name, _)| *name == of).expect("a page");
         let mut page = [0xaa; PAGE];
-        assert_eq!(opener.open(block, &mut page), Ok(()), "{name}");
+        assert_eq!(zstd.open(block, &mut page), Ok(()), "{name}");
         assert!(page == *wanted, "{name} is another page");
     }
 }
 
 #[test]
 fn opens_what_it_packs() {
-    let (mut packer, mut opener) = tools();
+    let mut zstd = zstd();
     let known = known();
     let mut rng = Rng(2);
     let more: Vec<Page> = (0..3000).map(|_| mixed(&mut rng, &known)).collect();
     let mut out = [0; PAGE];
     for page in known.iter().map(|(_, page)| page).chain(&more) {
-        let block = packed(&mut packer, page);
-        assert_eq!(opener.open(&block, &mut out), Ok(()));
+        let block = packed(&mut zstd, page);
+        assert_eq!(zstd.open(&block, &mut out), Ok(()));
         assert!(out == *page);
         assert!(block.len() < PAGE + 16, "it came to {} bytes", block.len());
     }
@@ -194,7 +191,7 @@ fn opens_what_it_packs() {
 
 #[test]
 fn packs_about_as_well_as_the_other_zstd() {
-    let (mut packer, _) = tools();
+    let mut zstd = zstd();
     let blocks = blocks();
     let mut long = Vec::new();
     for (name, page) in known() {
@@ -202,7 +199,7 @@ fn packs_about_as_well_as_the_other_zstd() {
         let Some((_, other)) = blocks.iter().find(|(name, _)| *name == first) else {
             continue;
         };
-        let (own, other) = (packed(&mut packer, &page).len(), other.len());
+        let (own, other) = (packed(&mut zstd, &page).len(), other.len());
         if own > other * 11 / 10 + 8 {
             long.push((name, own, other));
         }
@@ -215,18 +212,18 @@ fn packs_about_as_well_as_the_other_zstd() {
 
 #[test]
 fn packs_where_there_is_room() {
-    let (mut packer, mut opener) = tools();
+    let mut zstd = zstd();
     for (name, page) in known() {
-        let whole = packed(&mut packer, &page).len();
-        for room in (0..whole + 8).step_by(7).chain([whole + 8]) {
+        let whole = packed(&mut zstd, &page).len();
+        for room in (0..whole + MARGIN).step_by(7).chain([whole + MARGIN]) {
             let mut out = vec![0; room];
-            let Some(len) = packer.pack(&page, &mut out) else {
-                assert!(room < whole + 8, "{name} has no room in {room}");
+            let Some(len) = zstd.pack(&page, &mut out) else {
+                assert!(room < whole + MARGIN, "{name} has no room in {room}");
                 continue;
             };
             assert!(len >= whole, "{name} is shorter in {room}");
             let mut again = [0; PAGE];
-            assert_eq!(opener.open(&out[..len], &mut again), Ok(()));
+            assert_eq!(zstd.open(&out[..len], &mut again), Ok(()));
             assert!(again == page, "{name} is another page in {room}");
         }
     }
@@ -236,12 +233,12 @@ fn packs_where_there_is_room() {
 /// may come of it than a whole page or that it is broken.
 #[test]
 fn damaged_blocks_are_a_page_or_broken() {
-    let (mut packer, mut opener) = tools();
+    let mut zstd = zstd();
     let known = known();
     let mut rng = Rng(3);
     let mut all: Vec<Vec<u8>> = blocks().iter().map(|(_, block)| block.to_vec()).collect();
-    all.extend(known.iter().map(|(_, page)| packed(&mut packer, page)));
-    all.extend((0..50).map(|_| packed(&mut packer, &mixed(&mut rng, &known))));
+    all.extend(known.iter().map(|(_, page)| packed(&mut zstd, page)));
+    all.extend((0..50).map(|_| packed(&mut zstd, &mixed(&mut rng, &known))));
     let mut broken = 0;
     for _ in 0..200_000 {
         let mut block = all[rng.below(all.len())].clone();
@@ -255,14 +252,14 @@ fn damaged_blocks_are_a_page_or_broken() {
                 _ => block.truncate(at + 1),
             }
         }
-        broken += look(&mut opener, &block);
+        broken += look(&mut zstd, &block);
     }
     assert!(broken > 100_000, "only {broken} were found out");
 }
 
 #[test]
 fn random_blocks_are_a_page_or_broken() {
-    let (_, mut opener) = tools();
+    let mut zstd = zstd();
     let mut rng = Rng(4);
     let broken: usize = (0..200_000)
         .map(|_| {
@@ -275,16 +272,16 @@ fn random_blocks_are_a_page_or_broken() {
                 *second &= 0x3f;
                 *third &= 0x0f;
             }
-            look(&mut opener, &block)
+            look(&mut zstd, &block)
         })
         .sum();
     assert!(broken > 190_000, "only {broken} were found out");
 }
 
 /// 1 if `block` is broken.
-fn look(opener: &mut Opener, block: &[u8]) -> usize {
+fn look(zstd: &mut Zstd, block: &[u8]) -> usize {
     let mut page = [0; PAGE];
-    match opener.open(block, &mut page) {
+    match zstd.open(block, &mut page) {
         Ok(()) => 0,
         Err(Broken) => 1,
     }
@@ -292,10 +289,10 @@ fn look(opener: &mut Opener, block: &[u8]) -> usize {
 
 #[test]
 fn a_block_has_a_whole_page() {
-    let (_, mut opener) = tools();
-    assert_eq!(look(&mut opener, &[]), 1);
+    let mut zstd = zstd();
+    assert_eq!(look(&mut zstd, &[]), 1);
     // No literal and no sequence, and one byte 4096 times.
-    assert_eq!(look(&mut opener, &[0, 0]), 1);
-    assert_eq!(look(&mut opener, &[0x0d, 0, 1, 7, 0]), 0);
-    assert_eq!(look(&mut opener, &[0x0d, 0, 1, 7, 0, 0]), 1);
+    assert_eq!(look(&mut zstd, &[0, 0]), 1);
+    assert_eq!(look(&mut zstd, &[0x0d, 0, 1, 7, 0]), 0);
+    assert_eq!(look(&mut zstd, &[0x0d, 0, 1, 7, 0, 0]), 1);
 }
