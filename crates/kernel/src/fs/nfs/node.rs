@@ -537,7 +537,10 @@ impl Node {
     /// Asks for the attributes.
     pub fn update(&self) -> Result<()> {
         let asked = self.export.next_ask();
-        let new = self.export.ask(
+        // Written in place, as each function on the way back would have a copy
+        // on the stack.
+        let mut new = Attributes::NONE;
+        let answer = self.export.ask(
             &process::cred(),
             |compound| {
                 compound.put(&self.handle);
@@ -545,14 +548,16 @@ impl Node {
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
-                answers.attributes()
+                new = answers.attributes()?;
+                Ok(())
             },
         );
         // One without a name is still what somebody has open.
-        if matches!(new, Err(Errno::ESTALE)) && self.is_removed() {
+        if matches!(answer, Err(Errno::ESTALE)) && self.is_removed() {
             return Ok(());
         }
-        self.take(&self.heard(new)?, asked);
+        self.heard(answer)?;
+        self.take(&new, asked);
         Ok(())
     }
 
