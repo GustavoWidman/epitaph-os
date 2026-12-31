@@ -1,10 +1,12 @@
 //! How many bytes are on their way between the server and its clients:
 //! requests of which only a part has arrived, those that are carried out, and
-//! answers that a client has yet to take.
+//! answers that a client has yet to take. And how many more they may be, for a
+//! client that has to wait for the server after each piece of a request is slow.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use nfsd::limits::Limits;
 use vfs::{PollEvents, Watcher};
 
 use crate::{sched::WaitQueue, time::Instant};
@@ -41,15 +43,34 @@ pub struct Traffic {
     /// Some connections wait for it to be less.
     is_awaited: AtomicBool,
     bell: Arc<Bell>,
+    /// What is left of [`Limits::windows`].
+    windows: AtomicUsize,
+    /// The longest request.
+    request: usize,
 }
 
 impl Traffic {
-    pub fn new(most: usize, bell: Arc<Bell>) -> Traffic {
+    pub fn new(limits: &Limits, bell: Arc<Bell>) -> Traffic {
         Traffic {
             bytes: AtomicUsize::new(0),
-            most,
+            most: limits.traffic,
             is_awaited: AtomicBool::new(false),
             bell,
+            windows: AtomicUsize::new(limits.windows),
+            request: limits.message(),
+        }
+    }
+
+    /// Room for a whole request in the window of one more connection, but never
+    /// more than a quarter of what is left, so that later ones get some too.
+    pub fn widen(self: &Arc<Self>) -> Wide {
+        let share = |left: usize| self.request.min(left / 4);
+        let take = |left| Some(left - share(left));
+        let (set, fetch) = (Ordering::Relaxed, Ordering::Relaxed);
+        let (Ok(left) | Err(left)) = self.windows.try_update(set, fetch, take);
+        Wide {
+            traffic: self.clone(),
+            bytes: share(left),
         }
     }
 
@@ -84,6 +105,25 @@ impl Traffic {
     /// Whether nothing large may come in addition.
     pub fn is_full(&self) -> bool {
         self.bytes() >= self.most
+    }
+}
+
+/// What a connection's window has more than others, up to its end.
+pub struct Wide {
+    traffic: Arc<Traffic>,
+    bytes: usize,
+}
+
+impl Wide {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Wide {
+    fn drop(&mut self) {
+        let windows = &self.traffic.windows;
+        windows.fetch_add(self.bytes, Ordering::Relaxed);
     }
 }
 

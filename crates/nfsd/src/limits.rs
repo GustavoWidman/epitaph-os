@@ -30,7 +30,8 @@ pub const LOCKS: u32 = 1 << 16;
 /// Owners of locks on one file, of all clients. Whoever wants another lock on it
 /// is held against each of them.
 pub const LOCKERS: u32 = 1 << 12;
-/// Bytes that a connection may have sent and nobody has taken yet.
+/// Bytes that a connection may have sent and nobody has taken yet, as long as it
+/// belongs to no session.
 pub const WINDOW: u32 = 16 << 10;
 /// The minor versions of NFS 4 that the server speaks.
 pub const MINORS: core::ops::RangeInclusive<u32> = 1..=NEWEST_MINOR;
@@ -51,6 +52,9 @@ pub struct Limits {
     pub connections: usize,
     /// Bytes of requests that have arrived and of answers that have not gone.
     pub traffic: usize,
+    /// Bytes that connections with a session may have sent beyond their
+    /// [`WINDOW`], all of them together.
+    pub windows: usize,
     /// The [bits](bit) of the [`MINORS`] that clients may use.
     pub minors: u32,
     /// How long a client that says nothing keeps what it has, in nanoseconds.
@@ -78,8 +82,9 @@ impl Limits {
     pub const LEASE: u64 = 90 * SECOND;
 
     /// Those of a machine with this many bytes of memory. All that clients can
-    /// have a server keep is a 64th of it: half of that is for state, and a
-    /// quarter each for what is on its way and for what waits in connections.
+    /// have a server keep is less than 2 percent of it: a 128th is for state, and
+    /// a 256th each for what is on its way, for what waits in connections and for
+    /// the wider windows of those with a session.
     pub fn of(memory: u64) -> Limits {
         let blocks = |share: u64| memory.checked_div(share).unwrap_or(0);
         // A whole number of blocks of files.
@@ -90,6 +95,7 @@ impl Limits {
             memory: usize::try_from(blocks(128)).unwrap_or(usize::MAX),
             connections: usize::try_from(blocks(256 * CONNECTION).max(32)).unwrap_or(usize::MAX),
             traffic: usize::try_from(blocks(256)).unwrap_or(usize::MAX),
+            windows: usize::try_from(blocks(256)).unwrap_or(usize::MAX),
             minors: MINORS.fold(0, |all, minor| all | bit(minor)),
             lease: Limits::LEASE,
             grace: Limits::LEASE,

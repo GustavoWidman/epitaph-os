@@ -51,7 +51,7 @@ use core::{
 use crate::{
     block, cmdline,
     console::print_unlocked,
-    fs::fuse,
+    fs::{fuse, nfsd},
     irq, kprintln,
     mm::{frame, PhysAddr, PAGE_SIZE},
     netdev::{intel, virtio_net},
@@ -105,6 +105,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("usb", usb::TESTS),
     ("hvc", hvc::test::TESTS),
     ("fuse", fuse::test::TESTS),
+    ("nfsd", nfsd::test::TESTS),
     ("console", console::TESTS),
     #[cfg(target_arch = "aarch64")]
     ("aarch64", crate::arch::aarch64::test::TESTS),
