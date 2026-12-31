@@ -152,7 +152,9 @@ fn ending() {
     }
 }
 
-fn pause() {
+/// Lets others run whose turn it is, between two steps of a long way. The
+/// caller holds no spin lock.
+pub fn pause() {
     if let Some(pause) = PAUSE.get() {
         pause();
     }

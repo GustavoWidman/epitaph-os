@@ -61,7 +61,12 @@ pub(crate) const MAX_NAMES: usize = 1 << 16;
 pub(crate) fn forget_names<K>(mut names: SpinLockGuard<'_, Names<K>>) -> usize {
     let gone = core::mem::take(&mut *names);
     drop(names);
-    (gone.len() * size_of::<(Vec<u8>, Option<K>)>()).div_ceil(PAGE_SIZE)
+    pages_of::<K>(gone.len())
+}
+
+/// About how many pages `count` names take.
+fn pages_of<K>(count: usize) -> usize {
+    (count * size_of::<(Vec<u8>, Option<K>)>()).div_ceil(PAGE_SIZE)
 }
 
 /// The number of a file among those of its filesystem, less than `u64::MAX`.
@@ -326,14 +331,21 @@ impl<K: Number, N: HasPages> Table<'_, K, N> {
         waits: bool,
         names: impl Fn(&N) -> &SpinLock<Names<K>>,
     ) -> usize {
+        /// How many go before the look asks whether that is enough.
+        const PIECE: usize = 64;
         self.take_from_all(
             &AtomicU64::new(0),
             want,
             waits,
-            |_| 1,
+            |file| names(file).try_lock().map_or(0, |names| names.len()),
             |file, _, visits| {
-                *visits = 0;
-                names(file).try_lock().map_or(0, forget_names)
+                let names = names(file).try_lock();
+                let gone = names.map_or(0, |mut names| names.forget(PIECE));
+                *visits = match gone {
+                    0 => 0,
+                    _ => visits.saturating_sub(gone),
+                };
+                pages_of::<K>(gone)
             },
         )
     }

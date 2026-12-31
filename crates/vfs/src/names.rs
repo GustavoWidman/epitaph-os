@@ -95,11 +95,20 @@ pub fn init(bytes: usize) {
     });
 }
 
-/// Lets go of all that the table has.
+/// Lets go of all that the table has. A full one takes hundreds of
+/// milliseconds, so others run in between. The caller holds no spin lock.
 pub(crate) fn forget_all() {
-    for bucket in TABLE.get().into_iter().flatten() {
-        let out = bucket.evict(&mut bucket.held.lock(), None, |_| true);
-        drop(out);
+    const AT_ONCE: usize = 64;
+    for some in TABLE
+        .get()
+        .into_iter()
+        .flat_map(|table| table.chunks(AT_ONCE))
+    {
+        for bucket in some {
+            let out = bucket.evict(&mut bucket.held.lock(), None, |_| true);
+            drop(out);
+        }
+        crate::pause();
     }
 }
 

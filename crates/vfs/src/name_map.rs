@@ -66,6 +66,21 @@ impl<V> NameMap<V> {
         gone
     }
 
+    /// Lets go of up to `count` names, and returns how many went. Allocates
+    /// nothing.
+    pub fn forget(&mut self, count: usize) -> usize {
+        let mut next = || {
+            let older = self.older.as_mut().and_then(|older| older.pop_first());
+            older.or_else(|| self.recent.pop_first())
+        };
+        let gone = (0..count).map_while(|_| next()).count();
+        if self.is_empty() {
+            // An empty tree keeps its last node.
+            *self = NameMap::new();
+        }
+        gone
+    }
+
     /// Takes the next of the older names out, which are all once there are none.
     fn pop_older(&mut self) -> Option<(Vec<u8>, V)> {
         let older = self.older.get_or_insert_default();
@@ -127,6 +142,18 @@ mod tests {
                 .is_some());
             assert_eq!(map.get(b"a"), Some(&0));
         }
+    }
+
+    #[test]
+    fn a_few_go_at_a_time() {
+        let mut map = full();
+        assert!(map.insert(b"more", 0, MOST).is_some());
+        assert_eq!(map.forget(0), 0);
+        // Of the older ones first, then of the recent.
+        assert_eq!(map.forget(MOST - 1), MOST - 1);
+        assert_eq!((map.len(), map.get(b"more")), (1, Some(&0)));
+        assert_eq!(map.forget(MOST), 1);
+        assert!(map.is_empty() && map.older.is_none());
     }
 
     #[test]

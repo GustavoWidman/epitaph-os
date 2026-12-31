@@ -247,6 +247,7 @@ pub fn forget_names() {
     for export in exports() {
         export.each_node(|node| {
             node.forget_names();
+            vfs::pause();
             true
         });
     }
