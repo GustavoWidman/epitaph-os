@@ -117,6 +117,12 @@ impl Records {
         self.head_len > 0 || self.fragments > 0
     }
 
+    /// How many bytes have to come at least before there can be a record. No more
+    /// than one is sure between two fragments.
+    pub fn lacks(&self) -> usize {
+        self.left.unwrap_or(1)
+    }
+
     /// Hands out bytes after which another one is where this one is: those of the
     /// record that has not ended, in as few fragments as there can be.
     pub fn begun(&self, mut each: impl FnMut(&[u8])) {
