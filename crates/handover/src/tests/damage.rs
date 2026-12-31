@@ -12,7 +12,7 @@ use std::{
 
 use super::{parse, sample, with_runs, written};
 use crate::{
-    parts::{CryptKey, MemoryDisk, Payload, Runs, TargetKind, READS},
+    parts::{CryptKey, Group, MemoryDisk, Payload, Runs, TargetKind, READS},
     section::{Found, Section, Sink, Source},
     Record, Why,
 };
@@ -107,13 +107,13 @@ fn sections(mut record: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// The version that a disk in memory needs, whatever its `section` says.
-fn version_of(section: &[u8]) -> u16 {
+/// The version that the object in `section` needs, whatever that says.
+fn version_of<T: Section>(section: &[u8]) -> u16 {
     let mut source = Source::new(iter::once(section));
-    let mut disks = Vec::<MemoryDisk>::new();
+    let mut objects = Vec::<T>::new();
     let found = Found::next(&mut source).unwrap();
-    found.read_into(&mut disks).unwrap();
-    disks[0].version()
+    found.read_into(&mut objects).unwrap();
+    objects[0].version()
 }
 
 /// `record` as a kernel writes it that has read it: without the sections that
@@ -125,9 +125,10 @@ fn rewritten(record: &[u8]) -> Vec<u8> {
             let kind = u32::from_le_bytes(section[..4].try_into().unwrap());
             let reads = READS.iter().find(|reads| reads.kind == kind).unwrap();
             rewritten.extend_from_slice(&section[..4]);
-            let version = match kind == MemoryDisk::KIND {
-                true => version_of(section),
-                false => reads.newest,
+            let version = match kind {
+                MemoryDisk::KIND => version_of::<MemoryDisk>(section),
+                Group::KIND => version_of::<Group>(section),
+                _ => reads.newest,
             };
             rewritten.extend_from_slice(&version.to_le_bytes());
             rewritten.extend_from_slice(&section[6..]);

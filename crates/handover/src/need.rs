@@ -196,6 +196,8 @@ pub struct Costs {
     pub fuse_lock_owner: u64,
     /// A control group, but for the bytes of its name.
     pub control_group: u64,
+    /// What a group sent to one disk, and its weight for that.
+    pub group_disk: u64,
     /// Frames in a row that one of them pays for.
     pub payer: u64,
     /// A swap area, each of its slots and each piece of its file.
@@ -804,6 +806,7 @@ impl Record {
         let groups = self.control_groups.iter();
         let names = groups.clone().map(|group| 2 * group.name.0.len());
         let files = self.group_files.iter();
+        let disks = self.group_disks.iter().map(|own| own.disks.len());
         let inodes = files.clone().map(|file| &file.inode);
         let inodes = groups.map(|group| &group.directory).chain(inodes);
         let attributes = inodes.flat_map(|inode| &inode.attributes);
@@ -812,6 +815,7 @@ impl Record {
             .map(|one| one.name.0.len() + one.value.0.len());
         self.control_groups.len() as u64 * costs.control_group
             + files.len() as u64 * costs.inode
+            + disks.sum::<usize>() as u64 * costs.group_disk
             + attributes.count() as u64 * costs.attribute
             + (names.sum::<usize>() + bytes.sum::<usize>()) as u64 * costs.byte
     }
@@ -1036,6 +1040,7 @@ impl Costs {
             fuse_open: 0,
             fuse_lock_owner: 0,
             control_group: 0,
+            group_disk: 0,
             payer: 0,
             swap_area: 0,
             swap_slot: 0,
@@ -1281,6 +1286,7 @@ mod tests {
             let mut record = record.clone();
             record.control_groups.clear();
             record.group_files.clear();
+            record.group_disks.clear();
             record
         };
         let count = |change: fn(&mut Costs)| {
@@ -1288,6 +1294,7 @@ mod tests {
             count(&record) - count(&without)
         };
         assert_eq!(count(|costs| costs.inode = 1), 1);
+        assert_eq!(count(|costs| costs.group_disk = 1), 2);
         // A group and one of its files have the same.
         assert_eq!(count(|costs| costs.attribute = 1), 2);
         let of_attributes = 2 * ("user.delegate".len() + "1".len());

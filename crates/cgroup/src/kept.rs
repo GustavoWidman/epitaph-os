@@ -12,11 +12,13 @@ use abi::Errno;
 use super::{
     cpu,
     cpuset::{Asked, Cpuset},
+    io::Weights,
     memory::{self, Events},
     Controllers, Id, Result, Tree, PIDS_MAX, ROOT,
 };
 
-/// A group without those in it and without its name, which takes memory.
+/// A group without those in it, and without its name and its
+/// [weights](Tree::io_weights) for disks, which take memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
     pub id: Id,
@@ -177,6 +179,13 @@ impl<T: Clone> Tree<T> {
         Ok(())
     }
 
+    /// Has group `id` go on with the `weights` of another kernel, for disks that
+    /// are there.
+    pub fn go_on_with_weights(&mut self, id: Id, mut weights: Weights) {
+        weights.disks.sort_unstable();
+        self.group_mut(id).io = weights;
+    }
+
     /// Makes a group below `parent` with nobody in it, where it rests if it is
     /// to `freeze`.
     fn put(
@@ -220,7 +229,8 @@ mod tests {
     const ALL: Controllers = Controllers::CPU
         .with(Controllers::MEMORY)
         .with(Controllers::PIDS)
-        .with(Controllers::CPUSET);
+        .with(Controllers::CPUSET)
+        .with(Controllers::IO);
     const CPUS: u64 = 0b1111;
 
     fn tree() -> Tree<Id> {
@@ -228,11 +238,11 @@ mod tests {
     }
 
     /// What is written to the files, with what each takes and refuses.
-    const WRITES: [(File, &[&str]); 21] = [
+    const WRITES: [(File, &[&str]); 22] = [
         (
             File::SubtreeControl,
             &[
-                "+cpu", "-cpu", "+memory", "-memory", "+pids", "+cpuset", "-cpuset",
+                "+cpu", "-cpu", "+memory", "-memory", "+pids", "+cpuset", "-cpuset", "+io", "-io",
             ],
         ),
         (File::MaxDepth, &["max", "0", "3"]),
@@ -254,6 +264,10 @@ mod tests {
         (File::MemoryOomGroup, &["0", "1"]),
         (File::MemoryReclaim, &["1M"]),
         (File::PidsMax, &["max", "0", "4", "4194304"]),
+        (
+            File::IoWeight,
+            &["7", "default 300", "8:16 20", "8:0 30", "8:16 default"],
+        ),
         (File::Type, &["threaded"]),
     ];
 
@@ -388,6 +402,7 @@ mod tests {
             let (kept, name) = (old.kept(id), old.name(id));
             new.go_on(kept.clone(), name.to_vec(), id).unwrap();
             assert_eq!((new.kept(id), new.name(id)), (kept, name));
+            new.go_on_with_weights(id, old.io_weights(id).clone());
             next = old.after(id);
         }
         new.go_on_after(old.last());
