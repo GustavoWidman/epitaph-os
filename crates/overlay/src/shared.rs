@@ -460,5 +460,6 @@ pub fn forget(wanted: impl Fn(&Node) -> bool) {
         if wanted(&dir) {
             dir.forget_all();
         }
+        vfs::pause();
     }
 }

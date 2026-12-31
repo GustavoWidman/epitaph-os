@@ -965,7 +965,10 @@ impl Connection {
 
     /// Forgets every name in every directory.
     pub fn forget_names(&self) {
-        self.each_node(|node| node.forget_names());
+        self.each_node(|node| {
+            node.forget_names();
+            vfs::pause();
+        });
     }
 
     /// Forgets the names of the nodes `ids` that only names keep.
