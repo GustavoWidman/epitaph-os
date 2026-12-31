@@ -1,6 +1,10 @@
 //! Where clients are, and which place has the most of something.
 
-use core::cmp::Reverse;
+use core::{
+    cmp::Reverse,
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 /// The address of a machine. Those of IPv4 are written as IPv6 has them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,6 +34,15 @@ impl Address {
             bytes.iter_mut().skip(8).for_each(|byte| *byte = 0);
         }
         Place(bytes)
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.as_v4() {
+            Some(bytes) => Ipv4Addr::from(bytes).fmt(f),
+            None => Ipv6Addr::from(self.0).fmt(f),
+        }
     }
 }
 

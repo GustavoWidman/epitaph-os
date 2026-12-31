@@ -125,7 +125,9 @@ impl<K: Hash + Eq, V: Clone> Cache<K, V> {
         if let Some(question) = &mut entry.question {
             if now.saturating_sub(question.since) >= PATIENCE {
                 question.since = now;
+                question.order = self.order;
                 question.was_read = false;
+                self.order = self.order.wrapping_add(1);
             }
             return;
         }
@@ -217,6 +219,12 @@ impl<K: Hash + Eq, V: Clone> Cache<K, V> {
         }
         gone.into_iter().for_each(|place| self.remove(place));
         Ok(())
+    }
+
+    /// How often something became a question. If that changes the program has
+    /// something to read.
+    pub fn asked(&self) -> u64 {
+        self.order
     }
 
     /// Whether the program has something to read.
