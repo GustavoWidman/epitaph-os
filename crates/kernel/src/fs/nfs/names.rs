@@ -204,13 +204,24 @@ impl Node {
     pub fn find(&self, name: &[u8]) -> Result<Arc<Node>> {
         self.check_dir()?;
         self.freshen()?;
-        if let Some(found) = self.names.get(name) {
-            return found.ok_or(Errno::ENOENT);
+        match self.names.get(name) {
+            Some(found) => found.ok_or(Errno::ENOENT),
+            None => self.ask_for(name),
         }
+    }
+
+    /// [`Node::find`] for a name that is not known. Never inlined, as what the
+    /// server says of the file takes much of the stack, which is not there
+    /// while the directory is asked about.
+    #[inline(never)]
+    fn ask_for(&self, name: &[u8]) -> Result<Arc<Node>> {
         // The change comes first: what is found is at least as new.
         let change = Bitmap::of(&[Attribute::CHANGE]);
         let asked = self.export.next_ask();
         let cred = process::cred();
+        // Written in place, as each function on the way back would have a copy
+        // on the stack.
+        let (mut new_change, mut found) = (0, None);
         let answer = self.export.ask(
             &cred,
             |compound| {
@@ -223,18 +234,18 @@ impl Node {
             },
             |answers| {
                 answers.done(Operation::PUTFH)?;
-                let change = answers.attributes()?.change;
-                let found = match answers.done(Operation::LOOKUP) {
+                new_change = answers.attributes()?.change;
+                found = match answers.done(Operation::LOOKUP) {
                     Err(Failure::Status(Status::NOENT)) => None,
                     outcome => {
                         outcome?;
                         Some((read_found(answers)?, read_granted(answers)?))
                     }
                 };
-                Ok((change, found))
+                Ok(())
             },
         );
-        let (change, found) = self.heard(answer)?;
+        self.heard(answer)?;
         let node = match found {
             None => None,
             Some((found, granted)) => {
@@ -245,7 +256,7 @@ impl Node {
                 Some(node)
             }
         };
-        if !self.names.learn(change, name, node.clone()) {
+        if !self.names.learn(new_change, name, node.clone()) {
             self.expire();
         }
         node.ok_or(Errno::ENOENT)
