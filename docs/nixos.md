@@ -334,7 +334,7 @@ Other units depend on the machine configuration.
 | Boot loader seed, boot blessing and bootctl socket | `boot.loader.systemd-boot.enable` or `boot.loader.efi.canTouchEfiVariables` |
 | udev coldplug, daemon and sockets | `services.udev.enable` (on by default) |
 | Static module device list | `boot.kernel.enable` |
-| Platform log archival (pstore) | A kernel or either boot loader setting above |
+| Platform log archival (pstore) | A kernel, either boot loader setting above or [Epitaph on a machine's own disk](installed.md) |
 | Stale hibernation record cleanup | An initrd, a resume device or either boot loader setting above |
 | Repartitioning socket | `systemd.repart.enable` or `boot.initrd.systemd.repart.enable` |
 | Update completion stamp | A NixOS service sets `ConditionNeedsUpdate` or `AssertNeedsUpdate` in `unitConfig` |
