@@ -5,10 +5,12 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixDatagram;
 
 use cases::groups::{spawn_in, Group};
 use cases::identity::{expect, must};
 use cases::ip_bpf::{instruction as i, *};
+use cases::net::{set_int, SOL_SOCKET};
 use cases::pty::{self, TIOCSCTTY};
 use cases::raw::{ENOENT, EPERM};
 use cases::supervise::close;
@@ -183,11 +185,69 @@ fn entries<const N: usize>(map: i32) -> Vec<([u32; N], u64)> {
     }
 }
 
+/// Sockets with a program that counts what comes and keeps some of it, and that
+/// nobody else has.
+struct Filtered {
+    datagrams: [UdpSocket; 2],
+    messages: [UnixDatagram; 2],
+    counts: i32,
+}
+
+impl Filtered {
+    /// `SO_ATTACH_BPF` and `SO_LOCK_FILTER`.
+    const ATTACH: i32 = 50;
+    const LOCK: i32 = 44;
+
+    fn new() -> Self {
+        let counts = must(map(ARRAY, 4, 1), "an array");
+        let mut code = counting(counts);
+        // The header of a datagram counts as well.
+        code[4] = give(8 + 2);
+        let program = must(load_for(FILTER, 0, &code), "a filter");
+        let end = || must(UdpSocket::bind("127.0.0.1:0"), "a socket");
+        let own = Self {
+            datagrams: [end(), end()],
+            messages: must(UnixDatagram::pair(), "a pair").into(),
+            counts,
+        };
+        let to = must(own.datagrams[1].local_addr(), "an address");
+        must(own.datagrams[0].connect(to), "a connection");
+        for fd in [own.datagrams[1].as_raw_fd(), own.messages[1].as_raw_fd()] {
+            must(
+                set_int(&fd, SOL_SOCKET, Self::ATTACH, program),
+                "SO_ATTACH_BPF",
+            );
+        }
+        let locked = &own.messages[1];
+        must(set_int(locked, SOL_SOCKET, Self::LOCK, 1), "SO_LOCK_FILTER");
+        close(program);
+        own
+    }
+
+    fn look(&self) {
+        let before = must(value(self.counts, &[0]), "a count");
+        let [sender, receiver] = &self.datagrams;
+        let mut got = [0; 32];
+        must(sender.send(b"a datagram"), "to send");
+        let count = must(receiver.recv(&mut got), "a datagram");
+        expect(&got[..count], b"a ", "what the program keeps of it");
+        let [sender, receiver] = &self.messages;
+        must(sender.send(b"a long message"), "to send");
+        let count = must(receiver.recv(&mut got), "a message");
+        expect(&got[..count], b"a long mes", "what the program keeps of it");
+        let after = value(self.counts, &[0]);
+        expect(after, Ok(before + 2), "what the program counted");
+        let change = set_int(receiver, SOL_SOCKET, 27, 0);
+        expect(error_of(change), EPERM, "to detach it");
+    }
+}
+
 struct Scene {
     maps: Maps,
     groups: Vec<Group>,
     /// Those that only a descriptor has.
     held: Vec<i32>,
+    filtered: Filtered,
     counts: [i32; 2],
     counted: [[u64; 2]; 2],
     closed: Child,
@@ -289,6 +349,7 @@ impl Scene {
             maps,
             groups: vec![service, closed, below, alone],
             held: vec![filter],
+            filtered: Filtered::new(),
             counts,
             counted: [[0; 2]; 2],
             closed: closed_child,
@@ -398,6 +459,7 @@ impl Scene {
         }
         self.counted = counted;
         self.closed.look();
+        self.filtered.look();
 
         let bind = must(load_for(ADDRESS, BIND4, &[give(1), EXIT]), "a program");
         let [.., below, _alone] = &self.groups[..] else {
@@ -427,6 +489,7 @@ impl Scene {
         self.connected.end();
         self.groups.iter().for_each(Group::remove);
         self.held.into_iter().for_each(close);
+        drop(self.filtered);
         cases::supervise::until("the last program to go", || next_program(0).is_none());
     }
 }

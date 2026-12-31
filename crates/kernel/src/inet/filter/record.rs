@@ -1,26 +1,40 @@
 //! The filter of a socket in the record of the programs that the next kernel
-//! goes on with, as the instructions that it is made of.
+//! goes on with: the instructions that it is made of, or the number of the
+//! program.
 
 use alloc::sync::Arc;
 
 use abi::Errno;
 use bpf::{Instruction, Program, Refused};
 use handover::{
-    parts::{FilterInstruction, Holder, SocketFilter},
+    parts::{FilterInstruction, Holder, SocketFilter, SocketProgram},
     Record, Why,
 };
 
-use super::Filter;
-use crate::kexec::memory::{list_of, push};
+use super::{Attached, Filter};
+use crate::{
+    kexec::memory::{list_of, push},
+    syscall::bpf::loaded,
+};
 
 impl Filter {
     /// Adds the filter to `record` as that of `holder`, if there is anything to
     /// say of it.
     pub fn record(&self, holder: &Holder, record: &mut Record) -> Result<(), Errno> {
         let Self { program, locked } = self;
-        if program.is_none() && !locked {
-            return Ok(());
-        }
+        let program = match program.as_deref() {
+            None if !locked => return Ok(()),
+            None => None,
+            Some(Attached::Classic(program)) => Some(program),
+            Some(Attached::Extended(attached)) => {
+                let program = SocketProgram {
+                    socket: holder.clone(),
+                    is_locked: *locked,
+                    program: attached.id,
+                };
+                return push(&mut record.socket_programs, program);
+            }
+        };
         let mut left = list_of(program.as_ref().map_or(0, |program| program.len()))?;
         left.extend(
             program
@@ -38,6 +52,18 @@ impl Filter {
 
     /// The filter that `record` has of `holder`.
     pub fn arrived(holder: &Holder, record: &Record) -> Result<Self, Why> {
+        if let Some(left) = record.program_of(holder) {
+            let SocketProgram {
+                socket: _,
+                is_locked,
+                program,
+            } = left;
+            let program = loaded(*program).and_then(|own| Attached::extended(own).ok());
+            return Ok(Self {
+                program: Some(Arc::new(program.ok_or(Why::Value("no such program"))?)),
+                locked: *is_locked,
+            });
+        }
         let Some(left) = record.filter_of(holder) else {
             return Ok(Self::default());
         };
@@ -47,7 +73,7 @@ impl Filter {
             program,
         } = left;
         Ok(Self {
-            program: program_again(program)?.map(Arc::new),
+            program: program_again(program)?.map(|own| Arc::new(Attached::Classic(own))),
             locked: *is_locked,
         })
     }

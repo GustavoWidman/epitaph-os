@@ -1,4 +1,4 @@
-//! The BPF programs of control groups and their maps.
+//! The BPF programs of control groups and of sockets, and their maps.
 
 mod links;
 pub mod maps;
@@ -163,6 +163,11 @@ static LOADED: SpinLock<Loaded> = SpinLock::new(Loaded {
 struct Loaded {
     programs: BTreeMap<u32, Weak<Filter>>,
     last: u32,
+}
+
+/// The program with the number `id`, if somebody has it.
+pub fn loaded(id: u32) -> Option<Arc<Filter>> {
+    LOADED.lock().programs.get(&id)?.upgrade()
 }
 
 /// `union bpf_attr` or `struct bpf_prog_info`, at `address`.
@@ -343,7 +348,7 @@ fn load(attributes: &Attributes) -> Result {
                 Descriptor(_) => error,
                 Access(_) => Errno::EACCES,
                 Length | Complex => Errno::E2BIG,
-                Operation(_) | Result(_) | Loop(_) => Errno::EINVAL,
+                Operation(_) | Result(_) | Loop(_) | Room(_) => Errno::EINVAL,
             })
         })?;
         Program::Socket(checked)
@@ -435,7 +440,7 @@ fn file(fd: u32) -> Result<Arc<OpenFile>> {
 }
 
 /// The program that `fd` is of; `EINVAL` if it is something else.
-fn program(fd: u32) -> Result<Arc<Filter>> {
+pub(super) fn program(fd: u32) -> Result<Arc<Filter>> {
     let file = file(fd)?.ops_as::<ProgramFile>().ok_or(Errno::EINVAL)?;
     Ok(file.0.clone())
 }

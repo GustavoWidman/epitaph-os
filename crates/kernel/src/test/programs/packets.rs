@@ -22,6 +22,7 @@ use super::{
     process::{add as add_file, Order},
 };
 use crate::{
+    inet::filter::Attached,
     mm::PAGE_SIZE,
     namespace::NetNs,
     netdev::{
@@ -103,8 +104,8 @@ fn add_packet_sockets(files: &FdTable) -> TestResult {
         k: KEPT,
     }];
     let program = Program::for_packets(&program).map_err(|_| "no filter")?;
-    let program = Arc::new(program);
-    let set = receiver.change_filter(&mut |filter| filter.set(Some(program.clone())));
+    let program = Arc::new(Attached::Classic(program));
+    let set = receiver.change_filter(&mut |filter| filter.set(Some(program.clone())).map(drop));
     set.map_err(|_| "a packet socket takes no filter")?;
     label(&*receiver)?;
 

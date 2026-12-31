@@ -38,6 +38,7 @@ use crate::{
     fs::places::Places,
     inet::{
         errors::record::error_again,
+        filter::Filter,
         record::{attributes, check_attributes, inode_again},
     },
     kexec::{
@@ -169,6 +170,8 @@ impl Socket {
             domain,
             address,
             state,
+            // Follows from the state.
+            is_filtered: _,
             // The messages that count there say so.
             outstanding: _,
             // For those that wait.
@@ -186,6 +189,7 @@ impl Socket {
             _ => bound.is_some(),
         };
         let messages = self.record_messages(number, numbers, record)?;
+        self.filter().record(&Holder::unix(number), record)?;
         let mut servers = Vec::new();
         gather(&mut servers, |take| {
             if let Role::Listening { pending, .. } = &self.state.lock().role {
@@ -217,6 +221,8 @@ impl Socket {
             // Whoever waits looks again, and is there again.
             shut_out: _,
             settings,
+            // It is in a part of its own.
+            filter: _,
             read_shut,
             write_shut,
             peer: _,
@@ -506,16 +512,17 @@ fn nanos(timeout: Duration) -> u64 {
 }
 
 impl Socket {
-    /// The socket `left` in `net`, whose maker was in `domain`. It has no peer
-    /// and no messages yet.
+    /// The socket `left` of `record` in `net`, whose maker was in `domain`. It
+    /// has no peer and no messages yet.
     pub fn arrived(
         left: &parts::UnixSocket,
+        record: &Record,
         domain: Option<Domain>,
         net: NetNs,
     ) -> Result<Arc<Self>, Why> {
         // Without `..`, as whoever adds a field has to see to it here.
         let parts::UnixSocket {
-            number: _,
+            number,
             file,
             attributes,
             kind,
@@ -544,9 +551,13 @@ impl Socket {
         };
         let inode = inode_again(file, kind.protocol(), attributes)?;
         let socket = Self::made(kind, net, domain, inode);
+        let filter = Filter::arrived(&Holder::unix(*number), record)?;
+        let is_filtered = filter.is_set();
+        socket.is_filtered.store(is_filtered, Ordering::Relaxed);
         {
             let mut state = socket.state.lock();
             state.settings = Settings::arrived(options)?;
+            state.filter = filter;
             state.read_shut = *is_read_shut;
             state.write_shut = *is_write_shut;
             state.error = error_again(*error)?;

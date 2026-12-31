@@ -969,7 +969,14 @@ fn unix_sockets(
     let all = Numbered::of(
         &record.unix_sockets,
         |left| left.number,
-        |left| unix::Socket::arrived(left, domains.get(left.domain)?, views.net(left.net)?),
+        |left| {
+            unix::Socket::arrived(
+                left,
+                record,
+                domains.get(left.domain)?,
+                views.net(left.net)?,
+            )
+        },
     )?;
     for ((_, socket), left) in all.0.iter().zip(&record.unix_sockets) {
         socket.go_on_as(left, |number| all.get(number), targets)?;

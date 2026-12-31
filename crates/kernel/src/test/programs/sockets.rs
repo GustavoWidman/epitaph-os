@@ -313,9 +313,10 @@ pub fn sockets_are_gone_to_once() -> TestResult {
     let mut left = sockets(nameless::next(), nobody);
     left.truncate(2);
     left.iter_mut().for_each(|one| one.peer = None);
+    let record = machine();
     let ends = left
         .iter()
-        .map(|one| Socket::arrived(one, None, NetNs::INITIAL));
+        .map(|one| Socket::arrived(one, &record, None, NetNs::INITIAL));
     let ends = ends.collect::<Result<Vec<_>, _>>();
     let ends = ends.map_err(|_| "a socket cannot be made")?;
     let targets =

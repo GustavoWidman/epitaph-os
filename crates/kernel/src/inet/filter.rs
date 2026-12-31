@@ -1,16 +1,17 @@
-//! The filter a program puts on a socket with `SO_ATTACH_FILTER`: which
-//! packets reach its queue, and how much of each.
+//! The filter a program puts on a socket with `SO_ATTACH_FILTER` or
+//! `SO_ATTACH_BPF`: which packets reach its queue, and how much of each.
 
 pub mod record;
 
 use alloc::sync::Arc;
-use core::ops::Range;
+use core::{mem, ops::Range};
 
 use abi::Errno;
-use bpf::{Ancillary, Data, Program, Size};
+use bpf::{socket::Kind, Ancillary, Data, Program, Size};
 use net::{ip::Datagram, wire::ethernet::Tag, View};
 
 use crate::{
+    cgroup,
     namespace::Net,
     netdev::{ethernet::ethertype_of, Direction, LOOPBACK},
 };
@@ -18,24 +19,52 @@ use crate::{
 /// A socket's filter, and whether `SO_LOCK_FILTER` keeps it.
 #[derive(Clone, Default)]
 pub struct Filter {
-    program: Option<Arc<Program>>,
+    program: Option<Arc<Attached>>,
     locked: bool,
 }
 
+pub enum Attached {
+    Classic(Program),
+    /// One of `BPF_PROG_LOAD`, which is [`Kind::Filter`].
+    Extended(Arc<cgroup::Filter>),
+}
+
+impl Attached {
+    /// `EINVAL` if `program` is for something else.
+    pub fn extended(program: Arc<cgroup::Filter>) -> Result<Attached, Errno> {
+        match &program.program {
+            ::cgroup::devices::Program::Socket(own) if own.kind() == Kind::Filter => {
+                Ok(Attached::Extended(program))
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn run<D: Data + ?Sized>(&self, data: &D) -> u32 {
+        match self {
+            Attached::Classic(program) => program.run(data),
+            Attached::Extended(loaded) => match &loaded.program {
+                ::cgroup::devices::Program::Socket(program) => program.keep(&data),
+                _ => 0,
+            },
+        }
+    }
+}
+
 impl Filter {
-    /// Attaches `program`, or detaches the one there is with `None`.
-    pub fn set(&mut self, program: Option<Arc<Program>>) -> Result<(), Errno> {
+    /// Attaches `program`, or detaches the one there is with `None`. The result
+    /// is the one before it, which may go with all its maps.
+    pub fn set(&mut self, program: Option<Arc<Attached>>) -> Result<Option<Arc<Attached>>, Errno> {
         if self.locked {
             return Err(Errno::EPERM);
         }
         if program.is_none() && self.program.is_none() {
             return Err(Errno::ENOENT);
         }
-        self.program = program;
-        Ok(())
+        Ok(mem::replace(&mut self.program, program))
     }
 
-    pub fn program(&self) -> Option<&Program> {
+    pub fn program(&self) -> Option<&Attached> {
         self.program.as_deref()
     }
 
