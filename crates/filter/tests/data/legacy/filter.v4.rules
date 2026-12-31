@@ -1,0 +1,25 @@
+*filter
+:INPUT DROP [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:SERVICES - [0:0]
+:KNOWN - [0:0]
+:LAST - [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -s 10.0.0.0/24 ! -d 10.0.0.9/32 -i in+ -p tcp -j SERVICES
+-A INPUT -p udp -m udp --dport 53 -g LAST
+-A INPUT -s 10.0.0.66/32 -j RETURN
+-A INPUT -p icmp -m icmp --icmp-type 8 -m limit --limit 1/sec --limit-burst 2 -j ACCEPT
+-A INPUT -s 10.0.0.0/24 -p udp -j ACCEPT
+-A FORWARD -m mark --mark 0x1/0xff -m comment --comment "a mark" -j DROP
+-A FORWARD -f -j DROP
+-A FORWARD ! -p tcp -o out0 -j REJECT --reject-with icmp-host-prohibited
+-A OUTPUT -d 10.0.0.66/32 -j RETURN
+-A OUTPUT -d 10.0.0.0/24 -m statistic --mode nth --every 2 --packet 0 -j DROP
+-A SERVICES -p tcp -m multiport --dports 22,80:81 -j KNOWN
+-A SERVICES -j LOG --log-prefix "other: "
+-A KNOWN -s 10.0.0.7/32 -j DROP
+-A KNOWN -p tcp -m tcp --dport 22 -j RETURN
+-A KNOWN -j ACCEPT
+-A LAST -s 10.0.0.53/32 -j ACCEPT
+COMMIT

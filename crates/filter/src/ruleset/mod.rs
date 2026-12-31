@@ -18,6 +18,7 @@ use crate::{
     data::Chains,
     expr::{Counter, Expression, Kind, Op, Use},
     hooks::Hooks,
+    legacy::Tables,
     set::{Elements, Set, View},
     wire::Result,
 };
@@ -344,6 +345,26 @@ pub struct Table {
 }
 
 impl Table {
+    /// One with nothing in it, which stands for a legacy table where an
+    /// expression asks for its own.
+    pub(crate) fn frame(family: u8, name: &[u8]) -> Table {
+        Table {
+            family,
+            name: name.into(),
+            handle: 0,
+            flags: 0,
+            userdata: Blob::default(),
+            owner: None,
+            last: 0,
+            chains: Places::default(),
+            chain_names: Directory::default(),
+            sets: Places::default(),
+            set_names: Directory::default(),
+            objects: Places::default(),
+            object_names: Directory::default(),
+        }
+    }
+
     /// How many bytes a copy of it takes.
     fn copied(&self) -> usize {
         let things = self.chains.copied() + self.sets.copied() + self.objects.copied();
@@ -439,6 +460,8 @@ pub struct Ruleset {
     /// The same of the elements that come and go without a batch.
     live: Arc<AtomicUsize>,
     pub hooks: Arc<Hooks>,
+    /// The tables of `iptables-legacy`.
+    pub legacy: Tables,
 }
 
 /// What a namespace may have. It counts for what programs and packets add, not

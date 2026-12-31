@@ -28,6 +28,7 @@ use crate::{
     expr::{self, Build, Counter, Expression, Kind, Place, Use},
     hooks::Hooks,
     ipset::Allowance,
+    legacy::{self, Which},
     meter::Meter,
     set::{flag, Changed, Element, Elements, Expiry, Fixed, Leaving, Set, Shape, View},
     wire::{blame, Asker, Attrs, Generic, Refused, Result},
@@ -572,8 +573,17 @@ impl<'a> Batch<'a> {
         self.host.ipsets()
     }
 
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// What the ruleset counts for as it is.
+    pub(crate) fn cost(&self) -> usize {
+        self.ruleset.cost
+    }
+
     /// Counts what something new takes, or fails when it is too much.
-    pub(super) fn charge(&mut self, cost: usize) -> Result<()> {
+    pub(crate) fn charge(&mut self, cost: usize) -> Result<()> {
         if self.ruleset.cost + cost > self.limits.memory {
             return Err(Errno::ENOMEM.into());
         }
@@ -1226,6 +1236,7 @@ impl<'a> Batch<'a> {
         let mut build = Build {
             batch: self,
             table,
+            legacy: None,
             family,
             stored: Default::default(),
             compat,
@@ -2349,6 +2360,50 @@ impl Walk<'_> {
 struct Steps {
     chains: BTreeMap<u32, u64>,
     sets: BTreeMap<u32, u64>,
+}
+
+impl Batch<'_> {
+    /// The ruleset with the legacy table that `make` gives, in the place of the
+    /// one that there may be. `make` gets the serial of that, by which it stays
+    /// where it is among the hooks, or a new one. Nobody hears of it, and the
+    /// generation stays, as nothing of `nf_tables` changes.
+    pub(crate) fn change_legacy(
+        ruleset: &Ruleset,
+        v6: bool,
+        which: Which,
+        host: &dyn Host,
+        limits: Limits,
+        make: impl FnOnce(&mut Batch, u64) -> Result<legacy::Table>,
+    ) -> Result<Ruleset> {
+        let asker = Asker {
+            port: 0,
+            pid: 0,
+            name: [0; 16],
+        };
+        let mut batch = Batch::new(ruleset, &asker, host, limits, false);
+        let serial = match ruleset.legacy.get(v6, which) {
+            Some(old) => {
+                batch.free(old.cost);
+                old.serial
+            }
+            None => {
+                batch.ruleset.hooked += 1;
+                batch.ruleset.hooked
+            }
+        };
+        let table = make(&mut batch, serial)?;
+        batch.ruleset.legacy.put(table);
+        let meter = core::mem::replace(&mut batch.meter, Meter::without_end());
+        batch.finish(&meter)?;
+        let cost = batch.ruleset.cost;
+        let sets = host.ipsets();
+        if sets.is_some_and(|sets| !sets.rules(ruleset.cost, cost, limits.memory)) {
+            return Err(Errno::ENOMEM.into());
+        }
+        let (mut new, ..) = batch.commit();
+        new.generation = ruleset.generation;
+        Ok(new)
+    }
 }
 
 impl Build<'_, '_> {
