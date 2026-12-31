@@ -21,7 +21,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     mem,
     ops::Range,
-    sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use abi::Errno;
@@ -34,7 +34,11 @@ use super::{
     user::{Access, Fault},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
-use crate::{process::Mm, sync::IrqSpinLock};
+use crate::{
+    process::{signal, Mm},
+    sched,
+    sync::IrqSpinLock,
+};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// How many pages a fault maps at once, of those that the owner has.
@@ -194,6 +198,91 @@ impl Memory {
         }
         drop(slots);
         Ok(Filled::Page)
+    }
+
+    /// Whether `mm` is the owner's.
+    pub fn is_of(&self, mm: &Mm) -> bool {
+        mm.has_root(&self.owner)
+    }
+
+    /// The slot that has `guest`, if any.
+    pub fn slot_at(&self, guest: u64) -> Option<Slot> {
+        self.tables.slots.lock().at(guest).copied()
+    }
+
+    /// The entry of the guest's own page tables at `guest`, of eight bytes if
+    /// `is_wide` and otherwise of four, read as the CPU does, or `None` where
+    /// the guest has no memory. `mm` is the owner's, and the caller holds
+    /// nothing.
+    pub fn read_entry(&self, mm: &Mm, guest: u64, is_wide: bool) -> Result<Option<u64>, Errno> {
+        self.with_word(mm, guest, false, |word| match is_wide {
+            // SAFETY: the word is aligned and in memory, which stays the
+            // guest's meanwhile. All others that store there are programs, or
+            // the guest.
+            true => unsafe { AtomicU64::from_ptr(word.cast()) }.load(Ordering::Acquire),
+            // SAFETY: as above.
+            false => unsafe { AtomicU32::from_ptr(word.cast()) }
+                .load(Ordering::Acquire)
+                .into(),
+        })
+    }
+
+    /// Makes such an entry `new` if it is `old`, and says whether it was.
+    pub fn replace_entry(
+        &self,
+        mm: &Mm,
+        guest: u64,
+        is_wide: bool,
+        [old, new]: [u64; 2],
+    ) -> Result<Option<bool>, Errno> {
+        let (done, not) = (Ordering::AcqRel, Ordering::Relaxed);
+        self.with_word(mm, guest, true, |word| match is_wide {
+            // SAFETY: as in `read_entry`, and the guest may store there.
+            true => unsafe { AtomicU64::from_ptr(word.cast()) }
+                .compare_exchange(old, new, done, not)
+                .is_ok(),
+            // SAFETY: as above.
+            false => unsafe { AtomicU32::from_ptr(word.cast()) }
+                .compare_exchange(old as u32, new as u32, done, not)
+                .is_ok(),
+        })
+    }
+
+    /// Calls `f` with where the kernel has the word at `guest`, once the guest
+    /// has it.
+    fn with_word<R>(
+        &self,
+        mm: &Mm,
+        guest: u64,
+        is_store: bool,
+        f: impl Fn(*mut u8) -> R,
+    ) -> Result<Option<R>, Errno> {
+        // Entries are where their size has them.
+        let guest = guest & !3;
+        loop {
+            {
+                // Nobody has the frame before the entry for it is gone, for
+                // which it takes the lock.
+                let _slots = self.tables.slots.lock();
+                match paging::query(self.tables.top, VirtAddr::new(guest)) {
+                    Some((frame, flags)) if !is_store || flags.contains(PageFlags::WRITE) => {
+                        let word = PhysAddr::new(frame.as_u64() + guest % PAGE);
+                        return Ok(Some(f(word.to_virt().as_ptr())));
+                    }
+                    _ => {}
+                }
+            }
+            let filled = self.fill(mm, guest, is_store, |at, access| {
+                mm.with_faults(|space| space.handle_fault(at, access))
+            })?;
+            if filled == Filled::Device {
+                return Ok(None);
+            }
+            if signal::pending() {
+                return Err(Errno::EINTR);
+            }
+            sched::reschedule_if_needed();
+        }
     }
 
     /// The frame that the guest has at `guest`, and whether it takes stores.
