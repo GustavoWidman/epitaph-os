@@ -7,6 +7,8 @@
 
 use abi::Errno;
 
+use crate::record::field;
+
 /// The size of the first version.
 const FIRST: usize = 64;
 /// A size above this is no structure of any version.
@@ -16,15 +18,10 @@ const MOST: usize = 4096;
 /// `/sys/bus/event_source/devices` says which type its events have.
 pub const SOFTWARE: u32 = 1;
 
-/// The bits of `sample_type`.
-mod sample {
-    pub const BRANCH_STACK: u64 = 1 << 11;
-    pub const READ: u64 = 1 << 4;
-    pub const TID: u64 = 1 << 1;
-    /// `IP` to `IDENTIFIER`, but for what a branch stack, a weight and a data
-    /// source are, which a processor's own counters alone can tell.
-    pub const KNOWN: u64 = ((1 << 14) - 1) & !BRANCH_STACK | 1 << 16;
-}
+/// The fields of a sample that there are: `IP` to `STACK_USER`, and
+/// `IDENTIFIER`. What a branch stack, a weight and a data source are, a
+/// processor's own counters alone can tell.
+const FIELDS: u64 = (((1 << 14) - 1) & !field::BRANCH_STACK) | field::IDENTIFIER;
 
 /// The bits of the flag word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,13 +34,27 @@ impl Flags {
     pub const EXCLUSIVE: Flags = Flags(1 << 3);
     pub const EXCLUDE_USER: Flags = Flags(1 << 4);
     pub const EXCLUDE_KERNEL: Flags = Flags(1 << 5);
+    pub const EXCLUDE_IDLE: Flags = Flags(1 << 7);
+    pub const MMAP: Flags = Flags(1 << 8);
+    pub const COMM: Flags = Flags(1 << 9);
     pub const FREQ: Flags = Flags(1 << 10);
     pub const ENABLE_ON_EXEC: Flags = Flags(1 << 12);
+    pub const TASK: Flags = Flags(1 << 13);
+    pub const WATERMARK: Flags = Flags(1 << 14);
+    pub const MMAP_DATA: Flags = Flags(1 << 17);
+    pub const SAMPLE_ID_ALL: Flags = Flags(1 << 18);
+    pub const EXCLUDE_CALLCHAIN_KERNEL: Flags = Flags(1 << 21);
+    pub const EXCLUDE_CALLCHAIN_USER: Flags = Flags(1 << 22);
+    pub const MMAP2: Flags = Flags(1 << 23);
+    pub const COMM_EXEC: Flags = Flags(1 << 24);
     pub const USE_CLOCKID: Flags = Flags(1 << 25);
+    pub const CONTEXT_SWITCH: Flags = Flags(1 << 26);
+    const WRITE_BACKWARD: Flags = Flags(1 << 27);
     pub const NAMESPACES: Flags = Flags(1 << 28);
     const AUX_OUTPUT: Flags = Flags(1 << 31);
     const CGROUP: Flags = Flags(1 << 32);
     const TEXT_POKE: Flags = Flags(1 << 33);
+    const BUILD_ID: Flags = Flags(1 << 34);
     pub const INHERIT_THREAD: Flags = Flags(1 << 35);
     pub const REMOVE_ON_EXEC: Flags = Flags(1 << 36);
     const SIGTRAP: Flags = Flags(1 << 37);
@@ -51,8 +62,15 @@ impl Flags {
     const END: u32 = 38;
 
     /// What nothing here does.
-    const REFUSED: Flags =
-        Flags(Self::AUX_OUTPUT.0 | Self::CGROUP.0 | Self::TEXT_POKE.0 | Self::SIGTRAP.0);
+    const REFUSED: Flags = Flags(
+        Self::WRITE_BACKWARD.0
+            | Self::NAMESPACES.0
+            | Self::AUX_OUTPUT.0
+            | Self::CGROUP.0
+            | Self::TEXT_POKE.0
+            | Self::BUILD_ID.0
+            | Self::SIGTRAP.0,
+    );
 
     pub const fn has(self, flag: Flags) -> bool {
         self.0 & flag.0 != 0
@@ -90,6 +108,15 @@ pub enum Clock {
     Tai,
 }
 
+/// When the program is told that there are records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wakeup {
+    /// After so many samples. After none, at each half of the ring.
+    Samples(u32),
+    /// After so many bytes.
+    Bytes(u32),
+}
+
 /// What a program asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attr {
@@ -101,6 +128,14 @@ pub struct Attr {
     pub read_format: u64,
     pub flags: Flags,
     pub clock: Clock,
+    pub wakeup: Wakeup,
+    /// The registers of the program that a sample has, a bit for each by its
+    /// number.
+    pub registers: u64,
+    /// How many bytes of the stack of the program a sample has.
+    pub stack: u32,
+    /// The most calls of a chain, or 0 for as many as the kernel lets it have.
+    pub depth: u16,
 }
 
 impl Attr {
@@ -131,6 +166,13 @@ impl Attr {
             read_format: long(32),
             flags,
             clock: clock(flags, word(92) as i32)?,
+            wakeup: match flags.has(Flags::WATERMARK) {
+                true => Wakeup::Bytes(word(48)),
+                false => Wakeup::Samples(word(48)),
+            },
+            registers: long(80),
+            stack: word(88),
+            depth: u16::from_ne_bytes([whole[108], whole[109]]),
         };
         attr.check()?;
         Ok(attr)
@@ -140,8 +182,10 @@ impl Attr {
         let Attr {
             sample_type, flags, ..
         } = *self;
-        let samples_branches = sample_type & sample::BRANCH_STACK != 0;
-        if sample_type & !(sample::KNOWN | sample::BRANCH_STACK) != 0
+        let has = |field| sample_type & field != 0;
+        let has_odd_stack = self.stack >= 0xffff || !self.stack.is_multiple_of(8);
+        if sample_type & !(FIELDS | field::BRANCH_STACK) != 0
+            || has(field::STACK_USER) && has_odd_stack
             || self.read_format & !crate::Format::KNOWN != 0
             || flags.has(Flags::INHERIT_THREAD) && !flags.has(Flags::INHERIT)
             || flags.has(Flags::REMOVE_ON_EXEC) && flags.has(Flags::ENABLE_ON_EXEC)
@@ -149,12 +193,13 @@ impl Attr {
         {
             return Err(Errno::EINVAL);
         }
-        // A sample of a counter that others count into says whose part it has.
-        let reads = sample_type & sample::READ != 0;
-        if flags.has(Flags::INHERIT) && reads && sample_type & sample::TID == 0 {
+        // A sample of a counter that others count into would say whose part it
+        // has. None says what the counters of a group have.
+        let reads = has(field::READ);
+        if reads && (self.samples() || flags.has(Flags::INHERIT) && !has(field::TID)) {
             return Err(Errno::EINVAL);
         }
-        match samples_branches {
+        match has(field::BRANCH_STACK) {
             true => Err(Errno::EOPNOTSUPP),
             false => Ok(()),
         }
@@ -172,6 +217,34 @@ impl Attr {
 
     pub fn has(&self, flag: Flags) -> bool {
         self.flags.has(flag)
+    }
+
+    /// Whether a sample has `field`, one of [`field`](mod@field).
+    pub fn has_field(&self, field: u64) -> bool {
+        self.sample_type & field != 0
+    }
+
+    /// `EINVAL` if a sample is to have registers that are none of `known`, or no
+    /// register at all.
+    pub fn check_registers(&self, known: u64) -> Result<(), Errno> {
+        let is_right = self.registers != 0 && self.registers & !known == 0;
+        match self.has_field(field::REGS_USER) && !is_right {
+            true => Err(Errno::EINVAL),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether it wants records of what threads do beside what it counts.
+    pub fn wants_records(&self) -> bool {
+        let wanted = [
+            Flags::MMAP,
+            Flags::MMAP2,
+            Flags::MMAP_DATA,
+            Flags::COMM,
+            Flags::TASK,
+            Flags::CONTEXT_SWITCH,
+        ];
+        wanted.iter().any(|&flag| self.has(flag))
     }
 
     /// Whether what happens in the kernel, or in a program, counts.
@@ -271,7 +344,7 @@ mod tests {
 
     #[test]
     fn what_nothing_does_is_refused() {
-        for flag in [31, 32, 33, 37] {
+        for flag in [27, 28, 31, 32, 33, 34, 37] {
             assert_eq!(parsed(&[(FLAGS, 1 << flag)]), Err(Errno::EINVAL), "{flag}");
         }
         assert_eq!(parsed(&[(24, 1 << 11)]), Err(Errno::EOPNOTSUPP));
@@ -295,10 +368,44 @@ mod tests {
         );
         let inherits = Flags::INHERIT.0;
         assert_eq!(
-            parsed(&[(FLAGS, inherits), (24, sample::READ)]),
+            parsed(&[(FLAGS, inherits), (24, field::READ)]),
             Err(Errno::EINVAL)
         );
-        assert!(parsed(&[(FLAGS, inherits), (24, sample::READ | sample::TID)]).is_ok());
+        assert!(parsed(&[(FLAGS, inherits), (24, field::READ | field::TID)]).is_ok());
+    }
+
+    #[test]
+    fn a_sample_does_not_read_the_group() {
+        let read = [(24, field::READ | field::TID), (16, 1000)];
+        assert_eq!(parsed(&read), Err(Errno::EINVAL));
+        assert!(parsed(&read[..1]).is_ok());
+    }
+
+    #[test]
+    fn a_stack_is_a_number_of_words_that_a_record_holds() {
+        let of = |size| parsed(&[(24, field::STACK_USER), (88, size)]).map(|attr| attr.stack);
+        assert_eq!(of(65_528), Ok(65_528));
+        assert_eq!(of(0), Ok(0));
+        for size in [4, 65_535, 65_536, 1 << 31] {
+            assert_eq!(of(size), Err(Errno::EINVAL), "{size}");
+        }
+        assert!(parsed(&[(88, 4)]).is_ok());
+    }
+
+    #[test]
+    fn registers_have_to_be_known() {
+        let of = |mask| parsed(&[(24, field::REGS_USER), (80, mask)]).unwrap();
+        assert_eq!(of(0b101).check_registers(0b111), Ok(()));
+        assert_eq!(of(0b1001).check_registers(0b111), Err(Errno::EINVAL));
+        assert_eq!(of(0).check_registers(0b111), Err(Errno::EINVAL));
+        assert_eq!(parsed(&[]).unwrap().check_registers(0b111), Ok(()));
+    }
+
+    #[test]
+    fn whoever_waits_is_told_by_samples_or_bytes() {
+        let of = |flags| parsed(&[(FLAGS, flags), (48, 7)]).unwrap().wakeup;
+        assert_eq!(of(0), Wakeup::Samples(7));
+        assert_eq!(of(Flags::WATERMARK.0), Wakeup::Bytes(7));
     }
 
     #[test]

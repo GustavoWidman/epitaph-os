@@ -84,11 +84,19 @@ impl Tally {
         self.is_on = is_on;
     }
 
+    /// Whether the event counts here and now.
+    pub fn counts(&self) -> bool {
+        self.is_on && self.here == Some(true)
+    }
+
     /// Something happened that the event counts, if it does so here and now.
-    pub fn add(&mut self, count: u64) {
-        if self.is_on && self.here == Some(true) {
+    /// Returns whether it does.
+    pub fn add(&mut self, count: u64) -> bool {
+        let counts = self.counts();
+        if counts {
             self.sum.count = self.sum.count.wrapping_add(count);
         }
+        counts
     }
 
     pub fn read(&mut self, now: u64) -> Reading {
