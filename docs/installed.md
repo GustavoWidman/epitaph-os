@@ -162,6 +162,8 @@ This needs no restart of the machine first, also not with a service manager from
 
 The kernel resets the machine when the deadline passes, [as in a boot on trial](boot.md#a-boot-on-trial). That covers a program, a driver or a CPU that hangs. A panic resets it after five seconds.
 
+What the kernel said last is in the firmware's variables then, in the form that Linux uses. NixOS puts it under `/var/lib/systemd/pstore` as it starts, with the text in `dmesg.txt`, if its kernel has the module `efi_pstore` and its systemd-pstore is on, as they are by default.
+
 After a failed boot the machine starts NixOS on every restart. It does not try Epitaph again until the next `nixos-rebuild switch` or `boot`, even of the same configuration.
 
 **The machine may then run an older generation than its profile names.** A deployment tool that switched on Epitaph sees `/nix/var/nix/profiles/system` name the generation whose boot failed, while `/run/current-system` and `/run/booted-system` name the one that runs. `epitaph-installed status`, as root, names both:

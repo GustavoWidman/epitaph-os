@@ -74,7 +74,8 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
         ])?,
     }
     let mut modules = linux_modules::disk(target);
-    modules.push("efivarfs");
+    // The second has what a kernel that failed left in the first.
+    modules.extend(["efivarfs", "efi_pstore"]);
     let modules = linux_modules::modules(target, &modules)?;
     let initramfs = build_disk_initramfs(target, "installed-linux", &modules)?;
     let initrd = dir.join("initrd");
