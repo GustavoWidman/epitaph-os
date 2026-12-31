@@ -12,7 +12,7 @@ use unit::bus::{Error, Inputs, Object};
 use unit::config::{exec, resources, Dep};
 use unit::manager::{Boot, Clock, Event};
 use unit::name::Name;
-use unit::systemctl::Usage;
+use unit::systemctl::{DiskUse, Usage};
 use unit::value::{Exit, INFINITY, SEC};
 use unit::words::Environment;
 
@@ -430,6 +430,12 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
         tasks: Some(3),
         memory: Some(4096),
         memory_peak: Some(8192),
+        disks: Some(DiskUse {
+            read_bytes: 12288,
+            reads: 2,
+            written_bytes: 4096,
+            writes: 1,
+        }),
         ..Usage::default()
     };
     let inputs = Inputs {
@@ -468,6 +474,10 @@ fn a_service_reports_its_job_then_its_invocation_and_usage() {
     assert_eq!(service["TasksCurrent"], U64(3));
     assert_eq!(service["MemoryCurrent"], U64(4096));
     assert_eq!(service["MemoryPeak"], U64(8192));
+    assert_eq!(service["IOReadBytes"], U64(12288));
+    assert_eq!(service["IOReadOperations"], U64(2));
+    assert_eq!(service["IOWriteBytes"], U64(4096));
+    assert_eq!(service["IOWriteOperations"], U64(1));
     assert_eq!(service["NFileDescriptorStore"], U32(4));
     assert_eq!(service["UID"], U32(998));
     assert_eq!(service["GID"], U32(u32::MAX));
@@ -1462,6 +1472,10 @@ mod calls {
                         | "TasksCurrent"
                         | "MemorySwapCurrent"
                         | "MemorySwapPeak"
+                        | "IOReadBytes"
+                        | "IOReadOperations"
+                        | "IOWriteBytes"
+                        | "IOWriteOperations"
                         | "MemoryAvailable"
                         | "OOMKills"
                         | "ManagedOOMKills"
@@ -3759,9 +3773,9 @@ fn a_setting_nobody_applies_has_no_property() {
     let id = world.manager.look_up(&Name::new("a.service"));
     let service = unit(&world, "a.service", "Service");
     let not_applied = [exec::NOT_APPLIED, resources::NOT_APPLIED].concat();
-    // Tools read whether these are counted. Nothing is, so false is the truth,
-    // and SettingsNotApplied still names one for a unit that asks for it.
-    let answered = ["IOAccounting", "IPAccounting"];
+    // Tools read whether the traffic is counted. It is not, so false is the
+    // truth, and SettingsNotApplied still names it for a unit that asks for it.
+    let answered = ["IPAccounting"];
     for name in &not_applied {
         match answered.contains(name) {
             true => assert_eq!(service[*name], Value::Bool(false), "{name}"),

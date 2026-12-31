@@ -649,6 +649,7 @@ impl Unit {
         if self.name.kind() == Kind::Device {
             self.job_timeout = defaults.device_timeout;
         }
+        self.resources.io_accounting = defaults.io_accounting;
         self.resources.memory_accounting = defaults.memory_accounting;
         self.resources.tasks_accounting = defaults.tasks_accounting;
         match &mut self.body {

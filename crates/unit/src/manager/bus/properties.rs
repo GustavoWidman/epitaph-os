@@ -490,7 +490,9 @@ impl<F: Files> Manager<F> {
         row("DefaultStartLimitBurst", "u", |m, _| {
             U32(m.loader.defaults().start_limit_burst)
         }),
-        row("DefaultIOAccounting", "b", |_, _| Bool(false)),
+        row("DefaultIOAccounting", "b", |m, _| {
+            Bool(m.loader.defaults().io_accounting)
+        }),
         row("DefaultIPAccounting", "b", |_, _| Bool(false)),
         row("DefaultMemoryAccounting", "b", |m, _| {
             Bool(m.loader.defaults().memory_accounting)
@@ -1189,14 +1191,12 @@ const CGROUP: Table<Unit> = &[
     row("MemoryAccounting", "b", |unit, _| {
         Bool(unit.resources.memory_accounting)
     }),
-    // Nothing counts what a unit reads, writes, sends or receives, or what it
-    // keeps in compressed swap.
-    row("IOAccounting", "b", |_, _| Bool(false)),
+    row("IOAccounting", "b", |unit, _| {
+        Bool(unit.resources.io_accounting)
+    }),
+    // Nothing counts what a unit sends or receives, or what it keeps in
+    // compressed swap.
     row("IPAccounting", "b", |_, _| Bool(false)),
-    row("IOReadBytes", "t", |_, _| U64(INFINITY)),
-    row("IOReadOperations", "t", |_, _| U64(INFINITY)),
-    row("IOWriteBytes", "t", |_, _| U64(INFINITY)),
-    row("IOWriteOperations", "t", |_, _| U64(INFINITY)),
     row("IPIngressBytes", "t", |_, _| U64(INFINITY)),
     row("IPIngressPackets", "t", |_, _| U64(INFINITY)),
     row("IPEgressBytes", "t", |_, _| U64(INFINITY)),
@@ -1310,6 +1310,18 @@ const USAGE: Table<Usage> = &[
     }),
     row("MemorySwapPeak", "t", |usage, _| {
         U64(usage.swap_peak.unwrap_or(INFINITY))
+    }),
+    row("IOReadBytes", "t", |usage, _| {
+        U64(usage.disks.map_or(INFINITY, |disks| disks.read_bytes))
+    }),
+    row("IOReadOperations", "t", |usage, _| {
+        U64(usage.disks.map_or(INFINITY, |disks| disks.reads))
+    }),
+    row("IOWriteBytes", "t", |usage, _| {
+        U64(usage.disks.map_or(INFINITY, |disks| disks.written_bytes))
+    }),
+    row("IOWriteOperations", "t", |usage, _| {
+        U64(usage.disks.map_or(INFINITY, |disks| disks.writes))
     }),
     row("MemoryAvailable", "t", |usage, _| {
         U64(usage.available.unwrap_or(INFINITY))

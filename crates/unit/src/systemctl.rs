@@ -213,6 +213,7 @@ pub struct Usage {
     pub tasks: Option<u64>,
     pub swap: Option<u64>,
     pub swap_peak: Option<u64>,
+    pub disks: Option<DiskUse>,
     /// How much more the unit may take before it meets a limit of its own or
     /// of a slice above it.
     pub available: Option<u64>,
@@ -220,6 +221,32 @@ pub struct Usage {
     pub oom_kills: Option<u64>,
     /// How often `systemd-oomd` ended the processes.
     pub managed_oom_kills: Option<u64>,
+}
+
+/// What a unit read from disks and wrote to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskUse {
+    pub read_bytes: u64,
+    pub reads: u64,
+    pub written_bytes: u64,
+    pub writes: u64,
+}
+
+impl DiskUse {
+    /// The sums of an `io.stat`, which has a line for each disk.
+    pub fn of(stat: &str) -> DiskUse {
+        let sum = |name: &str| {
+            let words = stat.split_ascii_whitespace();
+            let values = words.filter_map(|word| word.strip_prefix(name)?.strip_prefix('='));
+            values.filter_map(|value| value.parse::<u64>().ok()).sum()
+        };
+        DiskUse {
+            read_bytes: sum("rbytes"),
+            reads: sum("rios"),
+            written_bytes: sum("wbytes"),
+            writes: sum("wios"),
+        }
+    }
 }
 
 /// The scope that systemd puts itself in.
@@ -1395,6 +1422,10 @@ impl Query {
 
 /// What a unit uses, and the limits it has.
 fn print_usage(resources: &Resources, usage: &Usage, line: &mut dyn FnMut(&str, &str)) {
+    if let Some(disks) = usage.disks {
+        let [read, written] = [disks.read_bytes, disks.written_bytes].map(format_size);
+        line("IO", &format!("{read} read, {written} written"));
+    }
     if let Some(tasks) = usage.tasks {
         line(
             "Tasks",

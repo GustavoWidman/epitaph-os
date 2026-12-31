@@ -16,7 +16,7 @@ use unit::journalctl::{refusal, Reading};
 use unit::manager::{Action, Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
 use unit::system_conf::{Kernel, SystemConf};
-use unit::systemctl::{self, Call, Reply, System, Usage};
+use unit::systemctl::{self, Call, DiskUse, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{Exit, Usec, DAY, SEC};
 use unit::zone::{Zone, Zones};
@@ -842,6 +842,12 @@ struct Machine {
     processes: Vec<(Pid, String)>,
 }
 
+/// The `io.stat` of `web.service`.
+const DISKS: &str = "\
+253:0 rbytes=5242880 wbytes=8192 rios=80 wios=2 dbytes=4096 dios=1
+259:1 rbytes=1048576 wbytes=0 rios=16 wios=0 dbytes=0 dios=0
+";
+
 impl System for Machine {
     fn usage(&self, unit: &Name) -> Usage {
         match unit.as_str() {
@@ -854,6 +860,7 @@ impl System for Machine {
                 tasks: Some(3),
                 swap: Some(8192),
                 swap_peak: Some(12288),
+                disks: Some(DiskUse::of(DISKS)),
                 available: Some(1 << 30),
                 oom_kills: Some(2),
                 managed_oom_kills: Some(0),
@@ -1134,7 +1141,8 @@ fn status_tells_what_a_unit_is_doing() {
                   Active: active (running) since {since}; 1min 30s ago\n   \
                 Main PID: 100 (daemon)\n     \
                   Status: \"serving\"\n\
-             Not applied: PrivateBPF\n      \
+             Not applied: PrivateBPF\n         \
+                      IO: 6.0M read, 8.0K written\n      \
                    Tasks: 3 (limit: 4915)\n     \
                   Memory: 5.0M (peak: 6.1M)\n        \
                      CPU: 1s 234ms\n     \
@@ -1567,14 +1575,14 @@ fn what_is_not_counted_has_the_words_of_systemctl() {
     };
     let never = [
         "IOAccounting=no",
-        "IOReadBytes=[not set]",
-        "IOWriteOperations=[not set]",
         "IPAccounting=no",
         "IPEgressPackets=[no data]",
         "IPIngressBytes=[no data]",
     ];
     let mut measured = never.to_vec();
     measured.extend([
+        "IOReadBytes=6291456",
+        "IOWriteOperations=2",
         "ManagedOOMKills=0",
         "MemoryAvailable=1073741824",
         "MemorySwapCurrent=8192",
@@ -1586,6 +1594,8 @@ fn what_is_not_counted_has_the_words_of_systemctl() {
     assert_eq!(shown(&mut world, "web.service"), measured);
     let mut unmeasured = never.to_vec();
     unmeasured.extend([
+        "IOReadBytes=[not set]",
+        "IOWriteOperations=[not set]",
         "ManagedOOMKills=18446744073709551615",
         "MemoryAvailable=[not set]",
         "MemorySwapCurrent=[not set]",
@@ -1605,13 +1615,13 @@ fn what_is_not_counted_has_the_words_of_systemctl() {
         "show asks.service -p IOAccounting,IPAccounting,SettingsNotApplied",
     )
     .out;
-    for line in ["IOAccounting=no", "IPAccounting=no"] {
-        assert!(asked.contains(line), "{asked}");
+    for line in [
+        "IOAccounting=yes",
+        "IPAccounting=no",
+        "SettingsNotApplied=IPAccounting",
+    ] {
+        assert!(asked.lines().any(|it| it == line), "{asked}");
     }
-    assert!(
-        asked.contains("SettingsNotApplied=IOAccounting IPAccounting"),
-        "{asked}"
-    );
 }
 
 #[test]

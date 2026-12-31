@@ -138,6 +138,7 @@ fn says_what_is_not_followed() {
          DefaultLimitNPROC=2:1\n\
          DefaultTimeoutSec=1\n",
     );
+    assert!(defaults.io_accounting);
     assert_eq!(limit(&defaults, "NOFILE"), Some((1024, 512 << 10)));
     assert_eq!(
         problems,
