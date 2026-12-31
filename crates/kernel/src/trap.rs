@@ -11,6 +11,7 @@ use crate::{
         user::{Access, Fault},
         VirtAddr, USER_END,
     },
+    perf,
     process::{
         self, rseq,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
@@ -120,6 +121,7 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
             }
         }
         work::run();
+        perf::tidy();
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle(Holds::Nothing);
         let again = signal::deliver(frame, restart.take());

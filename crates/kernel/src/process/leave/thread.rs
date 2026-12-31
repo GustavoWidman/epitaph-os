@@ -71,6 +71,7 @@ pub fn recorded(
         cpu_next: _,
         places: _,
         parked: _,
+        perf: _,
         // What the thread is about to do or waits for. One that rests has done
         // all that it had to, and is told to look for more when it goes on.
         notify: _,

@@ -119,6 +119,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     namespace::{Identity, Namespaces, NetNs, PidNs},
+    perf,
     poll::Head,
     profile::{self, Work},
     sched::{self, with_current, Split, Task, WaitQueue},
@@ -1474,6 +1475,7 @@ impl Mm {
         };
         resolved?;
         thread.faults.count(has_read);
+        perf::fault(thread, has_read, from);
         Ok(())
     }
 
@@ -1943,6 +1945,8 @@ pub struct Thread {
     shown_time: IrqSpinLock<Split>,
     faults: FaultCounter,
     io: IoCounter,
+    /// The events that count what it does.
+    pub perf: perf::Watched,
     /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
@@ -2032,6 +2036,7 @@ impl Thread {
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),
             io: IoCounter::new(),
+            perf: perf::Watched::new(),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
             parked: Parked::new(),

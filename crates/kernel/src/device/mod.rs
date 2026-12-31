@@ -97,6 +97,8 @@ pub enum What {
     Clock,
     Processor(usize),
     Memory,
+    /// What `perf_event_open` has events of, by the type that asks for them.
+    Counters(u32),
     /// The machine itself, as its firmware describes it.
     Machine,
     /// The sensors of the device that it is on.
@@ -112,8 +114,16 @@ pub enum Subsystem {
 }
 
 impl Subsystem {
-    pub const BUSES: [&'static str; 7] =
-        ["cpu", "node", "pci", "platform", "scsi", "usb", "virtio"];
+    pub const BUSES: [&'static str; 8] = [
+        "cpu",
+        "event_source",
+        "node",
+        "pci",
+        "platform",
+        "scsi",
+        "usb",
+        "virtio",
+    ];
     pub const CLASSES: [&'static str; 15] = [
         "ata_port",
         "block",
@@ -172,6 +182,7 @@ impl What {
             What::Clock => Class("rtc"),
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
+            What::Counters(_) => Bus("event_source"),
             What::Machine => Class("dmi"),
             What::Monitor(_) => Class("hwmon"),
         })
@@ -510,6 +521,7 @@ fn add_fixed() {
         add(None, format!("cpu{cpu}"), What::Processor(cpu)).bind("processor");
     }
     add(None, "node0", What::Memory);
+    add(None, "software", What::Counters(::perf::SOFTWARE));
     if dmi::is_there() {
         add(None, "id", What::Machine);
     }

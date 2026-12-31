@@ -23,6 +23,7 @@ use crate::{
         layout::{Layout, RANDOMIZE},
         FileObject, MemoryObject,
     },
+    perf,
     sched::{self, Task},
     sync::SpinLock,
     syscall::mount::may_give_privileges,
@@ -132,6 +133,9 @@ pub fn execve(
     if let Some(old) = thread.change_resources(|resources| resources.mm.replace(new)) {
         process.leave_memory(&old);
     }
+    // Who opens an event looks whether the memory is still the same after that.
+    // So one that was opened for the old program is there to be dropped here.
+    perf::exec(current.task(), thread, !dumpable);
     thread.guard_branches();
     thread.set_cred(cred);
     thread.keyrings.lock().exec();

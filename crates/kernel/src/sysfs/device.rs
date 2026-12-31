@@ -336,6 +336,10 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
             with(&of("topology", TOPOLOGY, cpu), &of("", online, &()))
         }
         What::Memory => with(&of("", MEMORY, &()), &none),
+        What::Counters(kind) => {
+            const COUNTERS: &[File<u32>] = &[File::text("type", |kind| Ok(format!("{kind}\n")))];
+            with(&of("", COUNTERS, kind), &none)
+        }
         What::Machine => with(&dmi::Identity, &none),
         What::Monitor(monitor) => with(monitor, &none),
         _ => with(&none, &none),

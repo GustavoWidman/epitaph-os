@@ -1252,6 +1252,7 @@ dependencies = [
  "order",
  "overlay",
  "paged",
+ "perf",
  "pi",
  "pids",
  "places",

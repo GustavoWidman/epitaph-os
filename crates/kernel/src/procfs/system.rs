@@ -49,7 +49,7 @@ use crate::{
         user::layout,
     },
     namespace::{Clock, Net},
-    netdev, percpu,
+    netdev, percpu, perf,
     process::{self, coredump, pid::PID_MAX, trace::access, MOST_THREADS, MOST_THREADS_RANGE},
     random::{self, NEEDED},
     sched,
@@ -349,9 +349,6 @@ fn set_jit(setting: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     process::require(Capability::SysAdmin)?;
     set_policy(setting, 0..=2, text)
 }
-
-/// No perf events are available for this policy to restrict.
-static PERF_PARANOID: AtomicI32 = AtomicI32::new(2);
 
 /// This setting has no effect on native 64-bit mappings. Epitaph does
 /// not run processes with the 32-bit compatibility ABI.
@@ -1018,9 +1015,9 @@ static SYS_KERNEL: Table = Table {
         (
             "perf_event_paranoid",
             Entry::Control(
-                || format!("{}\n", PERF_PARANOID.load(Ordering::Relaxed)),
+                || format!("{}\n", perf::PARANOID.load(Ordering::Relaxed)),
                 |text| {
-                    PERF_PARANOID.store(policy_value(text)?, Ordering::Relaxed);
+                    perf::PARANOID.store(policy_value(text)?, Ordering::Relaxed);
                     Ok(())
                 },
             ),
