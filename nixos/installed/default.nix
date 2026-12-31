@@ -120,6 +120,26 @@ let
       '';
     };
 
+    # The script below starts it after a switch, as a unit hears nothing of
+    # what kind of switch starts or stops it.
+    systemd.services.epitaph-next-kernel-on-switch = lib.mkIf cfg.nextKernelOnSwitch {
+      description = "Start the kernel of the last switch under the running services";
+      unitConfig = {
+        DefaultDependencies = false;
+        # Each switch counts, however many there are.
+        StartLimitIntervalSec = 0;
+      };
+      conflicts = [ "shutdown.target" ];
+      before = [ "shutdown.target" ];
+      restartIfChanged = false;
+      path = [ config.systemd.package ];
+      serviceConfig = {
+        Type = "exec";
+        # If something is in the way, there is one more try after ten minutes.
+        ExecStart = "/run/current-system/sw/bin/epitaph-next-kernel switched 600";
+      };
+    };
+
     systemd.services.epitaph-watch = lib.mkIf (cfg.patience != null) {
       description = "Restart the machine when its checks fail for long";
       wantedBy = [ "multi-user.target" ];
@@ -270,6 +290,13 @@ let
         run "$epitaph" check
         run @out@/bin/switch-to-nixos boot
         run "$epitaph" test
+        ${lib.optionalString cfg.nextKernelOnSwitch ''
+          # It waits until this script is over. One of the switch before this
+          # one may still wait as well.
+          run ${system.config.systemd.package}/bin/systemctl --no-block restart \
+            epitaph-next-kernel-on-switch.service ||
+            echo "epitaph: the kernel of this generation waits for the next start" >&2
+        ''}
         ;;
       test)
         alone
@@ -391,6 +418,20 @@ in
         The seconds that the commands of `boot.epitaph.confirm` may fail in a
         row after the boot was confirmed. Then the machine restarts, which
         counts like a crash. With `null` they do not run again.
+      '';
+    };
+
+    nextKernelOnSwitch = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Whether a switch to a generation with another kernel of Epitaph also
+        starts that kernel, under the running services, as
+        {command}`epitaph-next-kernel start` does it. That comes some seconds
+        after the switch, whose result does not depend on it. If something is
+        in the way, all units are as before and the machine goes on with its
+        kernel. After a second try ten minutes later
+        `epitaph-next-kernel-on-switch.service` has failed then.
       '';
     };
 
