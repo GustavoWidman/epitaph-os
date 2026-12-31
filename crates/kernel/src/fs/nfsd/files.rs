@@ -23,7 +23,7 @@ use nfsd::{
     state::{Held, Random, State},
     Outcome, Status,
 };
-use vfs::{Access, FileType, Metadata, OpenFile, Path, NAME_MAX};
+use vfs::{Access, FileType, LockKind, Metadata, OpenFile, Path, LAST_BYTE, NAME_MAX};
 
 use super::{
     caches::{Asker, Exported},
@@ -32,7 +32,7 @@ use super::{
     server::{now, random, Server},
     traffic::Load,
 };
-use crate::{fs::vfs, time::Instant};
+use crate::{fs::vfs, locks::clients, time::Instant};
 
 /// Bytes of a file that are read at a time.
 const PIECE: usize = 64 << 10;
@@ -748,16 +748,25 @@ impl Host for Files<'_> {
         self.set_attributes(file, open, changes)
     }
 
-    fn lock(&self, _: &Arc<OpenFile>, _: u64, _: &Span) -> Outcome<Result<u32, Held>> {
-        Err(Status::NOTSUPP)
+    fn lock(&self, file: &Arc<OpenFile>, owner: u64, span: &Span) -> Outcome<Result<u32, Held>> {
+        let owner = self.server.remote(owner);
+        let taken = clients::lock(file, owner, kind_of_lock(span), bytes_of(span.range));
+        match taken.map_err(status)? {
+            Ok(runs) => Ok(Ok(u32::try_from(runs).unwrap_or(u32::MAX))),
+            Err(found) => Ok(Err(self.server.held(&found))),
+        }
     }
 
-    fn unlock(&self, _: &Arc<OpenFile>, _: u64, _: Range) -> Outcome<u32> {
-        Err(Status::NOTSUPP)
+    fn unlock(&self, file: &Arc<OpenFile>, owner: u64, range: Range) -> Outcome<u32> {
+        let runs = clients::unlock(file, self.server.remote(owner), bytes_of(range));
+        Ok(u32::try_from(runs).unwrap_or(u32::MAX))
     }
 
-    fn find_lock(&self, _: &File, _: Option<u64>, _: &Span) -> Outcome<Option<Held>> {
-        Err(Status::NOTSUPP)
+    fn find_lock(&self, file: &File, owner: Option<u64>, span: &Span) -> Outcome<Option<Held>> {
+        let owner = owner.map(|owner| self.server.remote(owner));
+        let inode = file.path.inode();
+        let found = clients::conflict(inode, owner, kind_of_lock(span), bytes_of(span.range));
+        Ok(found.map(|found| self.server.held(&found)))
     }
 
     fn remember(&self, _name: &[u8]) -> Outcome<()> {
@@ -766,6 +775,26 @@ impl Host for Files<'_> {
 
     fn takes(&self, file: &File, flavor: u32) -> bool {
         file.export.export.flags_for(flavor).is_some()
+    }
+}
+
+fn kind_of_lock(span: &Span) -> LockKind {
+    match span.is_write {
+        true => LockKind::Exclusive,
+        false => LockKind::Shared,
+    }
+}
+
+/// The bytes from the first to the last. What is behind the end of the longest
+/// file is not told apart.
+fn bytes_of(range: Range) -> vfs::Span {
+    let last = match range.len {
+        Range::TO_END => LAST_BYTE,
+        len => range.start.saturating_add(len.saturating_sub(1)),
+    };
+    vfs::Span {
+        first: range.start,
+        last: last.min(LAST_BYTE),
     }
 }
 
