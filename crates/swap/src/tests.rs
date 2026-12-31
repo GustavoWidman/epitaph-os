@@ -102,6 +102,64 @@ fn a_slot_is_free_once_nothing_names_it_and_its_frame_went() {
 }
 
 #[test]
+fn a_page_that_an_area_declines_may_go_later() {
+    let mut slots = Slots::new(4, &[]).unwrap();
+    let slot = slots.take(40, 7).unwrap();
+    assert!(slots.add(slot));
+    assert!(!slots.get(slot).is_ready(), "CPUs may store to it");
+    slots.flushed(slot);
+    assert!(slots.get(slot).is_ready());
+    assert!(slots.start_write(slot, 40));
+    assert!(!slots.get(slot).is_ready());
+    slots.declined(slot);
+    assert_eq!((slots.busy(), slots.good()), (0, 3));
+    let state = slots.get(slot);
+    assert!(state.is_ready() && !state.is_clean() && state.frame() == Some(40));
+    assert!(slots.start_write(slot, 40));
+    slots.end_write(slot, true);
+    assert!(slots.get(slot).is_clean());
+    // It is read, and leaves the area.
+    slots.forget(slot);
+    slots.start_read(slot, 41);
+    assert_eq!(slots.end_read(slot, true), (None, None));
+    slots.is_only_in_frame(slot);
+    assert!(slots.get(slot).is_ready());
+    assert_eq!(slots.remove(slot).1, None);
+    assert_eq!(slots.forget(slot), Some(7));
+}
+
+#[test]
+fn an_area_in_memory_is_spent_once_it_frees_next_to_nothing() {
+    let note = |worth: &Worth, pages: u32, frames: u32, now: u64| {
+        (0..pages).for_each(|at| worth.note(u32::from(at < frames), now));
+    };
+    let worth = Worth::default();
+    assert!(!worth.is_spent(0));
+    // Half a frame a page, and a row of pages that take one each.
+    note(&worth, 1024, 512, 1);
+    assert!(!worth.is_spent(1));
+    note(&worth, 1023, 1023, 2);
+    assert!(!worth.is_spent(2));
+    note(&worth, 1, 1, 2);
+    assert!(worth.is_spent(2) && worth.is_spent(1_000_000_001));
+    assert!(!worth.is_spent(1_000_000_002));
+    // A row that frees one frame in 16, and one that frees fewer.
+    note(&worth, 1024, 960, 3);
+    assert!(!worth.is_spent(3));
+    note(&worth, 1024, 961, 4);
+    assert!(worth.is_spent(4));
+    note(&worth, 1024, 0, 5);
+    assert!(!worth.is_spent(5));
+    worth.rest(6);
+    assert!(worth.is_spent(6));
+    note(&worth, 1000, 1000, 7);
+    worth.look_again();
+    assert!(!worth.is_spent(7));
+    note(&worth, 1023, 1023, 7);
+    assert!(!worth.is_spent(7));
+}
+
+#[test]
 fn a_slot_that_failed_is_never_given_out_again() {
     let mut slots = Slots::new(3, &[]).unwrap();
     let slot = slots.take(40, 0).unwrap();
