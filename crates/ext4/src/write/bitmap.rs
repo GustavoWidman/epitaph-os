@@ -260,26 +260,14 @@ impl<S: BlockSource> Filesystem<S> {
         ((block - self.sb.first_data_block as u64) / self.sb.blocks_per_group as u64) as u32
     }
 
-    /// The blocks a group with a superblock backup starts with: the
-    /// superblock, the descriptor table and the blocks reserved for it to
-    /// grow.
-    fn base_metadata(&self, group: u32) -> u32 {
-        if !self.sb.has_super(group as u64) {
-            return 0;
-        }
-        let per_block = self.sb.block_size / self.sb.desc_size;
-        1 + self.sb.groups.div_ceil(per_block) + self.sb.reserved_gdt_blocks
-    }
-
     /// The block bitmap of a group whose descriptor says `BLOCK_UNINIT`,
     /// as Linux builds it: the group's own superblock backup and descriptor
     /// table, its bitmaps and inode table where they lie inside it, and the
     /// padding past its last block.
     pub(super) fn initial_block_bitmap(&self, group: u32, g: &Group) -> Vec<u8> {
         let mut bitmap = alloc::vec![0u8; self.sb.block_size as usize];
-        for index in 0..self.base_metadata(group) as usize {
-            set_bit(&mut bitmap, index, true);
-        }
+        let head = self.sb.head_blocks(group).min(bitmap.len() as u64 * 8);
+        set_bits(&mut bitmap, 0..head as usize, true);
         for bits in self.own_tables(group, g) {
             set_bits(&mut bitmap, bits, true);
         }

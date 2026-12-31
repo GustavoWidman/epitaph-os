@@ -226,6 +226,18 @@ fn random_operations_without_metadata_csum() {
 }
 
 #[test]
+fn random_operations_with_descriptors_in_their_meta_groups() {
+    // A block describes 16 groups, of which the first, the second and the last
+    // hold it.
+    let features = format!("none,{},meta_bg,^resize_inode", rw::EXT4);
+    let image = rw::mkfs(
+        32 * MIB,
+        &["-b", "1024", "-g", "1024", "-N", "2048", "-O", &features],
+    );
+    churn_image(image, 1..=2, 1500, 20_000);
+}
+
+#[test]
 fn random_operations_without_a_journal_on_small_inodes() {
     let image = rw::mkfs(
         32 * MIB,

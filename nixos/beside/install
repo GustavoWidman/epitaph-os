@@ -88,7 +88,7 @@ preflight() {
     require grep -Eq '^Block size: +4096$' <<<"$info"
     for feature in $(sed -n 's/^Filesystem features: *//p' <<<"$info"); do
         case $feature in
-            has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|extent|64bit|flex_bg|sparse_super|large_file|huge_file|dir_nlink|extra_isize|metadata_csum|metadata_csum_seed|orphan_file|orphan_present|inline_data) ;;
+            has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|extent|64bit|flex_bg|sparse_super|large_file|huge_file|dir_nlink|extra_isize|metadata_csum|metadata_csum_seed|meta_bg|orphan_file|orphan_present|inline_data) ;;
             *) die "unsupported ext4 feature: $feature" ;;
         esac
     done
