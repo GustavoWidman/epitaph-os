@@ -4,9 +4,9 @@
 mod common;
 
 use abi::{FanFlags, FanMarkFlags, FanMask, WatchMask};
-use common::World;
-use vfs::dentries;
+use common::{World, RDONLY};
 use vfs::notify::{held_inodes, Extent, Group, Instance};
+use vfs::{dentries, dentries_in_use};
 
 #[test]
 fn whatever_is_in_use_counts_until_it_is_let_go() {
@@ -47,4 +47,32 @@ fn whatever_is_in_use_counts_until_it_is_let_go() {
     drop((path, same));
     world.vfs.forget_dentries();
     assert_eq!(dentries(), names, "nobody uses a name any more");
+
+    names_that_nobody_uses_could_go(&world);
+}
+
+/// A file that only the table of names has is not in use, and is while it is
+/// open or mounted. Its directory counts as long as the table has it.
+fn names_that_nobody_uses_could_go(world: &World) {
+    world.write_file("/dir/other", b"");
+    world.vfs.forget_dentries();
+    let names = dentries();
+    assert_eq!(dentries_in_use(), names, "the table is empty");
+
+    drop(world.lookup("/dir/file").unwrap());
+    assert_eq!(dentries(), names + 2, "the table keeps both");
+    assert_eq!(dentries_in_use(), names + 1, "a file that nobody uses");
+    let open = world.open("/dir/file", RDONLY, 0).unwrap();
+    assert_eq!(dentries_in_use(), names + 2, "an open file");
+    world.files.close(open).unwrap();
+    assert_eq!(dentries_in_use(), names + 1, "a file that was closed");
+
+    let [from, to] = ["/dir/file", "/dir/other"].map(|path| world.lookup(path).unwrap());
+    world.mounts.bind(&from, &to, false).unwrap();
+    drop((from, to));
+    drop(world.lookup("/dir/file").unwrap());
+    assert_eq!(dentries_in_use(), names + 3, "a mount of a file on another");
+
+    world.vfs.forget_dentries();
+    assert_eq!(dentries_in_use(), dentries(), "the table is empty again");
 }

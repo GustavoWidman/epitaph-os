@@ -52,6 +52,7 @@ use core::sync::atomic::{fence, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use lock::Mutex;
 use spin::Once;
 
+use crate::cpus::Count;
 use crate::dentry::Dentry;
 use crate::mount::Mount;
 use crate::path::Path;
@@ -79,6 +80,8 @@ static TABLE: Once<Box<[Bucket]>> = Once::new();
 /// numbers fall on it.
 static GRANTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// Counts the entries of files, see [`Kind::is_file`].
+static FILES: Count = Count::new();
 
 /// Makes the table, with room for as many names as fit `bytes`, or half as
 /// many for as long as there is no memory for it. Walks do without one until
@@ -110,6 +113,12 @@ pub(crate) fn forget_all() {
         }
         crate::pause();
     }
+}
+
+/// How many files the table holds, besides directories and those that something
+/// is mounted on.
+pub(crate) fn files() -> usize {
+    FILES.get()
 }
 
 /// How many buckets the table has.
@@ -370,6 +379,17 @@ impl Kind {
             _ => Kind::Other,
         }
     }
+
+    /// The one in the word after the first of an entry.
+    #[inline]
+    fn in_word(word: u64) -> Kind {
+        Kind::ALL[(word >> 8) as usize % 8 % Kind::ALL.len()]
+    }
+
+    /// Whether it is a file that nothing is below.
+    fn is_file(self) -> bool {
+        matches!(self, Kind::Symlink | Kind::Other)
+    }
 }
 
 /// Who may search a directory, as far as an entry says.
@@ -491,7 +511,7 @@ impl Entry {
     #[inline]
     fn about(words: [u64; 4]) -> About {
         About {
-            kind: Kind::ALL[(words[0] >> 8) as usize % 8 % Kind::ALL.len()],
+            kind: Kind::in_word(words[0]),
             search: Search::from_word(words[0]),
             grants: words[1],
             below: Spot {
@@ -728,6 +748,11 @@ impl Way {
         Entry::is_guest(self.words[1].load(Ordering::Relaxed))
     }
 
+    /// Whether the entry here is of a file. The caller has the bucket's lock.
+    fn has_file(&self) -> bool {
+        Kind::in_word(self.words[1].load(Ordering::Relaxed)).is_file()
+    }
+
     /// The entry here, if there is one. The caller has the bucket's lock.
     fn entry(&self) -> Option<Entry> {
         let words = core::array::from_fn(|at| self.words[at].load(Ordering::Relaxed));
@@ -804,6 +829,9 @@ impl Bucket {
         if self.tag(way) == 0 {
             return None;
         }
+        if self.ways[way].has_file() {
+            FILES.add(-1);
+        }
         self.ways[way].write(None);
         self.set_tag(way, 0);
         held[way].take()
@@ -879,6 +907,11 @@ impl Bucket {
         (entry, tag): (&Entry, u16),
         dentry: Option<Arc<Dentry>>,
     ) -> Option<Arc<Dentry>> {
+        let had_file = self.tag(way) != 0 && self.ways[way].has_file();
+        let more = i64::from(entry.about.kind.is_file()) - i64::from(had_file);
+        if more != 0 {
+            FILES.add(more);
+        }
         self.ways[way].write(Some(entry));
         self.set_tag(way, tag);
         self.used.fetch_and(!(1 << way), Ordering::Relaxed);

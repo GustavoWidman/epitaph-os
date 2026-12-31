@@ -459,14 +459,14 @@ impl Inodes {
 
     /// At least how many of them nothing needs, when files have `names` in
     /// use: each counts as one that holds an inode here, so files elsewhere
-    /// and what the table of names keeps make this less than it is.
+    /// make this less than it is.
     pub(crate) fn unused_beside(&self, names: usize) -> usize {
         self.all.saturating_sub(self.dirty + names)
     }
 
     /// See [`Self::unused_beside`].
     pub fn unused(&self) -> usize {
-        self.unused_beside(vfs::dentries() + vfs::notify::held_inodes())
+        self.unused_beside(vfs::dentries_in_use() + vfs::notify::held_inodes())
     }
 
     /// How many pages of slabs the unused ones take.

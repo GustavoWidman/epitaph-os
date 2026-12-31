@@ -31,15 +31,28 @@ use lock::Mutex;
 
 use crate::cpus::Count;
 use crate::inode::{same_inode, same_object};
+use crate::mount::mounted_files;
 use crate::names;
 use crate::notify::{self, Happened, Place};
-use crate::{FileType, Handle, Inode, Result, SleepyGuard, SleepyMutex};
+use crate::{FileType, Handle, Inode, OpenFile, Result, SleepyGuard, SleepyMutex};
 
 static LIVE: Count = Count::new();
 
 /// How many dentries there are, of all filesystems.
 pub fn dentries() -> usize {
     LIVE.get()
+}
+
+/// How many of them somebody may use. The others are files that only the table
+/// of names has, which lets go of them when memory is short. Who uses a file
+/// has it open or mounted, or mapped, and then it is open. Each open file
+/// counts for itself, also if it has no name. Directories all count, as the
+/// table does not know who is in one.
+pub fn dentries_in_use() -> usize {
+    // First, as a name that comes meanwhile is not one to go then.
+    let kept = names::files();
+    let used = OpenFile::allocated() as usize + mounted_files();
+    dentries().saturating_sub(kept.saturating_sub(used))
 }
 
 pub(crate) struct Dentry {
