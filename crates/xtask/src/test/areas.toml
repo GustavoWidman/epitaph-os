@@ -348,7 +348,10 @@ aarch64 = [
     "user::nfs_changes", "user::nfs_client", "user::nfs_deep",
     "user::nfs_files", "user::nfs_locks", "user::nfs_losses",
     "user::nfs_lost_locks", "user::nfs_random",
-    "user::nfs_requests", "user::nfs_servers", "user::nfs_serves",
+    "user::nfs_requests", "user::nfs_served_changes",
+    "user::nfs_served_files", "user::nfs_served_locks",
+    "user::nfs_served_lost_locks",
+    "user::nfs_servers", "user::nfs_serves",
 ]
 
 # What a kernel leaves to the next one, on the machine whose tables and caches

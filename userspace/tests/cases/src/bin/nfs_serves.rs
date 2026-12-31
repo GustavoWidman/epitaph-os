@@ -57,6 +57,7 @@ fn main() {
         deaf.ends();
         // Linux's has more versions, and says some of this in other words.
         run_by_programs(&server);
+        waits(&server);
         stopped(&server);
     }
     server.end();
@@ -595,6 +596,38 @@ fn run_by_programs(server: &Nfsd) {
     look_at_survey(|survey| {
         assert!(survey.contains("the NFS server serves clients"), "{survey}");
     });
+}
+
+/// After a restart a server waits for the clients of before, until somebody
+/// tells it not to.
+fn waits(server: &Nfsd) {
+    assert_eq!(said("v4_end_grace"), "Y\n");
+    server.stop();
+    assert_eq!(said("v4_end_grace"), "N\n");
+    server.await_another();
+    server.start();
+    let mut asker = Asker::new("new");
+    let open = Open {
+        access: share::READ,
+        owner: b"owner",
+        making: None,
+        claim: Claim::Name(b"small"),
+    };
+    let mut opens = || {
+        asker.status(|compound| {
+            compound.put_root();
+            compound.open(&open);
+        })
+    };
+    assert_eq!(opens(), Status::GRACE);
+    assert_eq!(said("v4_end_grace"), "N\n");
+    must(try_control("v4_end_grace", "Y"), "v4_end_grace");
+    let end = Instant::now() + Duration::from_secs(5);
+    while said("v4_end_grace") != "Y\n" {
+        assert!(Instant::now() < end, "it still waits");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(opens(), Status::OK);
 }
 
 /// A server that ends takes its connections along, and lets go of the files.

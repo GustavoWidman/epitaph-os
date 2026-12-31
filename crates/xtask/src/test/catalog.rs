@@ -1481,7 +1481,7 @@ pub(super) const NO_SCREEN: &str = "user::headless_vt";
 
 /// The tests that need another machine or another end of it than those beside
 /// them, so each has a boot of its own.
-pub(super) const OWN_BOOT: [&str; 15] = [
+pub(super) const OWN_BOOT: [&str; 19] = [
     NO_SCREEN,
     LAST_WORDS_TEST,
     NFS_TESTS[0],
@@ -1495,6 +1495,10 @@ pub(super) const OWN_BOOT: [&str; 15] = [
     NFS_TESTS[8],
     NFS_TESTS[9],
     NFS_TESTS[10],
+    NFS_SERVED[0],
+    NFS_SERVED[1],
+    NFS_SERVED[2],
+    NFS_SERVED[3],
     MAIL_RESETS[0],
     MAIL_RESETS[1],
 ];
@@ -1512,6 +1516,14 @@ pub(super) const NFS_TESTS: [&str; 11] = [
     "user::nfs_lost_locks",
     "user::nfs_requests",
     "user::nfs_servers",
+];
+
+/// The same for a server that is Epitaph, whatever kernel the test runs on.
+pub(super) const NFS_SERVED: [&str; 4] = [
+    "user::nfs_served_changes",
+    "user::nfs_served_files",
+    "user::nfs_served_locks",
+    "user::nfs_served_lost_locks",
 ];
 
 /// How much longer than others such a test may take, as the runner has it too.
@@ -1822,8 +1834,16 @@ impl Boot<'_> {
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
                 vec![crash.writer, crash.checker]
             }
-            _ if self.has_other_beside() => vec![self.kernel, Kernel::Linux],
+            _ if self.has_other_beside() => vec![self.kernel, self.kernel_beside()],
             _ => vec![self.kernel],
+        }
+    }
+
+    /// The kernel of the machine at the end of its cable, if there is one.
+    pub(super) fn kernel_beside(&self) -> Kernel {
+        match self.variant.alone {
+            Some(name) if NFS_SERVED.contains(&name) => Kernel::Epitaph,
+            _ => Kernel::Linux,
         }
     }
 
@@ -1835,9 +1855,10 @@ impl Boot<'_> {
             NFS_CARRIED_TEST,
             NFS_SILENT_TEST,
         ];
-        self.variant
-            .alone
-            .is_some_and(|name| of_kexec.contains(&name) || NFS_TESTS.contains(&name))
+        self.variant.alone.is_some_and(|name| {
+            let all = [&of_kexec[..], &NFS_TESTS, &NFS_SERVED];
+            all.iter().any(|some| some.contains(&name))
+        })
     }
 
     /// How many machines it runs at once.

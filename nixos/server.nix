@@ -63,7 +63,10 @@
     server = {
       enable = true;
       createMountPoints = true;
-      exports = "/srv/shared 127.0.0.1(ro,no_subtree_check)";
+      exports = ''
+        /srv/shared 127.0.0.1(ro,no_subtree_check)
+        /srv/changed 127.0.0.1(rw,no_root_squash,no_subtree_check)
+      '';
     };
     settings.nfsd = {
       lease-time = 10;

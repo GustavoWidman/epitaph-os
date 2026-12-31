@@ -48,6 +48,35 @@ echo 3 > /proc/sys/vm/drop_caches
 timeout 200 cmp "$at/numbers" /srv/shared/numbers
 umount "$at"
 
+# What a client changes is there, on the disk. A lock stays with it when the
+# unit starts the server again, as nfsdcld knows the client.
+is_locked() {
+    # The client's own lock is in the list, too, with another device.
+    device=$(stat -c '%Hd %Ld %i' /srv/changed/lock)
+    grep -q " $(printf '%02x:%02x:%d' $device) " /proc/locks
+}
+timeout 60 mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/changed "$at"
+rm -rf "$at"/*
+seq 200000 > "$at/numbers"
+cmp /srv/changed/numbers /srv/shared/numbers
+mkdir "$at/new"
+mv "$at/numbers" "$at/new/moved"
+ln "$at/new/moved" "$at/again"
+chmod 640 "$at/again"
+[ "$(stat -c '%a %h' /srv/changed/new/moved)" = "640 2" ]
+exec 9> "$at/lock"
+flock -n 9
+is_locked
+systemctl restart nfs-server
+serves
+timeout 200 sh -c 'echo "after the restart" > "$1/after"' sh "$at"
+[ "$(cat /srv/changed/after)" = "after the restart" ]
+is_locked
+exec 9>&-
+rm -r "$at/new" "$at/again"
+[ "$(ls /srv/changed | tr '\n' ' ')" = "after lock " ]
+umount "$at"
+
 # Nobody is served what is exported no more.
 exportfs -u 127.0.0.1:/srv/shared
 if timeout 60 mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/shared "$at"; then

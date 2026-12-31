@@ -35,7 +35,7 @@ const ALL: (i64, i64) = (0, 0);
 /// How long the client may take to go on with a server that is back.
 const SOON: Duration = Duration::from_secs(10);
 
-fn main() {
+pub fn main() {
     if serves() {
         return serve();
     }
