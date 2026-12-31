@@ -641,14 +641,18 @@ impl Needs<'_> {
             net: self.views.net(left.net)?,
             takes_none: opening.is_some_and(|own| own.takes_none),
         };
-        let ops = written::go_on(path.inode(), arriving)?;
-        opened(OpenFile::go_on(
+        let ops = written::go_on(&path, arriving)?;
+        let file = opened(OpenFile::go_on(
             path,
             Some(ops),
             flags,
             Some(opener),
             &left.node,
-        ))
+        ))?;
+        if let Some(own) = written::of(&file) {
+            own.is_open_again(&file);
+        }
+        Ok(file)
     }
 }
 

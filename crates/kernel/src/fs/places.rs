@@ -17,7 +17,7 @@ use cred::{record, Cred};
 use handover::{
     parts::{
         self, Devpts, FuseConnection, KernelFilesystem, Kind, NamedFile, Place, Shows,
-        CONTROL_GROUPS, INITIAL, OVERLAY, VARIABLES,
+        CONTROL_GROUPS, INITIAL, OVERLAY, PIPES, VARIABLES,
     },
     section::Section,
     sort_by_key, Error, Record, Why,
@@ -41,6 +41,7 @@ use super::{
     fuse::{self, FuseFs},
     memory,
     nfs::{self, NfsFs},
+    nfsd::control::{self, Control},
     nsfs, overlays,
     pseudo::{self, Huge},
     pstore,
@@ -199,7 +200,7 @@ pub struct Filesystems {
     /// Those of `made` that show the processes of a nested namespace.
     processes: Vec<(u32, PidNs)>,
     /// Those of `made` that show the interfaces of another namespace than the
-    /// first.
+    /// first, or its server of NFS.
     interfaces: Vec<(u32, Net)>,
     /// Those of `made` that have layers.
     overlays: Vec<(u32, Arc<Overlay>)>,
@@ -296,7 +297,7 @@ impl Filesystems {
         Ok(Known {
             number,
             is_made,
-            keeps_numbers: !is_made && !is_served || is_of_groups(filesystem),
+            keeps_numbers: !is_made && !is_served || has_fixed_numbers(filesystem),
             is_elsewhere,
         })
     }
@@ -386,6 +387,11 @@ impl Filesystems {
                 push(&mut self.interfaces, (self.last, sys.net().clone()))?;
             }
         }
+        if let Some(control) = any.downcast_ref::<Control>() {
+            if !control.net().is_initial() {
+                push(&mut self.interfaces, (self.last, control.net().clone()))?;
+            }
+        }
         Ok(self.last)
     }
 
@@ -416,7 +422,7 @@ impl Filesystems {
         }
         for (number, own) in &self.interfaces {
             show(*number, own.origin.inode, Shows::Interfaces).ok_or_else(|| {
-                refused(&"a sysfs of a network namespace that nothing else leads to")
+                refused(&"a filesystem of a network namespace that nothing else leads to")
             })?;
         }
         let variables = record.kernel_filesystems.iter();
@@ -524,16 +530,17 @@ pub fn why_not_watched(filesystem: &Arc<dyn FileSystem>) -> Option<&'static str>
     match way_of(filesystem) {
         Ok(Way::Disk | Way::Memory(_) | Way::Overlay(_)) => None,
         Ok(Way::Server(_) | Way::Program(_)) => None,
-        Ok(Way::Made) if is_of_groups(filesystem) => None,
+        Ok(Way::Made) if has_fixed_numbers(filesystem) => None,
         Ok(Way::Made) => Some(places::MADE),
         Err(why) => Some(why),
     }
 }
 
-/// Whether `filesystem` has the files of control groups, which are made anew but
-/// have the same numbers under the next kernel.
-fn is_of_groups(filesystem: &Arc<dyn FileSystem>) -> bool {
-    filesystem.name().as_bytes() == CONTROL_GROUPS
+/// Whether `filesystem` has the files of control groups, or the directories of
+/// rpc_pipefs. These are made anew but have the same numbers under the next
+/// kernel.
+fn has_fixed_numbers(filesystem: &Arc<dyn FileSystem>) -> bool {
+    matches!(filesystem.name().as_bytes(), CONTROL_GROUPS | PIPES)
 }
 
 /// Says why the file at `path` has no place in the record.
@@ -949,8 +956,12 @@ impl Files for Arrived {
         if let Some(found) = self.of_programs.file(filesystem, inode) {
             return Some(found);
         }
-        let is_groups = self.made_with(filesystem)?.name() == cgroup::files::NAME;
-        is_groups.then(|| cgroup::files::with_number(inode))?
+        let made = self.made_with(filesystem)?;
+        match made.name().as_bytes() {
+            CONTROL_GROUPS => cgroup::files::with_number(inode),
+            PIPES => pseudo::directory(&**made, inode),
+            _ => None,
+        }
     }
 
     fn knows_numbers(&self, filesystem: u32) -> bool {
@@ -980,7 +991,7 @@ const NO_OPTIONS: Why = Why::Value("options that are not known");
 pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
     let options = &left.options.0[..];
     let known = match str::from_utf8(&left.kind.0).unwrap_or_default() {
-        NOTHING | "sysfs" | "fusectl" | "nsfs" | mqueue::NAME => Ok(()),
+        NOTHING | "sysfs" | "fusectl" | "nsfs" | "nfsd" | mqueue::NAME => Ok(()),
         // Its layers have a part of their own.
         kind if kind.as_bytes() == OVERLAY => Ok(()),
         "autofs" => ::autofs::options::Shown::parse(options).map(drop),
@@ -1031,6 +1042,13 @@ fn make(
             Shows::Interfaces(number) => Ok(SysFs::arrived(&*arrived.net(*number)?, dev)),
             _ => Ok(SysFs::new(&Net::INITIAL)),
         },
+        "nfsd" => {
+            let net = match shows {
+                Shows::Interfaces(number) => arrived.net(*number)?,
+                _ => NetNs::INITIAL,
+            };
+            Ok(control::of_net(net, || dev))
+        }
         "devpts" => {
             let mut all = record.devpts.iter();
             let left = all.find(|own| own.filesystem == *number);

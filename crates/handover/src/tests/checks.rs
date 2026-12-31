@@ -455,7 +455,7 @@ fn numbers(record: &mut Record, number: u32) -> &mut Numbers {
 #[test]
 fn everybody_has_a_number_in_each_pid_namespace() {
     const NOBODY: &str = "namespace: a number of nobody";
-    let cases: [(&str, Damage); 40] = [
+    let cases: [(&str, Damage); 41] = [
         ("namespace: one before its parent", |record| {
             numbers(record, 3).parent = 3
         }),
@@ -570,6 +570,11 @@ fn everybody_has_a_number_in_each_pid_namespace() {
         }),
         ("kernel filesystem: no such namespace", |record| {
             of_interfaces(record).shows = Shows::Interfaces(6)
+        }),
+        ("kernel filesystem: no such namespace", |record| {
+            let own = of_interfaces(record);
+            own.kind = Bytes(NFS_CONTROL.to_vec());
+            own.shows = Shows::Interfaces(6)
         }),
         (ODD, |record| {
             record.kernel_filesystems[1].shows = Shows::Processes(3)
@@ -2471,7 +2476,7 @@ fn event(record: &mut Record, at: usize) -> &mut Event {
 }
 
 #[test]
-fn files_of_control_groups_may_be_watched() {
+fn files_with_the_same_numbers_may_be_watched() {
     let with = |kind: &[u8]| {
         after(|record| {
             let own = &mut record.kernel_filesystems[0];
@@ -2481,6 +2486,7 @@ fn files_of_control_groups_may_be_watched() {
         })
     };
     assert_eq!(with(b"cgroup2"), "fits");
+    assert_eq!(with(b"rpc_pipefs"), "fits");
     assert_eq!(with(b"proc"), "watches: no such filesystem");
 }
 

@@ -16,7 +16,10 @@ use vfs::{
 use super::{
     attributes::Attributes,
     next_dev,
-    nfsd::{list, nodes::Directory},
+    nfsd::{
+        list,
+        nodes::{Directory, Id},
+    },
     Kernel,
 };
 use crate::lkdtm;
@@ -135,6 +138,17 @@ pub fn why_not_left(filesystem: &dyn FileSystem) -> Option<&'static str> {
     (!are_new).then_some("files of debugfs with other owners or permissions")
 }
 
+/// The file with this number of `filesystem`, which is an rpc_pipefs. Only its
+/// directories have the same ones under each kernel.
+pub fn directory(filesystem: &dyn FileSystem, inode: u64) -> Option<Arc<dyn Inode>> {
+    let root = filesystem.root();
+    let Some(place) = inode.checked_sub(2) else {
+        return Some(root);
+    };
+    let name = WATCHED.get(usize::try_from(place).ok()?)?;
+    root.lookup(name).ok()
+}
+
 /// The one filesystem of `kind`, which gets the number of `dev` if nobody has
 /// mounted it.
 fn single(
@@ -225,7 +239,10 @@ impl Inode for Root {
             _ => {
                 let place = self.watched.iter().position(|watched| *watched == name);
                 match place.ok_or(Errno::ENOENT)? {
-                    0 => Ok(Arc::new(Directory::new(2, || Ok(Vec::new())))),
+                    0 => Ok(Arc::new(Directory::new(
+                        Id::new(self, 2),
+                        || Ok(Vec::new()),
+                    ))),
                     _ => Ok(list::directory()),
                 }
             }

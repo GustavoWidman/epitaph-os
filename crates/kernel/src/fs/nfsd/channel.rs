@@ -19,7 +19,20 @@ use nfsd::{
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result};
 
 use super::patience::Patience;
-use crate::{fs::served::WRITABLE, poll::Head, random, sched::WaitQueue, sync::Mutex, time};
+use crate::{
+    fs::{
+        served::WRITABLE,
+        text::Reading,
+        written::{Left, Written},
+    },
+    kexec::memory::make_room,
+    namespace::Net,
+    poll::Head,
+    random,
+    sched::WaitQueue,
+    sync::Mutex,
+    time,
+};
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 /// How long somebody still counts as there who had the channel open. It may
@@ -174,8 +187,9 @@ impl<T: Topic> Channel<T> {
 /// A channel, whatever it is about.
 pub trait Files: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Opens the file `channel`.
-    fn open(self: Arc<Self>) -> Arc<dyn FileOps>;
+    /// Opens the file `channel`, which is that of `net`. The first read gets the
+    /// `rest` of a question.
+    fn open(self: Arc<Self>, net: Net, rest: Vec<u8>) -> Arc<dyn FileOps>;
     fn forget(&self);
     /// See [`Channel::flushed`].
     fn flushed(&self) -> i64;
@@ -192,10 +206,11 @@ impl<T: Topic> Files for Channel<T> {
         T::NAME
     }
 
-    fn open(self: Arc<Self>) -> Arc<dyn FileOps> {
+    fn open(self: Arc<Self>, net: Net, rest: Vec<u8>) -> Arc<dyn FileOps> {
         Arc::new(Opening {
             channel: self,
-            rest: Mutex::new(Vec::new()),
+            net,
+            rest: Mutex::new(rest),
             listens: AtomicBool::new(false),
             has_read: AtomicBool::new(false),
         })
@@ -241,6 +256,8 @@ impl<T: Topic> Files for Channel<T> {
 /// One opening of the file `channel`.
 struct Opening<T: Topic> {
     channel: Arc<Channel<T>>,
+    /// Not held, as that of an open setting of the network.
+    net: Net,
     /// What the last read left of a question.
     rest: Mutex<Vec<u8>>,
     /// It is open for writing, and so counts among those who answer.
@@ -290,6 +307,46 @@ impl<T: Topic> Opening<T> {
         self.channel.tell_news();
         Ok(())
     }
+}
+
+/// What `file` is an opening of, if it is the `channel` of this topic.
+pub fn written<T: Topic>(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opening<T>>().map(|it| it as _)
+}
+
+/// The next kernel asks everything anew. An answer to what this one asked is as
+/// good there as one that nobody asked for.
+impl<T: Topic> Written for Opening<T> {
+    fn why_not_left(&self) -> Option<&'static str> {
+        why_not_left(&self.net)
+    }
+
+    fn leave(&self) -> Result<Left> {
+        let mut unread = Vec::new();
+        let rest = self.rest.lock();
+        make_room(&mut unread, rest.len())?;
+        unread.extend_from_slice(&rest);
+        Ok(Left {
+            reading: Reading {
+                unread,
+                ..Reading::default()
+            },
+            net: self.net.try_hold(),
+            ..Left::default()
+        })
+    }
+
+    /// Nobody is told that there is nothing to be found while the program has
+    /// yet to run.
+    fn is_open_again(&self, file: &OpenFile) {
+        self.listen(file);
+    }
+}
+
+/// Why the next kernel cannot go on with an opening of a file of `net`.
+pub fn why_not_left(net: &Net) -> Option<&'static str> {
+    let is_gone = net.try_hold().is_none();
+    is_gone.then_some("of a network namespace that is gone")
 }
 
 impl<T: Topic> FileOps for Opening<T> {

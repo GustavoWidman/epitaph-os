@@ -10,9 +10,12 @@ use handover::{
     parts::{self, GroupOpening, OfMemory, PressureTrigger},
     Record, Why,
 };
-use vfs::{places::Gone, FileOps, Inode, OpenFile, PollEvents};
+use vfs::{places::Gone, FileOps, OpenFile, Path, PollEvents};
 
-use super::text::{Reading, Text};
+use super::{
+    nfsd,
+    text::{Reading, Text},
+};
 use crate::{
     cgroup,
     namespace::{CgroupNs, Namespaces, NetNs},
@@ -32,6 +35,9 @@ pub trait Written: FileOps {
 
     /// Nobody reads it meanwhile.
     fn leave(&self) -> Result<Left, Errno>;
+
+    /// Hears that it is open again, as `file`.
+    fn is_open_again(&self, _file: &OpenFile) {}
 }
 
 /// What an opening has for the next kernel.
@@ -66,6 +72,7 @@ pub fn of(file: &OpenFile) -> Option<Arc<dyn Written>> {
         .or_else(|| sysfs::written(file))
         .or_else(|| cgroup::files::written(file))
         .or_else(|| psi::written(file))
+        .or_else(|| nfsd::left::written(file))
 }
 
 /// An opening that the last kernel left.
@@ -84,8 +91,12 @@ pub struct Arriving<'a> {
     pub takes_none: bool,
 }
 
-/// Opens the file at `inode` as it was.
-pub fn go_on(inode: &Arc<dyn Inode>, arriving: Arriving<'_>) -> Result<Arc<dyn FileOps>, Why> {
+/// Opens the file at `path` as it was.
+pub fn go_on(path: &Path, arriving: Arriving<'_>) -> Result<Arc<dyn FileOps>, Why> {
+    if let Some(own) = nfsd::left::Of::at(path, &arriving.net) {
+        return Ok(own.go_on(arriving));
+    }
+    let inode = path.inode();
     if let Some(gone) = Gone::at(inode) {
         return Ok(Arc::new(GoneFile::new(gone.error(), arriving)));
     }
