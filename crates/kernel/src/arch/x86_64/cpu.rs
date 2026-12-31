@@ -150,13 +150,19 @@ pub(super) fn has_rdtscp() -> bool {
     __cpuid(0x8000_0001).edx & CPUID_RDTSCP != 0
 }
 
+/// What `rdtscp` and `rdpid` read besides the time.
+pub(super) const TSC_AUX: u32 = 0xc000_0103;
+
+pub(super) fn has_tsc_aux() -> bool {
+    const CPUID_RDPID: u32 = 1 << 22;
+    let has_rdpid = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & CPUID_RDPID != 0;
+    has_rdtscp() || has_rdpid
+}
+
 /// Has `rdtscp` and `rdpid` name this CPU. Linux adds the number of the node
 /// above 12 bits, which is 0 here.
 pub(super) fn name_cpu(id: usize) {
-    const TSC_AUX: u32 = 0xc000_0103;
-    const CPUID_RDPID: u32 = 1 << 22;
-    let has_rdpid = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & CPUID_RDPID != 0;
-    if has_rdtscp() || has_rdpid {
+    if has_tsc_aux() {
         write_msr(TSC_AUX, id as u64);
     }
 }

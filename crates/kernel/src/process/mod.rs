@@ -1573,6 +1573,13 @@ impl Mm {
     fn activate(&self) {
         self.root.activate();
     }
+
+    /// Whether its tables are those of `root`, which stay for as long as this
+    /// does.
+    #[cfg(feature = "ktest")]
+    pub fn has_root(&self, root: &Arc<Root>) -> bool {
+        Arc::ptr_eq(&self.root, root)
+    }
 }
 
 /// The address space that a thread runs in. The last thread to let go of it

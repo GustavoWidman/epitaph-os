@@ -25,7 +25,7 @@ use super::{
 use crate::{arch::BranchGuesses, cmdline, syscall};
 
 const IA32_SPEC_CTRL: u32 = 0x48;
-const IA32_PRED_CMD: u32 = 0x49;
+pub(super) const IA32_PRED_CMD: u32 = 0x49;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 const IA32_MCU_OPT_CTRL: u32 = 0x123;
 const DE_CFG: u32 = 0xc001_1029;
@@ -36,7 +36,7 @@ const PATCH_LEVEL: u32 = 0x8b;
 static FIRST: Once<(Facts, Registers)> = Once::new();
 
 /// A leaf of `cpuid`, zeros if the CPU does not have it.
-fn leaf(leaf: u32, subleaf: u32) -> CpuidResult {
+pub(super) fn leaf(leaf: u32, subleaf: u32) -> CpuidResult {
     let last = __cpuid(leaf & 0x8000_0000).eax;
     if leaf > last {
         return CpuidResult {
@@ -85,7 +85,7 @@ fn facts() -> Facts {
 }
 
 /// `mitigations=off` wants none of the guards that cost time.
-fn guards() -> bool {
+pub(super) fn guards() -> bool {
     cmdline::value("mitigations") != Some("off")
 }
 
@@ -131,24 +131,34 @@ pub(crate) fn has_barrier() -> bool {
 
 /// Does `step` on this CPU, whose interrupts are masked, as far as it can.
 pub(super) fn guard_branches(step: Step, is_guarded: bool) {
-    const IBPB: u64 = 1 << 0;
     let Some((_, registers)) = FIRST.get() else {
         return;
     };
     let programs = &registers.programs;
-    if step.forgets && programs.barrier {
-        write_msr(IA32_PRED_CMD, IBPB);
-        if programs.keeps_returns {
-            push_out_returns();
-        }
-        #[cfg(feature = "ktest")]
-        BARRIERS.fetch_add(1, Ordering::Relaxed);
+    if step.forgets {
+        forget_branches();
     }
     if step.turns && programs.threads == Threads::Ask {
         let others = read_msr(IA32_SPEC_CTRL) & !STIBP;
         let mine = if is_guarded { STIBP } else { 0 };
         write_msr(IA32_SPEC_CTRL, others | mine);
     }
+}
+
+/// Has this CPU forget the targets of branches and where calls return to, if
+/// it can.
+pub(super) fn forget_branches() {
+    const IBPB: u64 = 1 << 0;
+    let programs = FIRST.get().map(|(_, registers)| &registers.programs);
+    let Some(programs) = programs.filter(|programs| programs.barrier) else {
+        return;
+    };
+    write_msr(IA32_PRED_CMD, IBPB);
+    if programs.keeps_returns {
+        push_out_returns();
+    }
+    #[cfg(feature = "ktest")]
+    BARRIERS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Fills the CPU's list of where calls return to, of 32 entries at most, with

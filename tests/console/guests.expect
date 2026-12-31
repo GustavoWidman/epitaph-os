@@ -1,0 +1,9 @@
+# Virtual machines, on a CPU that can run them. Where the host's cannot, the
+# tests in the usual boot have nothing to do.
+boot ktest
+kernel epitaph
+machine q35-guests
+options tests=ktest::kvm
+expect suite ktest start
+expect test kvm::exits pass
+expect suite ktest end pass=\d+ fail=0

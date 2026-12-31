@@ -616,7 +616,10 @@ fn shoot(scope: Scope, pages: Pages, span: &Range<u64>, action: Action) {
     if targets == 0 {
         return;
     }
-    if action == Action::Flush && matches!(scope, Scope::User(_)) {
+    // The host may have a CPU off that runs a guest, which goes on without a
+    // look at what changed.
+    let may_wait = matches!(scope, Scope::User(root) if !root.nested.is_any());
+    if action == Action::Flush && may_wait {
         targets = running(targets);
         if targets == 0 {
             return;

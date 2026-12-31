@@ -213,7 +213,7 @@ one_cpu = ["ktest"]
 [area.kernel-tests]
 paths = ["crates/kernel/src/test/"]
 x86_64 = [
-    "ktest", "exception", "console::console_input", "console::fail_early",
+    "ktest", "exception", "console::console_input", "console::fail_early", "console::guests",
     "console::hang_early", "console::hang_masked", "console::late_cpu",
 ]
 aarch64 = ["ktest", "exception"]
@@ -222,8 +222,8 @@ one_cpu = ["ktest"]
 # What a virtual machine has and may do. Only the kernel with its own tests has
 # any so far.
 [area.kvm]
-paths = ["crates/kvm/"]
-x86_64 = ["ktest"]
+paths = ["crates/kvm/", "crates/kernel/src/arch/x86_64/svm.rs"]
+x86_64 = ["ktest", "console::guests"]
 one_cpu = ["ktest"]
 
 # Code that only aarch64 runs, and what programs see of its registers.

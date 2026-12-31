@@ -254,7 +254,7 @@ class Tree:
             return "", []
         asks = dict(re.findall(r"^(kernel|arch|machine|boot) (\S+)", self.read(path), re.M))
         if "machine" in asks:
-            asks["arch"] = "aarch64"
+            asks["arch"] = "x86_64" if asks["machine"].startswith("q35") else "aarch64"
         if asks["boot"] == "ktest":
             asks["kernel"] = "epitaph"
         return asks["boot"], [

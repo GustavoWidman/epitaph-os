@@ -16,6 +16,8 @@ mod file_map;
 mod filled;
 mod firmware;
 mod going;
+#[cfg(target_arch = "x86_64")]
+mod kvm;
 mod last_pages;
 mod locks;
 mod mapper;
@@ -69,6 +71,8 @@ const SUITES: &[(&str, &[Test])] = &[
     ("locks", locks::TESTS),
     ("user_mm", user_mm::TESTS),
     ("nested", nested::TESTS),
+    #[cfg(target_arch = "x86_64")]
+    ("kvm", kvm::TESTS),
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
     ("going", going::TESTS),

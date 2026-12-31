@@ -11,6 +11,10 @@ impl Machines {
         Machines
     }
 
+    pub(super) fn is_any(&self) -> bool {
+        false
+    }
+
     pub(super) fn forget(&self, _owner: &Range<u64>) {}
 
     pub(super) fn take_young(&self, _owner: VirtAddr) -> bool {
