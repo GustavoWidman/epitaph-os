@@ -21,8 +21,8 @@ use crate::{
     cgroup::memory,
     inet::tcp::{packets::Packets, TcpSocket},
     mm::asked,
-    pipe::{self, Claim},
-    process::{file, pass_gate, signal},
+    pipe::{self, Claim, Parcel},
+    process::{self, file, pass_gate, signal, Mm},
     uaccess,
 };
 
@@ -103,6 +103,17 @@ impl End<'_> {
         Ok(written)
     }
 
+    /// [`End::write`] of what `claim` has, which passes a pipe with the pages
+    /// of programs that some of it is in.
+    fn pass_on(&mut self, claim: &Claim, nonblocking: bool) -> Result<usize> {
+        if !self.pipe {
+            return self.write(claim.bytes());
+        }
+        let sent = claim.parcel()?.send(self.file, nonblocking)?;
+        signal::forget_left();
+        Ok(sent)
+    }
+
     /// Whether it takes the pieces of several pages with one write: a file
     /// that is written through its pages.
     fn takes_runs(&self) -> bool {
@@ -175,7 +186,7 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
             if read == 0 {
                 return Ok((0, 0));
             }
-            let written = output.write(claim.bytes())?;
+            let written = output.pass_on(&claim, blocking_ends)?;
             claim.pass(written);
             Ok((read, written))
         })();
@@ -510,18 +521,19 @@ pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u3
     memory::wait_for_room(len)?;
     let mut buf = vec![0u8; len];
     let room = pipe::room(output, nonblocking)?;
-    let read = pipe::peek(input, &mut buf[..len.min(room)], nonblocking)?;
-    if read == 0 {
+    let parcel = Parcel::peek(input, &mut buf[..len.min(room)], nonblocking)?;
+    if parcel.is_empty() {
         return Ok(0);
     }
-    let moved = output.write(&buf[..read])?;
+    let moved = parcel.send(output, nonblocking)?;
     report_copy(input, output, moved);
     Ok(moved as u64)
 }
 
-/// `vmsplice`: moves bytes between a pipe and the caller's memory, by
-/// copying them whatever the flags would let it do instead. It waits only for
-/// the first of them.
+/// `vmsplice`: puts the caller's pages in a pipe, where whoever reads them sees
+/// what the caller stores there until then, or copies bytes from a pipe to the
+/// caller's memory. It waits only for the first of them. With `SPLICE_F_GIFT`
+/// the kernel could keep the pages, which it has no use for.
 pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
     if flags & !SPLICE_FLAGS != 0 {
         return Err(Errno::EINVAL);
@@ -538,30 +550,34 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
     }
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
     memory::wait_for_room(len.min(CHUNK))?;
-    let mut buf = vec![0u8; len.min(CHUNK)];
+    let into = access.writable();
+    let mut buf = vec![0u8; if into { 0 } else { len.min(CHUNK) }];
+    let mm = process::current().thread().mm();
     let mut done = 0;
     let mut source = Cursor::new(&vectors);
     let mut sink = to_vectors(&vectors);
-    let mut step = |left: usize, nonblocking: bool| -> Result<usize> {
-        let want = left.min(buf.len());
-        if access.writable() {
-            let want = want.min(pipe::room(&file, nonblocking)?);
-            return match source.take(&mut buf[..want]) {
-                0 => Err(Errno::EFAULT),
-                read => file.write(&buf[..read]),
-            };
+    // How many bytes one step moves, and whether the pipe took fewer than it
+    // was offered.
+    let mut step = |left: usize, nonblocking: bool| -> Result<(usize, bool)> {
+        if into {
+            let want = left.min(pipe::room(&file, nonblocking)?);
+            let parcel = lend(&mm, &mut source, want)?;
+            let len = parcel.len();
+            let sent = parcel.send(&file, nonblocking)?;
+            return Ok((sent, sent < len));
         }
+        let want = left.min(buf.len());
         let claim = Claim::new(&file, &mut buf[..want], nonblocking)?;
         let taken = sink(claim.bytes())?;
         claim.pass(taken);
-        Ok(taken)
+        Ok((taken, false))
     };
     while done < len {
         match step(len - done, nonblocking || done > 0) {
-            Ok(0) => break,
-            Ok(moved) => {
+            Ok((0, _)) => break,
+            Ok((moved, is_full)) => {
                 done += moved;
-                if between_steps().is_err() {
+                if is_full || between_steps().is_err() {
                     break;
                 }
             }
@@ -569,12 +585,27 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
             Err(_) => break,
         }
     }
-    if access.writable() {
+    if into {
         file.modified(done);
     } else {
         file.accessed(done);
     }
     Ok(done as u64)
+}
+
+/// The next bytes of `source`, no more than `most`, as pages of the memory `mm`
+/// that they are in. An error if nobody may read the first of them.
+fn lend(mm: &Mm, source: &mut Cursor, most: usize) -> Result<Parcel<'static>> {
+    let mut parcel = Parcel::of_lent();
+    while let Some((start, len)) = source.piece(most - parcel.len()) {
+        match parcel.lend(mm, start, len) {
+            Ok(0) => break,
+            Ok(lent) => source.skip(lent),
+            Err(err) if parcel.is_empty() => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(parcel)
 }
 
 pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {

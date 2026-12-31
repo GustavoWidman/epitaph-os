@@ -3,6 +3,13 @@
 //! longer one goes in pieces as room frees up. Writing with no reader left
 //! raises `SIGPIPE` and fails with `EPIPE`.
 //!
+//! What `vmsplice` puts in a pipe is not copied before somebody reads it: the
+//! pipe has the program's [pages](Lent), and whoever reads gets what the
+//! program has stored there by then. `splice` and `tee` hand such pages on to
+//! other pipes. A pipe takes as many pieces of them as its size has pages, and
+//! is full with that however short they are, so it keeps no more of a program's
+//! memory than its size says.
+//!
 //! A FIFO in a filesystem has a pipe while anyone has it open. Opening one
 //! end waits for the other, unless the caller does not wait.
 
@@ -10,12 +17,13 @@ pub mod record;
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
     any::Any,
+    ops::Range,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -24,13 +32,14 @@ use cred::Capability;
 use vfs::{AccessMode, FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
+    cgroup::memory,
     fs::nameless::{pipe_inode, Nameless},
-    mm::PAGE_SIZE,
+    mm::{lent::Lent, VirtAddr, PAGE_SIZE},
     poll::{self, Head},
     process::{
         self, current,
         signal::{self, Restart, SI_USER},
-        Counted, PIPE_PAGES,
+        Counted, Mm, PIPE_PAGES,
     },
     sync::IrqSpinLock,
     uaccess,
@@ -77,6 +86,9 @@ pub const PIPE_BUF: usize = 4096;
 /// that the pipe keeps for what comes next. One that runs empty gives those
 /// back that its bytes did not get to since it last did, so that a busy pipe
 /// allocates nothing and one that had a burst once does not hold on to it.
+///
+/// Bytes that are in pages of programs have their room here like all others,
+/// but what is in that room says nothing: `lent` has where they are.
 struct Ring {
     /// The first pages of the ring. All of them are there once the bytes have
     /// wrapped around.
@@ -86,6 +98,13 @@ struct Ring {
     /// Where the oldest byte is.
     head: usize,
     len: usize,
+    /// The number of the oldest byte, by which `lent` counts: it grows with
+    /// each that leaves, and becomes less when some come back.
+    first: u64,
+    /// The parts of the bytes that are in pages of programs, in order.
+    lent: VecDeque<Piece>,
+    /// How many pieces the [`Claim`]s took that hold some of the room.
+    claimed_pieces: usize,
     /// How many bytes before `head` a [`Claim`] took and may put back. Their
     /// room is not free.
     claimed: usize,
@@ -100,9 +119,48 @@ struct Ring {
     readers_ever: u64,
 }
 
+/// Some bytes of a pipe that are in a page of a program.
+struct Piece {
+    /// The number of the first of them, as [`Ring::first`] counts, or how many
+    /// come before it in what is on its way from or to a pipe.
+    at: u64,
+    page: Lent,
+    /// Where they are in the page, and how many.
+    offset: u32,
+    len: u32,
+}
+
+impl Piece {
+    fn end(&self) -> u64 {
+        self.at + u64::from(self.len)
+    }
+
+    /// The part of it that is in `range`, which it has bytes of, counted from
+    /// `range.start`. `ENOMEM` if its page is lent too often.
+    fn part(&self, range: &Range<u64>) -> Result<Piece, Errno> {
+        let (start, end) = (self.at.max(range.start), self.end().min(range.end));
+        Ok(Piece {
+            at: start - range.start,
+            page: self.page.again().ok_or(Errno::ENOMEM)?,
+            offset: self.offset + (start - self.at) as u32,
+            len: (end - start) as u32,
+        })
+    }
+}
+
 impl Ring {
+    /// How many bytes there is room for: none if it has as many pieces as it
+    /// may.
     fn free(&self) -> usize {
-        self.size - self.len - self.claimed
+        match self.pieces() < self.size / PAGE_SIZE {
+            true => self.size - self.len - self.claimed,
+            false => 0,
+        }
+    }
+
+    /// How many pieces it has, with those that may come back.
+    fn pieces(&self) -> usize {
+        self.lent.len() + self.claimed_pieces
     }
 
     /// Whether no byte comes any more.
@@ -117,7 +175,7 @@ impl Ring {
     }
 
     /// Moves the contents into a ring of `size` bytes, which holds them and
-    /// what is claimed.
+    /// what is claimed. What is lent stays where it is.
     fn resize(&mut self, size: usize) -> Result<(), Errno> {
         let mut pages = Vec::new();
         let mut left = self.claimed + self.len;
@@ -144,11 +202,55 @@ impl Ring {
     /// Copies up to `out.len()` of the oldest bytes without taking them.
     fn peek(&self, out: &mut [u8]) -> usize {
         let count = out.len().min(self.len);
-        self.copy_from(self.head, &mut out[..count]);
+        self.peek_after(0, &mut out[..count]);
         count
     }
 
-    /// Fills `out` with the bytes from `at` on.
+    /// Fills `out` with the bytes after the `skipped` oldest, which are there.
+    fn peek_after(&self, skipped: usize, out: &mut [u8]) {
+        let own = |done: usize| (self.head + skipped + done) % self.size;
+        let range = self.numbers(skipped, out.len());
+        let mut done = 0;
+        for piece in self.pieces_in(&range) {
+            let start = piece.at.max(range.start);
+            let before = (start - range.start) as usize;
+            self.copy_from(own(done), &mut out[done..before]);
+            done = (piece.end().min(range.end) - range.start) as usize;
+            let within = piece.offset as usize + (start - piece.at) as usize;
+            piece.page.read(within, &mut out[before..done]);
+        }
+        self.copy_from(own(done), &mut out[done..]);
+    }
+
+    /// The numbers of the `count` bytes after the `skipped` oldest.
+    fn numbers(&self, skipped: usize, count: usize) -> Range<u64> {
+        let start = self.first + skipped as u64;
+        start..start + count as u64
+    }
+
+    /// The pieces that have bytes in `range`.
+    fn pieces_in<'a>(&'a self, range: &Range<u64>) -> impl Iterator<Item = &'a Piece> {
+        let from = self
+            .lent
+            .partition_point(|piece| piece.end() <= range.start);
+        let to = self.lent.partition_point(|piece| piece.at < range.end);
+        self.lent.range(from..to.max(from))
+    }
+
+    /// The parts of the `count` oldest bytes that are in pages of programs, for
+    /// whoever has copied those bytes. The pipe keeps its own.
+    fn lent_of(&self, count: usize) -> Result<Vec<Piece>, Errno> {
+        let range = self.numbers(0, count);
+        let mut parts = Vec::new();
+        let wanted = self.pieces_in(&range).count();
+        (parts.try_reserve_exact(wanted)).map_err(|_| Errno::ENOMEM)?;
+        for piece in self.pieces_in(&range) {
+            parts.push(piece.part(&range)?);
+        }
+        Ok(parts)
+    }
+
+    /// Fills `out` with what is in the ring itself from `at` on.
     fn copy_from(&self, mut at: usize, out: &mut [u8]) {
         let mut done = 0;
         while done < out.len() {
@@ -166,6 +268,13 @@ impl Ring {
         let count = count.min(self.len);
         self.head = (self.head + count) % self.size;
         self.len -= count;
+        self.first += count as u64;
+        let first = self.first;
+        while self
+            .lent
+            .pop_front_if(|piece| piece.end() <= first)
+            .is_some()
+        {}
         self.start_over();
     }
 
@@ -179,36 +288,81 @@ impl Ring {
     }
 
     /// Takes as many of the oldest bytes as go into `out`, and keeps their
-    /// room.
-    fn claim(&mut self, out: &mut [u8]) -> usize {
-        let count = self.peek(out);
+    /// room. Returns how many, and which of them are in pages of programs.
+    fn claim(&mut self, out: &mut [u8]) -> Result<(usize, Vec<Piece>), Errno> {
+        let count = out.len().min(self.len);
+        let pieces = self.lent_of(count)?;
+        self.peek(out);
         self.claimed += count;
+        self.claimed_pieces += pieces.len();
         self.discard(count);
-        count
+        Ok((count, pieces))
     }
 
-    /// Ends the claim of `count` bytes, of which `rest` are the oldest of the
-    /// pipe again. The ring had its bytes there since it was last empty, so
-    /// the pages are there.
-    fn settle(&mut self, count: usize, rest: &[u8]) {
+    /// Ends the claim of `count` bytes with `pieces`, of which `rest` are the
+    /// oldest of the pipe again. The ring had its bytes there since it was
+    /// last empty, so the pages are there.
+    fn settle(&mut self, count: usize, rest: &[u8], pieces: &[Piece]) {
         self.claimed -= count;
+        self.claimed_pieces -= pieces.len();
         self.head = self.before_head(rest.len());
         self.len += rest.len();
+        self.first -= rest.len() as u64;
         self.copy_to(self.head, rest);
+        let back = (count - rest.len()) as u64..count as u64;
+        for piece in pieces.iter().rev() {
+            // Without memory for it the copy in `rest` has to do.
+            if piece.end() <= back.start || self.lent.try_reserve(1).is_err() {
+                break;
+            }
+            let Ok(mut part) = piece.part(&back) else {
+                break;
+            };
+            part.at += self.first;
+            self.lent.push_front(part);
+        }
         self.start_over();
     }
 
     /// Adds as much of `data` as there is room for. `ENOMEM`, and nothing
     /// added, if there are no pages for that.
     fn push(&mut self, data: &[u8]) -> Result<usize, Errno> {
-        let count = data.len().min(self.free());
+        self.push_lent(data.len(), Some(data), Vec::new())
+    }
+
+    /// [`Ring::push`] for `len` bytes of which `pieces` are in pages of
+    /// programs. `data` has a copy of all of them, unless `pieces` have all.
+    /// Ends before the first piece that is one too many.
+    fn push_lent(
+        &mut self,
+        len: usize,
+        data: Option<&[u8]>,
+        pieces: Vec<Piece>,
+    ) -> Result<usize, Errno> {
+        let mut count = len.min(self.free());
+        let most = (self.size / PAGE_SIZE).saturating_sub(self.pieces());
+        if let Some(left_out) = pieces.get(most) {
+            count = count.min(left_out.at as usize);
+        }
         let end = (self.head + self.len + count).min(self.size);
         let needed = end.div_ceil(PAGE_SIZE);
         if needed > self.pages.len() {
             add_pages(&mut self.pages, needed)?;
         }
+        (self.lent.try_reserve(pieces.len())).map_err(|_| Errno::ENOMEM)?;
         self.reached = self.reached.max(needed);
-        self.copy_to((self.head + self.len) % self.size, &data[..count]);
+        if let Some(data) = data {
+            self.copy_to((self.head + self.len) % self.size, &data[..count]);
+        }
+        let end = self.first + self.len as u64;
+        for mut piece in pieces {
+            if piece.at >= count as u64 {
+                break;
+            }
+            piece.len = piece.len.min((count as u64 - piece.at) as u32);
+            piece.at += end;
+            self.lent.push_back(piece);
+        }
         self.len += count;
         Ok(count)
     }
@@ -279,6 +433,9 @@ impl Pipe {
                 size: capacity,
                 head: 0,
                 len: 0,
+                first: 0,
+                lent: VecDeque::new(),
+                claimed_pieces: 0,
                 claimed: 0,
                 reached: 0,
                 readers: 0,
@@ -463,7 +620,8 @@ impl FileOps for End {
 
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         let wants = buf.len();
-        let count = when_filled(self, wants, || file.nonblocking(), |ring| ring.pop(buf))?;
+        let take = |ring: &mut Ring| Ok(ring.pop(buf));
+        let count = when_filled(self, wants, || file.nonblocking(), take)?;
         if count > 0 {
             self.pipe.head.notify(DRAINED);
         }
@@ -700,6 +858,7 @@ pub fn set_size(file: &OpenFile, size: u32, privileged: bool) -> Result<usize, E
     let resized = match ring.size == size {
         true => Ok(()),
         false if ring.claimed + ring.len > size => Err(Errno::EBUSY),
+        false if ring.pieces() > size / PAGE_SIZE => Err(Errno::EBUSY),
         false => ring.resize(size),
     };
     if resized.is_err() {
@@ -725,7 +884,7 @@ fn when_filled(
     end: &End,
     wants: usize,
     nonblocking: impl Fn() -> bool,
-    take: impl FnOnce(&mut Ring) -> usize,
+    take: impl FnOnce(&mut Ring) -> Result<usize, Errno>,
 ) -> Result<usize, Errno> {
     let head = &end.pipe.head;
     let mut waited = false;
@@ -739,7 +898,7 @@ fn when_filled(
                 if waited && leaves_some {
                     head.pass_on(FILLED, false);
                 }
-                return Ok(count);
+                return count;
             }
         }
         if nonblocking() {
@@ -753,13 +912,113 @@ fn when_filled(
     }
 }
 
-/// Waits until the pipe behind the read end `file` holds bytes, then
-/// copies up to `buf.len()` of them without taking them. `Ok(0)` once no
-/// writer is left.
-pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
-    let end = end(file).ok_or(Errno::EINVAL)?;
-    let len = buf.len();
-    when_filled(&end, len, || nonblocking, |ring| ring.peek(buf))
+/// Bytes for a pipe, some of which are in pages of programs.
+pub struct Parcel<'a> {
+    len: usize,
+    /// All of them, unless `pieces` have all.
+    data: Option<&'a [u8]>,
+    pieces: Vec<Piece>,
+}
+
+impl<'a> Parcel<'a> {
+    /// How many pages of a program one takes.
+    const MOST_LENT: usize = 16;
+
+    /// One without bytes, for [`Parcel::lend`].
+    pub fn of_lent() -> Parcel<'a> {
+        Parcel {
+            len: 0,
+            data: None,
+            pieces: Vec::with_capacity(Self::MOST_LENT),
+        }
+    }
+
+    /// Adds the `len` bytes at `start` in the memory `mm` of a program, or
+    /// those before the first that nobody may read or for which it has too many
+    /// pages, and returns how many. `EFAULT` or `ENOMEM` if it got none for
+    /// that reason.
+    pub fn lend(&mut self, mm: &Mm, start: u64, len: usize) -> Result<usize, Errno> {
+        if !uaccess::user_range(start, len) {
+            return Err(Errno::EFAULT);
+        }
+        let pages = Self::MOST_LENT - self.pieces.len();
+        let len = len.min((pages * PAGE_SIZE).saturating_sub(start as usize % PAGE_SIZE));
+        let before = self.len as u64;
+        let mut done = 0;
+        let lent = memory::patiently(|| {
+            let mut end = Ok(());
+            done += mm.by_page(start + done as u64, len - done, |space, at, part| {
+                let page = space.lend(VirtAddr::new(at));
+                end = page.as_ref().map(|_| ()).map_err(|&err| err);
+                self.pieces.push(Piece {
+                    at: before + (at - start),
+                    page: page?,
+                    offset: (at % PAGE_SIZE as u64) as u32,
+                    len: part.len() as u32,
+                });
+                Ok(())
+            });
+            end
+        });
+        self.len += done;
+        match lent {
+            Err(err) if done == 0 => Err(err),
+            _ => Ok(done),
+        }
+    }
+
+    /// Waits until the pipe behind the read end `file` holds bytes, then
+    /// copies up to `buf.len()` of them without taking them. None once no
+    /// writer is left.
+    pub fn peek(
+        file: &OpenFile,
+        buf: &'a mut [u8],
+        nonblocking: bool,
+    ) -> Result<Parcel<'a>, Errno> {
+        let end = end(file).ok_or(Errno::EINVAL)?;
+        let (wants, mut pieces) = (buf.len(), Vec::new());
+        let look = |ring: &mut Ring| {
+            let count = ring.peek(buf);
+            pieces = ring.lent_of(count)?;
+            Ok(count)
+        };
+        let len = when_filled(&end, wants, || nonblocking, look)?;
+        Ok(Parcel {
+            len,
+            data: Some(&buf[..len]),
+            pieces,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Puts it in the pipe behind the write end `file`, or as much as there is
+    /// room for, and returns how much that is. Waits for the first room only.
+    pub fn send(self, file: &OpenFile, nonblocking: bool) -> Result<usize, Errno> {
+        let end = end(file).ok_or(Errno::EINVAL)?;
+        if self.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            room(file, nonblocking)?;
+            let mut ring = end.pipe.ring.lock();
+            if ring.readers == 0 || ring.free() == 0 {
+                continue;
+            }
+            let sent = ring.push_lent(self.len, self.data, self.pieces);
+            drop(ring);
+            if sent.is_ok() {
+                end.pipe.head.notify(FILLED);
+            }
+            return sent;
+        }
+    }
 }
 
 /// Bytes on their way from a pipe to somewhere that may not take them all.
@@ -769,19 +1028,39 @@ pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize,
 pub struct Claim<'a> {
     end: Arc<End>,
     bytes: &'a [u8],
+    /// Those of them that are in pages of programs, which had these bytes when
+    /// they were taken.
+    pieces: Vec<Piece>,
     taken: usize,
 }
 
 impl<'a> Claim<'a> {
-    /// Waits as [`peek`] does, and takes the bytes from the pipe into `buf`.
+    /// Waits as [`Parcel::peek`] does, and takes the bytes from the pipe into `buf`.
     pub fn new(file: &OpenFile, buf: &'a mut [u8], nonblocking: bool) -> Result<Claim<'a>, Errno> {
         let end = end(file).ok_or(Errno::EINVAL)?;
-        let len = buf.len();
-        let count = when_filled(&end, len, || nonblocking, |ring| ring.claim(buf))?;
+        let (len, mut pieces) = (buf.len(), Vec::new());
+        let take = |ring: &mut Ring| {
+            let (count, lent) = ring.claim(buf)?;
+            pieces = lent;
+            Ok(count)
+        };
+        let count = when_filled(&end, len, || nonblocking, take)?;
         Ok(Claim {
             end,
             bytes: &buf[..count],
+            pieces,
             taken: 0,
+        })
+    }
+
+    /// All of it for another pipe.
+    pub fn parcel(&self) -> Result<Parcel<'a>, Errno> {
+        let whole = 0..self.bytes.len() as u64;
+        let pieces = self.pieces.iter().map(|piece| piece.part(&whole));
+        Ok(Parcel {
+            len: self.bytes.len(),
+            data: Some(self.bytes),
+            pieces: pieces.collect::<Result<_, _>>()?,
         })
     }
 
@@ -799,7 +1078,7 @@ impl Drop for Claim<'_> {
     fn drop(&mut self) {
         let rest = &self.bytes[self.taken..];
         let mut ring = self.end.pipe.ring.lock();
-        ring.settle(self.bytes.len(), rest);
+        ring.settle(self.bytes.len(), rest, &self.pieces);
         let ended = ring.ended();
         drop(ring);
         let head = &self.end.pipe.head;

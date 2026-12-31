@@ -684,6 +684,15 @@ impl Cursor<'_> {
         }
     }
 
+    /// Where the next bytes are, and how many are there in a row, but no more
+    /// than `most`. `None` if there are no more.
+    pub fn piece(&mut self, most: usize) -> Option<(u64, usize)> {
+        while self.now.iov_len == 0 {
+            self.now = *self.vectors.next()?;
+        }
+        Some((self.now.iov_base, (self.now.iov_len as usize).min(most)))
+    }
+
     /// Leaves out the next `count` bytes.
     pub fn skip(&mut self, count: usize) {
         self.step(count, |_, _, len| len);

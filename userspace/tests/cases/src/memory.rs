@@ -4,7 +4,7 @@ use std::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use crate::fail;
 use crate::identity::must;
@@ -85,6 +85,18 @@ pub fn map_at(
         -1 => Err(sys::errno()),
         _ => Ok(()),
     }
+}
+
+/// Moves the bytes that `parts` name, each by its address and length, into the
+/// pipe `end` or out of it, and returns how many.
+pub fn vmsplice(end: &impl AsRawFd, parts: &[(u64, u64)], flags: u64) -> Result<u64, i32> {
+    let args = [
+        end.as_raw_fd() as u64,
+        parts.as_ptr() as u64,
+        parts.len() as u64,
+        flags,
+    ];
+    call(Sys::vmsplice, args)
 }
 
 /// Pages mapped for a test, which unmaps them at the end.
