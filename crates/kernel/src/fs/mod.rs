@@ -79,8 +79,9 @@ pub fn vfs() -> &'static Vfs {
 }
 
 /// The table of names takes one part in this many of memory, and no more
-/// than 64 MiB, which is room for 460000 names.
-const NAMES_SHARE: usize = 1024;
+/// than 64 MiB, which is room for 460000 names. With 4 GiB that is room for a
+/// source tree as large as Linux's.
+const NAMES_SHARE: usize = 256;
 const MOST_NAMES: usize = 64 << 20;
 
 struct Kernel;
