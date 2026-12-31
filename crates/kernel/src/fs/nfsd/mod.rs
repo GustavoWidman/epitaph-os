@@ -30,6 +30,8 @@ pub mod record;
 pub mod rest;
 pub mod rpc;
 mod server;
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 mod traffic;
 
 use alloc::{

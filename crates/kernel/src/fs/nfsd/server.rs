@@ -186,7 +186,7 @@ impl Server {
                 all: Vec::new(),
             }),
             row: Arc::new(Row::new()),
-            traffic: Arc::new(Traffic::new(limits.traffic, keeper.clone())),
+            traffic: Arc::new(Traffic::new(&limits, keeper.clone())),
             listeners: Mutex::new(listeners),
             keeper,
             clerk: Bell::default(),

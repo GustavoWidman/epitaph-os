@@ -28,7 +28,7 @@ use nfsd::{
 use spin::Once;
 use vfs::{FileOps, PollEvents, PollHead, WatchPlace, Watcher};
 
-use super::traffic::{Load, Traffic};
+use super::traffic::{Load, Traffic, Wide};
 use crate::{
     inet::{
         tcp::{Data, SendFlags, TcpSocket},
@@ -143,6 +143,8 @@ pub struct Connection {
     /// of them sees the other.
     had_session: AtomicBool,
     traffic: Arc<Traffic>,
+    /// Its window for whole requests, as long as it belongs to a session.
+    wide: Mutex<Option<Wide>>,
     incoming: Mutex<Incoming>,
     outgoing: Mutex<Outgoing>,
 }
@@ -200,6 +202,7 @@ impl Connection {
             has_session: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             traffic: traffic.clone(),
+            wide: Mutex::new(None),
             incoming: Mutex::new(Incoming {
                 records: Records::new(),
                 pieces: VecDeque::new(),
@@ -251,11 +254,25 @@ impl Connection {
         self.had_session.load(Ordering::SeqCst)
     }
 
+    /// With a session it gets a window for whole requests. One without has to
+    /// wait for the server after each piece.
     pub fn set_has_session(&self, has: bool) {
-        self.has_session.store(has, Ordering::Release);
         if has {
             self.had_session.store(true, Ordering::SeqCst);
         }
+        if self.has_session() == has {
+            return;
+        }
+        let mut wide = self.wide.lock();
+        self.has_session.store(has, Ordering::Release);
+        if wide.is_some() == has {
+            return;
+        }
+        *wide = has.then(|| self.traffic.widen());
+        let window = WINDOW as usize + wide.as_ref().map_or(0, Wide::bytes);
+        // What the client was promised before stays good.
+        self.socket
+            .set_options(|options| options.common.receive_buffer = BufferSize::of(window));
     }
 
     pub fn is_closed(&self) -> bool {
