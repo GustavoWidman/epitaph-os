@@ -8,7 +8,7 @@ use crate::{
     codes::{Range, LEAST, LENGTHS, LITERALS, MOST, USUAL_LENGTHS, USUAL_LITERALS, USUAL_OFFSETS},
     fse::{self, Table, MOST_STATES},
     huffman::Codes,
-    literals::{self, Room},
+    literals::{self, Counts, Room},
     matches::{self, Places, Sequence},
     NoMemory, PAGE,
 };
@@ -83,11 +83,12 @@ static LOGS: [u16; MOST_STATES + 1] = {
 /// The codes of a sequence.
 type Three = [u8; 3];
 
-/// What it takes to make a page a block, for one at a time.
+/// The tables that it takes to make a page a block.
 pub struct Packer {
     places: Box<Places>,
     sequences: Box<[Sequence; matches::MOST]>,
-    literals: Box<Room>,
+    /// How often each literal comes.
+    counts: Box<Counts>,
     codes: Box<[Codes; 1]>,
     /// Of each kind of code in a sequence.
     tables: Box<[Table; 3]>,
@@ -98,30 +99,31 @@ impl Packer {
         Ok(Self {
             places: boxed(0)?,
             sequences: boxed(Sequence::default())?,
-            literals: boxed(0)?,
+            counts: boxed([0; 256])?,
             codes: boxed(Codes::NEW)?,
             tables: boxed(Table::NEW)?,
         })
     }
 
-    /// Makes `page` a block at the start of `out`, and returns how long that is.
-    /// There is always room if that is 8 bytes less than `out`, and otherwise it may
-    /// be none.
-    pub fn pack(&mut self, page: &[u8; PAGE], out: &mut [u8]) -> Option<usize> {
-        self.write(page, out).ok()
-    }
-
-    fn write(&mut self, page: &[u8; PAGE], out: &mut [u8]) -> Result<usize, Full> {
-        let (count, kept) = matches::find(
-            page,
-            &mut self.places,
-            &mut self.sequences,
-            &mut self.literals,
-        );
-        let literals = &self.literals[..kept];
-        let len = literals::write(literals, &mut self.codes[0], &mut self.tables[0], out)?;
+    /// See [`Zstd::pack`](crate::Zstd::pack). The literals go through `room`.
+    pub fn pack(
+        &mut self,
+        page: &[u8; PAGE],
+        room: &mut Room,
+        out: &mut [u8],
+    ) -> Result<usize, Full> {
+        let Self {
+            places,
+            sequences,
+            counts,
+            codes,
+            tables,
+        } = self;
+        let (count, kept) = matches::find(page, places, sequences, room);
+        let literals = &room[..kept];
+        let len = literals::write(literals, counts, &mut codes[0], &mut tables[0], out)?;
         let rest = out.get_mut(len..).ok_or(Full)?;
-        Ok(len + write_sequences(&self.sequences[..count], &mut self.tables, rest)?)
+        Ok(len + write_sequences(&sequences[..count], tables, rest)?)
     }
 }
 

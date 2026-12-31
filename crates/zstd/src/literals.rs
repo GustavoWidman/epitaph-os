@@ -98,6 +98,7 @@ const MANY: usize = 256;
 /// Writes `literals` in the shortest way.
 pub fn write(
     literals: &[u8],
+    counts: &mut Counts,
     codes: &mut Codes,
     table: &mut Table,
     out: &mut [u8],
@@ -105,11 +106,11 @@ pub fn write(
     if literals.len() < FEW {
         return write_plain(RAW, literals.len(), literals, out);
     }
-    let counts = count(literals);
+    let counts = count(literals, counts);
     if usize::from(counts[usize::from(literals[0])]) == literals.len() {
         return write_plain(ONE, literals.len(), &literals[..1], out);
     }
-    let (_, bits) = codes.set(&counts, literals.len() as u32);
+    let (_, bits) = codes.set(counts, literals.len() as u32);
     if out.len() < literals.len().min(bits as usize / 8) {
         return Err(Full);
     }
@@ -123,23 +124,26 @@ pub fn write(
     write_plain(RAW, literals.len(), literals, out)
 }
 
+/// Room to count how often each byte comes, in four parts.
+pub type Counts = [[u16; 256]; 4];
+
 /// How often each byte comes.
-fn count(bytes: &[u8]) -> [u16; 256] {
+fn count<'a>(bytes: &[u8], counts: &'a mut Counts) -> &'a [u16; 256] {
     // Bytes that follow each other are often the same, and to add to a number that
     // was just written takes long.
-    let mut counts = [[0; 256]; 4];
+    *counts = [[0; 256]; 4];
     let (fours, rest) = bytes.as_chunks::<4>();
     for four in fours {
         for (counts, byte) in counts.iter_mut().zip(four) {
             counts[usize::from(*byte)] += 1;
         }
     }
-    let [mut all, others @ ..] = counts;
+    let [all, others @ ..] = counts;
     rest.iter().for_each(|byte| all[usize::from(*byte)] += 1);
-    for counts in &others {
+    for counts in others {
         all.iter_mut()
             .zip(counts)
-            .for_each(|(all, own)| *all += own);
+            .for_each(|(all, own)| *all += *own);
     }
     all
 }

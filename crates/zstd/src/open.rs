@@ -59,9 +59,8 @@ static KINDS: [Kind; 3] = [
     },
 ];
 
-/// What it takes to read a block, for one at a time.
+/// The tables that it takes to read a block.
 pub struct Opener {
-    literals: Box<Room>,
     bytes: Box<Bytes>,
     cells: [Box<Cells>; 3],
 }
@@ -70,20 +69,19 @@ impl Opener {
     pub fn new() -> Result<Self, NoMemory> {
         let cells = || boxed(Cell::default());
         Ok(Self {
-            literals: boxed(0)?,
             bytes: boxed::<_, { 1 << MOST_BITS }>(0)?,
             cells: [cells()?, cells()?, cells()?],
         })
     }
 
-    /// Has `page` be what `block` is of. It may have any of that if the block is
-    /// broken.
-    pub fn open(&mut self, block: &[u8], page: &mut [u8; PAGE]) -> Result<(), Broken> {
-        let Self {
-            literals,
-            bytes,
-            cells,
-        } = self;
+    /// See [`Zstd::open`](crate::Zstd::open). The literals go through `literals`.
+    pub fn open(
+        &mut self,
+        block: &[u8],
+        literals: &mut Room,
+        page: &mut [u8; PAGE],
+    ) -> Result<(), Broken> {
+        let Self { bytes, cells } = self;
         let (count, input) = literals::read(block, &mut cells[0], bytes, literals)?;
         let (sequences, input) = read_count(input)?;
         let mut out = Out {
