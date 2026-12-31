@@ -312,7 +312,10 @@ impl Tries<'_> {
         let why = match error.raw_os_error() {
             Some(EBUSY) => None,
             Some(EAGAIN) => Some("it stands still for a tracer".into()),
-            _ => Some(format!("reboot says {error}")),
+            _ => {
+                let why = lines.lines().next_back().map(what).unwrap_or_default();
+                Some(format!("reboot says {error}: {why}"))
+            }
         };
         if let Some(why) = why {
             self.own.get_or_insert(why);
