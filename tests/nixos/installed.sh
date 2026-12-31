@@ -341,6 +341,15 @@ runs() {
     test "$(readlink /proc/1/exe)" = "$(cat /run/manager)"
 }
 
+# archived WORDS: that systemd put what the kernel before this one said last
+# from the firmware's variables onto the disk.
+archived() {
+    systemctl show --property Result,ExecMainStatus systemd-pstore | tee /tmp/said
+    printf 'Result=success\nExecMainStatus=0\n' | sort | cmp - <(sort /tmp/said)
+    find /var/lib/systemd/pstore -name dmesg.txt -exec grep -h "$1" {} + | grep -q .
+    test -z "$(ls /sys/fs/pstore)"
+}
+
 # After a boot that failed: the host measures until it has sshd's greeting, and
 # has to get there before the step ends. sshd logs that it cannot read the reply.
 answered() {
@@ -467,6 +476,7 @@ case $step in
         test "$(cat /var/lib/epitaph/crashes)" = 2
         journalctl --no-pager -b -1 -o cat | tail -n 20 | tee /tmp/last
         grep -q "^installed: the last words before the crash" /tmp/last
+        archived 'Epitaph panic: a crash'
         next deaf
         ;;
     deaf)
@@ -579,6 +589,7 @@ case $step in
     panics)
         started linux panics
         answered
+        archived 'Epitaph panic: a crash'
         next stays
         ;;
     stays)
