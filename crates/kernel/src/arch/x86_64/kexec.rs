@@ -57,6 +57,8 @@ pub fn mask_lines() {
 /// Has the calling CPU take no interrupts any more, and the hypervisor write
 /// to no memory for it.
 pub fn quiet_cpu() {
+    #[cfg(feature = "kvm")]
+    super::svm::turn_off();
     kvm::stop_sharing();
     apic::stop_cpu();
 }
