@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use epitaph_boot::elf::{build_id, KernelImage};
-use unit::entries::other_settings;
+use unit::entries::{other_settings, system};
 use unit::next_kernel::{
     brief_at_rest, has_no_room, in_turn, is_swap, reasons, shortened, unit_of, Blocked, Moments,
     Plan, Survey, Units, PROPERTIES,
@@ -38,6 +38,14 @@ const SWAPS: &str = "/proc/swaps";
 const MEMINFO: &str = "/proc/meminfo";
 /// The generation of NixOS whose units run.
 const SYSTEM: &str = "/run/current-system";
+/// The one whose kernel runs. Tools that compare the two tell from them whether
+/// the machine has to restart.
+const BOOTED: &str = "/run/booted-system";
+/// Where the manager finds itself and the programs beside it. On an installed
+/// machine it is a link to those of the system that the machine booted.
+const PROGRAMS: &str = "/usr/lib/epitaph";
+/// Has the garbage collector keep what that link names.
+const ROOT: &str = "/nix/var/nix/gcroots/epitaph-programs";
 /// Has the files of the unit.
 const DIRECTORY: &str = "/run/epitaph";
 /// The units that this has stopped, there from before the first one stops until
@@ -350,17 +358,25 @@ fn look() -> Result<(), String> {
 
 /// Starts the kernel of the default boot entry, if it is another one or `again`,
 /// and gives an exit status. The unit runs the program that the machine booted
-/// with. That may be of an older release and start the same kernel once more, so
-/// this looks as well.
+/// with. That may be of an older release, which starts the same kernel once more
+/// and leaves [`BOOTED`] as it is, so this sees to both as well.
 fn start(again: bool) -> Result<i32, String> {
-    if !again {
-        // A switch that runs may bring another kernel.
-        let _alone = alone()?;
-        if says_that_it_runs() {
-            return Ok(0);
-        }
+    let status = if !again && runs_already()? {
+        0
+    } else {
+        ask_the_unit()?
+    };
+    if status == 0 {
+        name_the_booted();
     }
-    ask_the_unit()
+    Ok(status)
+}
+
+/// Whether there is nothing to start, also once a switch is over that may bring
+/// another kernel.
+fn runs_already() -> Result<bool, String> {
+    let _alone = alone()?;
+    Ok(says_that_it_runs())
 }
 
 /// Has the unit do it and prints what that says, and gives its exit status.
@@ -480,6 +496,7 @@ fn change() -> Result<(), String> {
         Ok(pause) => {
             // What starts next may depend on the kernel.
             reload();
+            name_the_booted();
             say(&format!("The machine runs {}.", kernel()));
             say(&format!(
                 "Programs stood still for {:.2} s.",
@@ -545,6 +562,7 @@ fn restore() -> Result<(), String> {
         kexec::unload();
     }
     reload();
+    name_the_booted();
     say(&format!("The machine runs {}.", kernel()));
     let back = bring_back(&text.lines().map(str::to_owned).collect());
     let _ = fs::remove_file(STOPPED);
@@ -558,6 +576,40 @@ fn reload() {
     if !done.is_ok_and(|status| status.success()) {
         say("The service manager did not read its files again for this kernel.");
     }
+}
+
+/// Has [`BOOTED`] name the system of the kernel that runs, if that has one. It
+/// need not be confirmed: a machine where nobody does that starts anew, and gets
+/// the link of that start.
+fn name_the_booted() {
+    let line = fs::read_to_string(LINE).unwrap_or_default();
+    let (Some(runs), Ok(booted)) = (system(&line), fs::read_link(BOOTED)) else {
+        return;
+    };
+    if booted == Path::new(runs) {
+        return;
+    }
+    let named = || {
+        // The manager stays, whose system nothing else may name any more.
+        if fs::read_link(PROGRAMS).is_ok() {
+            replace_link(PROGRAMS, ROOT)?;
+        }
+        replace_link(runs, BOOTED)
+    };
+    if let Err(error) = named() {
+        say(&format!("{BOOTED} still names the last system: {error}"));
+    }
+}
+
+/// Makes `link` a link to `to`, whatever it was.
+fn replace_link(to: &str, link: &str) -> io::Result<()> {
+    let new = format!("{link}.new");
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    symlink(to, &new)?;
+    fs::rename(new, link)
 }
 
 struct Stopped {

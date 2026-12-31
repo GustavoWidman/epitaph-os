@@ -115,13 +115,19 @@ mains() {
 # with the word also if it is the one that runs.
 onward() {
     mains | tee /tmp/mains
-    links /run/booted-system > /tmp/booted
+    manager=$(readlink /proc/1/exe)
     epitaph-next-kernel start ${2+"$2"}
     mains | cmp - /tmp/mains
     system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
     grep -qw "epitaph.system=$system" /proc/cmdline
-    # The service manager is still that of the first kernel.
-    links /run/booted-system | cmp - /tmp/booted
+    test "$(readlink /run/booted-system)" = "$system"
+    # The service manager is still that of the first kernel, and the garbage
+    # collector keeps its programs. Some versions of Nix put the name of a root
+    # in quotes.
+    test "$(readlink /proc/1/exe)" = "$manager"
+    test "$(readlink -f /usr/lib/epitaph/init)" = "$manager"
+    nix-store --gc --print-roots | tr -d '"' |
+        grep -x "/usr/lib/epitaph -> $(readlink /usr/lib/epitaph)"
 }
 
 # runs_already [SETTINGS]: that a start leaves the kernel of the default entry
