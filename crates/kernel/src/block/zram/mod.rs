@@ -195,6 +195,9 @@ impl Zram {
         Some(Direct { driver, store })
     }
 
+    /// Serves `requests`. Not inlined, for the same reason as that of a loop
+    /// disk.
+    #[inline(never)]
     pub(super) fn submit(&self, requests: Vec<Request>) {
         let store = self.store();
         let limit = self.limit();

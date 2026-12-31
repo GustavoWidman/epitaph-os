@@ -492,6 +492,27 @@ impl Table {
         }
     }
 
+    /// What the flush of `parent` asks of `lower`.
+    #[inline(never)]
+    fn flush_of<'a>(&self, lower: &'a BlockDevice, parent: &Arc<Parent>) -> Option<Batch<'a>> {
+        let logs = self.on(lower).filter_map(|target| match target {
+            Target::LogWrites(target) => target.flush(),
+            _ => None,
+        });
+        let logs: Vec<Flushing> = logs.collect();
+        if !lower.disk.features().flush {
+            logs.into_iter().for_each(Flushing::end);
+            return None;
+        }
+        parent.expect();
+        if let Some(ok) = self.flush_end(lower) {
+            logs.into_iter().for_each(Flushing::end);
+            parent.end(ok);
+            return None;
+        }
+        flush(lower, parent, logs)
+    }
+
     /// Makes the next requests to a device below of the request of `parent`,
     /// which waits for them, and moves `done` past the steps they are. The
     /// caller sends them: that may lead to another table, and what it takes
@@ -502,22 +523,7 @@ impl Table {
         if work.op == Op::Flush {
             let lower = &self.parts[*done as usize];
             *done += 1;
-            let logs = self.on(lower).filter_map(|target| match target {
-                Target::LogWrites(target) => target.flush(),
-                _ => None,
-            });
-            let logs: Vec<Flushing> = logs.collect();
-            if !lower.disk.features().flush {
-                logs.into_iter().for_each(Flushing::end);
-                return None;
-            }
-            parent.expect();
-            if let Some(ok) = self.flush_end(lower) {
-                logs.into_iter().for_each(Flushing::end);
-                parent.end(ok);
-                return None;
-            }
-            return flush(lower, parent, logs);
+            return self.flush_of(lower, parent);
         }
         let at = work.sector + *done;
         parent.expect();
