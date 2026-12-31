@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use cases::fail;
 use cases::identity::{expect, must};
+use cases::memory::{vmsplice, Region, MAP_PRIVATE};
 use cases::raw::{call, Sys, EAGAIN, EBUSY, ECANCELED, EPIPE};
 use cases::sys::{self, Pid};
 use disk::next::{self, say, with_proc, Next, INIT};
@@ -469,6 +470,8 @@ struct Kept {
     first: usize,
     /// One that nobody writes to any more, and one that nobody reads.
     ended: PipeReader,
+    /// One with a page of the process that it did not copy, and that page.
+    lent: (PipeReader, Region),
     broken: PipeWriter,
     /// One that is open once, to read and to write.
     both: File,
@@ -625,6 +628,12 @@ impl Kept {
         let (ended, writer) = new_pipe();
         expect(write(&writer, b"last words"), Ok(10), "a write to a pipe");
         drop(writer);
+        let page = Region::anonymous(1, MAP_PRIVATE);
+        page.set(0, 9);
+        let (reader, writer) = new_pipe();
+        let whole = [(page.at as u64, PAGE as u64)];
+        expect(vmsplice(&writer, &whole, 0), Ok(PAGE as u64), "vmsplice");
+        let lent = (reader, page);
         let (_, broken) = new_pipe();
         let (reader, _writer) = new_pipe();
         let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
@@ -639,6 +648,7 @@ impl Kept {
             large,
             first: 0,
             ended,
+            lent,
             broken,
             both,
             seen: Vec::new(),
@@ -730,6 +740,13 @@ impl Kept {
         let mut rest = Vec::new();
         must(self.ended.read_to_end(&mut rest), "a pipe that ended");
         expect(rest, b"last words".to_vec(), "what was left in it");
+        let (reader, page) = &self.lent;
+        expect(page.get(0), 9, "a page that is in a pipe");
+        page.set(0, 10);
+        let mut wanted = vec![0; PAGE];
+        wanted[0] = 9;
+        let is_same = read_all(reader, PAGE) == wanted;
+        expect(is_same, true, "what a pipe had of a page");
         expect(
             self.first_of_large(Self::LARGE),
             true,
