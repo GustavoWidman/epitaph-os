@@ -305,6 +305,16 @@ impl Writer {
         place
     }
 
+    /// What is written so far, without the bytes that are elsewhere.
+    pub fn written(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Takes back all but the first `len` bytes. What is elsewhere stays.
+    pub fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+
     pub fn fill(&mut self, place: Place, value: u32) {
         if let Some(bytes) = self.bytes.get_mut(place.0..place.0 + UNIT) {
             bytes.copy_from_slice(&value.to_be_bytes());
@@ -323,7 +333,7 @@ impl Writer {
 }
 
 /// Where a number goes that was not known yet.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Place(usize);
 
 /// A message that is ready to go.

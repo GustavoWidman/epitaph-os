@@ -4,7 +4,7 @@
 
 use crate::{
     handle::Handle,
-    xdr::{Reader, View, Writer},
+    xdr::{padding, Reader, View, Writer, UNIT},
     Error, Result,
 };
 
@@ -156,7 +156,7 @@ impl Bitmap {
     }
 
     /// The bitmap, and whether it has bits that mean nothing here.
-    fn read_all(reader: &mut Reader<'_>) -> Result<(Bitmap, bool)> {
+    pub fn read_all(reader: &mut Reader<'_>) -> Result<(Bitmap, bool)> {
         let count = reader.count(4)?;
         if count > MOST_WORDS {
             return Err(Error::Garbled);
@@ -249,6 +249,13 @@ pub enum Owner {
 }
 
 impl Owner {
+    fn write(self, writer: &mut Writer) {
+        match self {
+            Owner::Number(number) => write_number(writer, number),
+            Owner::Named => writer.opaque(b"nobody"),
+        }
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Owner> {
         let name = reader.opaque(MOST_OWNER)?;
         Ok(number(name).map_or(Owner::Named, Owner::Number))
@@ -303,6 +310,8 @@ enum Value<'a> {
     Fsid(Fsid),
     /// The bytes of a [`Handle`], which is large.
     Handle(View<'a>),
+    /// One that is to be written.
+    OwnHandle(&'a Handle),
     Owner(Owner),
     Device(u32, u32),
     Time(Time),
@@ -362,6 +371,55 @@ impl<'a> Value<'a> {
             _ => return Err(Error::Garbled),
         })
     }
+}
+
+impl Value<'_> {
+    fn write(&self, writer: &mut Writer) {
+        match self {
+            Value::Map(map) => map.write(writer),
+            Value::Kind(kind) => writer.u32(*kind as u32),
+            Value::Short(value) => writer.u32(*value),
+            Value::Long(value) => writer.u64(*value),
+            Value::Flag(value) => writer.bool(*value),
+            Value::Fsid(fsid) => {
+                writer.u64(fsid.major);
+                writer.u64(fsid.minor);
+            }
+            Value::Handle(bytes) => {
+                writer.length(bytes.len());
+                bytes.slices().for_each(|slice| writer.raw(slice));
+                writer.raw(&[0; UNIT][..padding(bytes.len())]);
+            }
+            Value::OwnHandle(handle) => handle.write(writer),
+            Value::Owner(owner) => owner.write(writer),
+            Value::Device(major, minor) => {
+                writer.u32(*major);
+                writer.u32(*minor);
+            }
+            Value::Time(time) => time.write(writer),
+        }
+    }
+}
+
+/// Writes those of `wanted` that `file` or `filesystem` has.
+pub fn write_list(writer: &mut Writer, wanted: Bitmap, file: &Attributes, filesystem: &Filesystem) {
+    let mut had = Bitmap::default();
+    for attribute in wanted.iter() {
+        let value = file.value(attribute).or(filesystem.value(attribute));
+        if value.is_some() {
+            had = had.with(attribute);
+        }
+    }
+    had.write(writer);
+    let len = writer.later();
+    let start = writer.len();
+    for attribute in had.iter() {
+        if let Some(value) = file.value(attribute).or(filesystem.value(attribute)) {
+            value.write(writer);
+        }
+    }
+    let bytes = writer.len() - start;
+    writer.fill(len, bytes as u32);
 }
 
 /// Reads a list of attributes, and hands each to `take`. Returns which it had.
@@ -491,6 +549,31 @@ impl Attributes {
         })?;
         Ok(out)
     }
+
+    fn value(&self, attribute: Attribute) -> Option<Value<'_>> {
+        let value = match attribute {
+            Attribute::TYPE => Value::Kind(self.kind),
+            Attribute::CHANGE => Value::Long(self.change),
+            Attribute::SIZE => Value::Long(self.size),
+            Attribute::FSID => Value::Fsid(self.fsid),
+            Attribute::RDATTR_ERROR => Value::Short(self.error),
+            Attribute::FILEHANDLE => Value::OwnHandle(&self.handle),
+            Attribute::FILEID => Value::Long(self.fileid),
+            Attribute::MODE => Value::Short(self.mode),
+            Attribute::NUM_LINKS => Value::Short(self.links),
+            Attribute::OWNER => Value::Owner(self.owner),
+            Attribute::OWNER_GROUP => Value::Owner(self.group),
+            Attribute::RAWDEV => Value::Device(self.device.0, self.device.1),
+            Attribute::SPACE_USED => Value::Long(self.space_used),
+            Attribute::TIME_ACCESS => Value::Time(self.accessed),
+            Attribute::TIME_CREATE => Value::Time(self.created),
+            Attribute::TIME_METADATA => Value::Time(self.changed),
+            Attribute::TIME_MODIFY => Value::Time(self.modified),
+            Attribute::MOUNTED_ON_FILEID => Value::Long(self.mounted_on),
+            _ => return None,
+        };
+        self.has.has(attribute).then_some(value)
+    }
 }
 
 /// What a server says of a filesystem: what it can do, its limits and how full
@@ -584,6 +667,40 @@ impl Filesystem {
             _ => {}
         })?;
         Ok(out)
+    }
+
+    fn value(&self, attribute: Attribute) -> Option<Value<'_>> {
+        let value = match attribute {
+            Attribute::SUPPORTED => Value::Map(self.supported),
+            Attribute::SUPPATTR_EXCLCREAT => Value::Map(self.exclusive),
+            Attribute::FH_EXPIRE_TYPE => Value::Short(self.handles_expire),
+            Attribute::LINK_SUPPORT => Value::Flag(self.has_links),
+            Attribute::SYMLINK_SUPPORT => Value::Flag(self.has_symlinks),
+            // Named attributes are files of their own, which xattrs are not.
+            Attribute::NAMED_ATTR => Value::Flag(false),
+            // A file in two exports has a handle for each.
+            Attribute::UNIQUE_HANDLES => Value::Flag(false),
+            Attribute::XATTR_SUPPORT => Value::Flag(self.has_xattrs),
+            Attribute::CASE_INSENSITIVE => Value::Flag(self.ignores_case),
+            Attribute::CASE_PRESERVING => Value::Flag(true),
+            Attribute::ACL_SUPPORT => Value::Short(self.acl_support),
+            Attribute::LEASE_TIME => Value::Short(self.lease),
+            Attribute::MAX_FILE_SIZE => Value::Long(self.most_file_size),
+            Attribute::MAX_LINK => Value::Short(self.most_links),
+            Attribute::MAX_NAME => Value::Short(self.most_name),
+            Attribute::MAX_READ => Value::Long(self.most_read),
+            Attribute::MAX_WRITE => Value::Long(self.most_write),
+            Attribute::FILES_TOTAL => Value::Long(self.files_total),
+            Attribute::FILES_FREE => Value::Long(self.files_free),
+            Attribute::FILES_AVAIL => Value::Long(self.files_available),
+            Attribute::SPACE_TOTAL => Value::Long(self.space_total),
+            Attribute::SPACE_FREE => Value::Long(self.space_free),
+            Attribute::SPACE_AVAIL => Value::Long(self.space_available),
+            Attribute::TIME_DELTA => Value::Time(self.time_step),
+            Attribute::CLONE_BLKSIZE => Value::Short(self.clone_block),
+            _ => return None,
+        };
+        self.has.has(attribute).then_some(value)
     }
 }
 
