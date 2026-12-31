@@ -14,7 +14,7 @@ use handover::{
 };
 
 use super::{frame, memory_map, PhysAddr, PAGE_SIZE, USER_END};
-use crate::{fatal, sync::IrqSpinLock};
+use crate::{fatal, kexec::steps, sync::IrqSpinLock};
 
 const WORD: usize = size_of::<u64>();
 
@@ -42,7 +42,11 @@ impl<'a> Left<'a> {
             return Ok(None);
         };
         fatal::takes_over();
-        Self::at(boot_info, range.physical_start).map(Some)
+        let left = Self::at(boot_info, range.physical_start)?;
+        // SAFETY: as in `at`.
+        steps::go_on_from(unsafe { page_at(range.physical_start) });
+        steps::end("bitmap checked");
+        Ok(Some(left))
     }
 
     /// What the page at `address` leads to, which is RAM that nobody changes.
@@ -79,6 +83,7 @@ impl<'a> Left<'a> {
             why: Why::Value(why),
         };
         let record = self.record()?;
+        steps::end("record read");
         let take = &mut self.programs_frames();
         match record.processes.is_empty() {
             true => record.check_without_programs(take)?,
@@ -87,6 +92,7 @@ impl<'a> Left<'a> {
                 take,
             })?,
         }
+        steps::end("frames of programs taken");
         // The lists are read to the end before the first page of them is free.
         let [mut of_record, mut of_bitmap] = [Vec::new(), Vec::new()];
         self.add_pages_of(&self.handover.record, &mut of_record)?;
@@ -98,6 +104,7 @@ impl<'a> Left<'a> {
                 }
             }
         }
+        steps::end("pages of the record wiped");
         *RECORD.lock() = Some(Box::new(record));
         Ok(())
     }

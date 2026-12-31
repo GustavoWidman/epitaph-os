@@ -30,6 +30,7 @@ use handover::{
 use super::{
     kept::{frames_of, Kept},
     memory::{join, list_of, push, Memory, Supply},
+    steps,
 };
 #[cfg(feature = "handover")]
 use crate::cmdline;
@@ -531,7 +532,9 @@ impl Programs {
     #[inline(never)]
     pub fn leave(holding: Holding, page: &mut Memory, room: &Room) -> Result<Self, Errno> {
         let programs = Self::write(holding, page, room)?;
+        steps::end("record written");
         programs.check(page)?;
+        steps::end("record checked");
         Ok(programs)
     }
 

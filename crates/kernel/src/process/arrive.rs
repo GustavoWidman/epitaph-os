@@ -59,7 +59,7 @@ use crate::{
     fs::{nameless, places},
     inet::{icmp, multicast, netfilter, tcp, udp},
     ipc::{self, sem::Undo},
-    kexec::memory::list_of,
+    kexec::{memory::list_of, steps},
     mm::{
         swap,
         user::arrive::{self, Copied, Own, Shows},
@@ -117,13 +117,16 @@ impl Arrived {
     /// they had among the `files`.
     pub fn enter(self, record: &Record, files: &mut places::Arrived) -> Result<Entered, Error> {
         self.publish(record, files)?;
+        steps::end("processes in their places");
         let polls = self.open(record, files)?;
+        steps::end("open files");
         // Once the files on them are open, as one may keep others from that.
         self.terminals.go_on(record).map_err(|why| Error {
             part: "terminal",
             why,
         })?;
         self.bring_in_locked();
+        steps::end("terminals and locked pages");
         Ok(Entered {
             processes: self.processes,
             threads: self.threads,
@@ -357,13 +360,16 @@ pub fn all(
         |left| thread::credentials(left, &users, &domains).map(Arc::new),
     )
     .map_err(of("credentials"))?;
+    steps::end("views and credentials");
     let ipc = ipc::record::Arrived::of(record, |number| views.ipc(number), |at| among.path(at));
     let ipc = ipc.map_err(of("objects of System V"))?;
     let mapped = files::Mapped::of(record, &credentials, among).map_err(of("mapped file"))?;
+    steps::end("mapped files");
     swap::record::arrive(record, |place| among.path(place)).map_err(of("swap area"))?;
     let mut making = Making::default();
     let memory = memory(record, &mapped, &ipc, &users, among, own, &mut making);
     let (spaces, objects, contexts) = memory.map_err(of("address space"))?;
+    steps::end("address spaces");
     let handlers = Numbered::of(
         &record.handlers,
         |left| left.number,
@@ -432,6 +438,7 @@ pub fn all(
         processes.iter().for_each(|process| process.delete_timers());
     }
     timed.map_err(of(ProcessTimer::NAME))?;
+    steps::end("processes and threads");
     Ok(Arrived {
         processes,
         threads,

@@ -15,6 +15,7 @@ pub(crate) mod kept;
 mod load;
 pub(crate) mod memory;
 pub(crate) mod programs;
+pub(crate) mod steps;
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
@@ -255,18 +256,21 @@ pub fn start() -> Errno {
     }
     kprintln!("Epitaph starts the next kernel");
     let has_wiped = wipe_keys(&mut programs);
+    steps::end("last words");
     if let Err(why) = device::shut_down(Shutdown::NextKernel) {
         reset_instead(why);
     }
     if !device::poll(WIPE_LIMIT, || has_wiped.load(Ordering::Acquire)) {
         reset_instead("the keys are not wiped in time");
     }
+    steps::end("keys wiped");
     // Not before the devices stop, as a disk may still be written to by then,
     // and a tunnel may carry packets.
     if let Err(why) = mapper::forget().and_then(|()| wireguard::forget_keys()) {
         reset_instead(why);
     }
     console::port::finish();
+    steps::end("console written");
     mask_lines();
     // Another CPU may stop with a lock held, so from here on nothing takes one
     // that is held with interrupts on.
@@ -277,6 +281,8 @@ pub fn start() -> Errno {
     if !quiet_platform() {
         reset_instead("an interrupt controller does not stop");
     }
+    steps::end("CPUs and interrupts off");
+    next.leave_steps();
     // SAFETY: nothing else runs, and nothing outside the CPU writes to memory.
     unsafe { next.enter() }
 }
@@ -348,6 +354,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
         still.held_from = Some(time::now());
+        steps::begin();
         let rest = still.files.insert(rest::begin_after(Looked::default())?);
         still.clock = Some(wall::hold());
         let quiet = still.network.insert(quiet_network()?);
@@ -366,6 +373,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let starts = Looked::ahead()?;
     let carriers = process::carriers::all()?;
     have_programs_rest(still, &carriers)?;
+    steps::end("programs at rest");
     let current = process::current();
     let freeze = still.programs.as_ref().ok_or(Errno::EINVAL)?;
     still.swap = Some(swap::record::Held::begin());
@@ -374,6 +382,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     // would find it open still.
     let changed = look_around(settings, &mut still.in_the_way)?;
     let looked = freeze.lasts().as_micros();
+    steps::end("nothing in the way");
     log!(
         Info,
         "Epitaph has its programs at rest after {rested} us, and nothing in the way after {looked} us"
@@ -384,14 +393,19 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
         None => still.servers = Some(nfs::Rest::begin(&mut still.in_the_way)?),
     }
     let rest = still.files.insert(rest::begin_after(starts)?);
+    steps::end("files at rest");
     still.clock = Some(wall::hold());
     let quiet = still.network.insert(quiet_network()?);
+    steps::end("network at rest");
     let network = inet::record::recorded(quiet.since());
     let everybody = Everybody::at_rest(freeze, current.task())?;
     let mounts = fs::vfs().mounts();
     let (on_disks, lowers) = (rest.take_parts(), rest.take_lowers());
     let programs = process::leave::programs(everybody, changed, mounts, on_disks, lowers)?;
-    with_the_rest(programs, network)
+    steps::end("programs recorded");
+    let all = with_the_rest(programs, network)?;
+    steps::end("network recorded");
+    Ok(all)
 }
 
 /// Has all programs rest, the `carriers` of packets after all others. `EBUSY` if
@@ -432,6 +446,7 @@ fn have_programs_rest(still: &mut Still, carriers: &[Arc<Process>]) -> Result<()
 fn try_to_rest(still: &mut Still, carriers: &[Arc<Process>]) -> Result<(), Errno> {
     let current = process::current();
     still.held_from = Some(time::now());
+    steps::begin();
     // Everybody else sees to that before a rest.
     if !process::rest::finish_transfers(current.thread(), &|| false) {
         return Err(Errno::EINTR);

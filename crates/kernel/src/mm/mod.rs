@@ -40,6 +40,8 @@ use core::{
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
+use crate::kexec::steps;
+
 pub const PAGE_SIZE: usize = 4096;
 
 /// Where the addresses of programs end. The last page of the lower half stays
@@ -200,10 +202,12 @@ pub fn init(boot_info: &BootInfo) -> Result<u64, InitError> {
     // damaged, any page may be a program's.
     let left = Left::find(boot_info).map_err(InitError::Left)?;
     let skipped = frame::init(memory_map(boot_info), left.as_ref())?;
+    steps::end("notes on frames");
     BOOT_INFO.store(ptr::from_ref(boot_info).cast_mut(), Ordering::Relaxed);
     paging::init();
     user::init();
     asked::init();
+    steps::end("page tables");
     if let Some(left) = left {
         left.take_over().map_err(InitError::Left)?;
     }
