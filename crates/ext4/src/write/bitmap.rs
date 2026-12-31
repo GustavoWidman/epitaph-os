@@ -412,6 +412,12 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
+    /// Whether [`Filesystem::take_damage`] has something.
+    pub fn has_damage(&self) -> bool {
+        let state = self.state.as_ref();
+        state.is_some_and(|state| state.damaged.news.is_some())
+    }
+
     /// A group with a damaged bitmap that was found since the last call, for
     /// the caller to tell somebody.
     pub fn take_damage(&mut self) -> Option<(u32, Error)> {

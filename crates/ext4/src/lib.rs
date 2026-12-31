@@ -54,7 +54,7 @@ pub use depth::Depth;
 pub use dir::DirEntry;
 pub use inode::{Inode, Time, BLOCK_LEN, CHANGEABLE_FLAGS, VISIBLE_FLAGS};
 pub use listing::Entry;
-pub use superblock::{DataMode, Defaults};
+pub use superblock::{DataMode, Defaults, OnError};
 pub use write::{
     Attr, Checkpoint, Commit, Fault, Faults, Named, NewNode, NoResume, NodeKind, Rename, Renamed,
     Rest, Run, Trim, Trimming, Unlinked, XattrSet,
@@ -137,6 +137,10 @@ pub trait BlockSource {
     fn read_with(&self, offset: u64, len: usize, _among: Range<u64>) -> Result<Self::Bytes, Error> {
         self.read(offset, len)
     }
+
+    /// Hears that block `block` of the filesystem is damaged, as `err` says,
+    /// which the call that read it then most often fails with.
+    fn damaged(&self, _block: u64, _err: Error) {}
 
     /// Whether the bytes at `offset` are in memory, so that a read of them
     /// waits for no disk.
@@ -425,7 +429,7 @@ impl<S: BlockSource> Filesystem<S> {
             Bytes::Source(_, block) if self.verified.contains(*block) => return Ok(()),
             Bytes::Source(_, block) => *block,
         };
-        check(bytes)?;
+        check(bytes).inspect_err(|&err| self.source.damaged(block, err))?;
         self.verified.insert(block);
         Ok(())
     }

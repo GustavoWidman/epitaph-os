@@ -7,7 +7,7 @@ mod rw;
 use std::process::Command;
 
 use common::{le32, patch_superblock};
-use ext4::{Error, Fault, Faults, Filesystem, NodeKind};
+use ext4::{Error, Fault, Faults, Filesystem, NodeKind, OnError};
 use rw::{at, debugfs, fsck, mkfs, Mem, Rig, TempFile};
 
 const MIB: u64 = 1 << 20;
@@ -125,8 +125,10 @@ fn faults(found: &[Fault]) -> Faults {
 }
 
 fn fault(err: Error, ino: u32, sec: i64) -> Fault {
-    let time = at(sec);
-    Fault { err, ino, time }
+    Fault {
+        ino,
+        ..Fault::new(err, at(sec))
+    }
 }
 
 /// Damage that was found goes with a commit that has nothing else, and
@@ -244,6 +246,62 @@ fn a_replay_leaves_what_the_superblock_tells() {
     assert_eq!(field("Last error err").as_deref(), Some("EFSCORRUPTED"));
     // Marked by a kernel that does not count.
     assert_eq!(found(0, 0)[STATE_AT] & ERROR_FS, ERROR_FS);
+}
+
+#[test]
+fn the_superblock_says_what_is_to_come_of_damage() {
+    for (stored, on_error) in [
+        (0, OnError::RemountRo),
+        (1, OnError::Continue),
+        (2, OnError::RemountRo),
+        (3, OnError::Panic),
+    ] {
+        let mut image = rw::ext4_image(16 * MIB, &[]);
+        patch_superblock(&mut image, |sb| sb[0x3C] = stored);
+        let rig = Rig::mount(image);
+        assert_eq!(rig.fs.defaults().on_error, on_error);
+    }
+}
+
+/// What ends the changes goes past the journal, beside what commits told, and
+/// what one had yet to tell. The replay that follows leaves all of it.
+#[test]
+fn damage_that_ends_the_changes_is_told_in_place() {
+    let mut rig = Rig::mount(rw::ext4_image(16 * MIB, &[]));
+    let first = fault(Error::Checksum("inode"), 12, 1_700_000_300);
+    rig.fs.tell_faults(&faults(&[first])).unwrap();
+    rig.create(2, b"one", NodeKind::Regular).unwrap();
+    rig.commit();
+    let second = fault(Error::Corrupt("extent header"), 13, 1_700_000_400);
+    rig.fs.tell_faults(&faults(&[second])).unwrap();
+    rig.create(2, b"two", NodeKind::Regular).unwrap();
+    let last = Fault {
+        block: (1 << 33) + 7,
+        is_of_journal: true,
+        ..fault(Error::Io, 0, 1_700_000_500)
+    };
+    rig.fs.abort();
+    rig.fs.tell_faults_in_place(&faults(&[last])).unwrap();
+    assert_eq!(rig.fs.commit(), Err(Error::Io));
+
+    let mut rig = Rig::mount(rig.dev.bytes());
+    let root = rig.fs.root().unwrap();
+    assert!(rig.fs.lookup(&root, b"one").unwrap().is_some());
+    assert_eq!(rig.fs.lookup(&root, b"two").unwrap(), None);
+    rig.fs.unmount().unwrap();
+    let image = rig.dev.bytes();
+    let field = |name: &str| told(&image, name);
+    assert_eq!(
+        field("Filesystem state").as_deref(),
+        Some("clean with errors")
+    );
+    assert_eq!(field("FS Error count").as_deref(), Some("3"));
+    assert_eq!(field("First error inode #").as_deref(), Some("12"));
+    assert_eq!(field("Last error function").as_deref(), Some("journal"));
+    assert_eq!(field("Last error block #").as_deref(), Some("8589934599"));
+    assert_eq!(field("Last error err").as_deref(), Some("EIO"));
+    let (_, text) = run("e2fsck", &["-p"], &image);
+    assert!(text.contains("check forced"), "{text}");
 }
 
 /// Whoever has a handle may have made it up, so an inode that no file ever had
