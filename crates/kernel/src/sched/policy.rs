@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use core::{
     cell::Cell,
     ptr,
-    sync::atomic::{fence, AtomicU64, Ordering},
+    sync::atomic::{fence, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -28,8 +28,14 @@ use crate::{
     time::{self, Instant},
 };
 
+/// `/proc/sys/kernel/sched_rr_timeslice_ms`.
+pub static ROUND_MS: AtomicU32 = AtomicU32::new(USUAL_ROUND_MS);
+pub const USUAL_ROUND_MS: u32 = 100;
+
 /// How long a task of `SCHED_RR` runs before the next of its priority.
-pub const ROUND: Duration = Duration::from_millis(100);
+pub fn round() -> Duration {
+    Duration::from_millis(ROUND_MS.load(Ordering::Relaxed).into())
+}
 
 /// The CPUs whose current task is of a rank that is not ordinary.
 static UNUSUAL: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +104,7 @@ impl Task {
     }
 
     fn begin_turn(&self) {
-        self.turn.store(ROUND.as_nanos() as i64, Ordering::Relaxed);
+        self.turn.store(round().as_nanos() as i64, Ordering::Relaxed);
     }
 }
 
