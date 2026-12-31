@@ -94,6 +94,16 @@ impl Group {
             .unwrap_or_else(|| fail(format!("no {key:?} in {}: {text:?}", self.at(file))))
     }
 
+    /// What `io.stat` says of all disks together of `field`, such as `rbytes`.
+    pub fn sent(&self, field: &str) -> u64 {
+        let text = self.read("io.stat");
+        let fields = text.split_ascii_whitespace();
+        let numbers = fields.filter_map(|it| it.strip_prefix(field)?.strip_prefix('='));
+        numbers
+            .filter_map(|number| number.parse::<u64>().ok())
+            .sum()
+    }
+
     /// Writes `value` with one call.
     pub fn write(&self, file: &str, value: impl Display) -> Result<(), i32> {
         fs::OpenOptions::new()

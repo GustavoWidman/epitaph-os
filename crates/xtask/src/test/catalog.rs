@@ -868,7 +868,7 @@ const DEVICE_TESTS: [&str; 13] = [
 
 /// The files of the disk suite that the boot on Cairn runs too: all but the
 /// benchmarks and [`NOT_ON_CAIRN`].
-const CAIRN_TESTS: [&str; 80] = [
+const CAIRN_TESTS: [&str; 81] = [
     "access_lists_on_ext4",
     "access_times",
     "append_only_on_ext4",
@@ -877,6 +877,7 @@ const CAIRN_TESTS: [&str; 80] = [
     "cached_files",
     "cachestat",
     "cgroup_cache",
+    "cgroup_io",
     "cgroup_protection",
     "copied_ranges",
     "cpu_waits",

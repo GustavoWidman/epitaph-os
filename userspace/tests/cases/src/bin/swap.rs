@@ -2944,7 +2944,7 @@ fn priority(disk: &str) {
 /// `memory.swap` files report it.
 fn cgroup(disk: &str) {
     let area = Area::on(disk, 0);
-    let group = Group::new("swap", "+memory");
+    let group = Group::new("swap", "+memory +io");
     group.set("memory.max", 32 * MIB);
     group.set("memory.swap.max", 8 * MIB);
     check(
@@ -3031,6 +3031,10 @@ fn cgroup(disk: &str) {
     if peak < current {
         fail(format!("memory.swap.peak is {peak}, below {current}"));
     }
+    // Whoever sent the pages there, they are written for the group.
+    until("the writes of the pages in swap in io.stat", || {
+        group.sent("wbytes") >= current
+    });
     close(stop);
     check(
         "the child within the limits",
