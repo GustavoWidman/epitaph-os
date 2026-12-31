@@ -29,6 +29,10 @@ pub(super) const TESTS: &[Test] = &[
     ("sata_bad_sectors", sata_bad_sectors),
     ("optical_reads", optical_reads),
     ("a_lost_command_is_sent_again", a_lost_command_is_sent_again),
+    (
+        "a_command_without_an_answer_is_told_of",
+        a_command_without_an_answer_is_told_of,
+    ),
     ("a_disk_has_its_time", a_disk_has_its_time),
     (
         "a_command_lost_every_time_fails",
@@ -148,6 +152,25 @@ fn a_lost_command_is_sent_again() -> TestResult {
         "a read fails for one lost command",
     )?;
     check(read_losing(0)? == FINE, "a read fails after a reset")
+}
+
+/// The log tells once of a command that a disk leaves without an answer, before
+/// its driver sends it again.
+fn a_command_without_an_answer_is_told_of() -> TestResult {
+    let mut cursor = log::end();
+    check(read_losing(DISKS as u32)? == FINE, "a read fails")?;
+    let mut told = [0; DISKS];
+    let mut text = [0; 256];
+    while let Some(len) = log::next(&mut cursor, &mut text) {
+        let line = String::from_utf8_lossy(&text[..len.min(text.len())]);
+        if line.contains("the device has not answered it") {
+            for (who, told) in ["virtio-scsi", "nvme0", "ahci"].iter().zip(&mut told) {
+                *told += usize::from(line.starts_with(&format!("Epitaph {who} ")));
+            }
+        }
+    }
+    kprintln!("told of commands without an answer: {told:?}");
+    check(told == [1; DISKS], "how often the log tells of each")
 }
 
 /// The clock leaves out no idle time while a disk has a command, or the limit

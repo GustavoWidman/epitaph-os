@@ -679,18 +679,12 @@ impl Watched for Controller {
     fn check(&self, expired: &dyn Fn(u32) -> bool) -> bool {
         let mut late = false;
         for (index, queue) in self.queues().iter().enumerate() {
-            if queue.lock().has(expired) {
-                // It may have ended with its interrupt lost.
-                self.interrupt(index);
-                match queue.lock().has(expired) {
-                    true => late = true,
-                    false => log!(
-                        Warning,
-                        "Epitaph nvme{}: a command ended without an interrupt",
-                        self.index
-                    ),
-                }
-            }
+            late |= watchdog::finds_expired(
+                &format_args!("nvme{} queue {index}", self.index),
+                expired,
+                &|sent| queue.lock().has(sent),
+                &|| self.interrupt(index),
+            );
         }
         if late {
             log!(

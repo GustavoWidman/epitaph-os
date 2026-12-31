@@ -6,13 +6,19 @@
 //! byte, through an indirect table when the device takes one, so a request
 //! of many pages uses one ring entry. The pages are the caller's: data is
 //! never copied.
+//!
+//! A request that the device never answers waits for good, as on Linux. The
+//! log tells of it.
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 
-use super::{Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE};
+use super::{
+    watchdog::{self, Watched},
+    Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE,
+};
 use crate::{
     device::Device,
     irq::Handler,
@@ -21,6 +27,9 @@ use crate::{
     sync::IrqSpinLock,
     virtio_pci::{self, bus_address, Queue, Transport},
 };
+
+#[cfg(feature = "ktest")]
+pub(crate) mod test;
 
 const F_SIZE_MAX: u64 = 1 << 1;
 const F_SEG_MAX: u64 = 1 << 2;
@@ -83,6 +92,8 @@ struct InFlight {
     status: u8,
     table: Vec<Descriptor>,
     request: Request,
+    /// The [`watchdog::stamp`] of when it went on the ring.
+    sent: u32,
 }
 
 struct HwQueue {
@@ -166,6 +177,7 @@ pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static st
     let ring = usize::from(queues[0].lock().queue.ring.size());
     blk.queues.call_once(|| queues);
     blk.transport.driver_ok();
+    watchdog::watch(blk.clone());
 
     let mut max_segments = MAX_SEGMENTS;
     if has(F_SEG_MAX) && config.seg_max > 0 {
@@ -274,6 +286,7 @@ impl Blk {
         }
         if added {
             queue.queue.kick();
+            watchdog::sent();
         }
     }
 
@@ -306,6 +319,7 @@ impl Blk {
             status: S_PENDING,
             table: Vec::new(),
             request,
+            sent: watchdog::stamp(),
         });
         let mut buffers = Vec::with_capacity(parts);
         buffers.push(Buffer {
@@ -375,5 +389,29 @@ impl Blk {
             let status = unsafe { core::ptr::read_volatile(&done.status) };
             done.request.done.complete(status == S_OK);
         }
+    }
+}
+
+impl Watched for Blk {
+    fn check(&self, _: &dyn Fn(u32) -> bool) -> bool {
+        let queues = self.queues.get().map_or(&[][..], Vec::as_slice);
+        let address = self.transport.function.address;
+        for (index, queue) in queues.iter().enumerate() {
+            let indices = queue.lock().queue.ring.indices();
+            watchdog::finds_expired(
+                &format_args!("virtio-blk {address} queue {index} ({indices})"),
+                &|_| false,
+                &|sent| queue.lock().has(sent),
+                &|| self.interrupt(index),
+            );
+        }
+        queues.iter().any(|queue| queue.lock().has(&|_| true))
+    }
+}
+
+impl HwQueue {
+    /// Whether a request is in flight that was sent at such a time.
+    fn has(&self, sent: &dyn Fn(u32) -> bool) -> bool {
+        self.inflight.iter().flatten().any(|one| sent(one.sent))
     }
 }

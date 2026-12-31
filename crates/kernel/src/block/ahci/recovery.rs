@@ -5,7 +5,7 @@ use super::{
     port::{reset_ports, Port},
     register::{EVENTS, IE, LINK, TFES},
     reset,
-    watchdog::Watched,
+    watchdog::{self, Watched},
     Controller, Drive, State, ENABLE, GHC, IRQ,
 };
 use alloc::vec::Vec;
@@ -188,6 +188,14 @@ impl Watched for Controller {
                 continue;
             }
             self.reap(port);
+            let is_slow = {
+                let queue = port.queue.lock();
+                let mut sent = queue.slots.iter().flatten();
+                sent.any(|io| watchdog::is_slow(io.stamp))
+            };
+            if is_slow {
+                watchdog::tell_of_slow(&format_args!("ahci port {}", port.number));
+            }
             let _admin = self.admin.lock();
             let mut queue = port.queue.lock();
             if queue.state == State::Live {

@@ -352,7 +352,7 @@ fn virtqueue_round_trip() -> TestResult {
 }
 
 /// A disk in memory, which records every request it serves.
-pub(super) struct RamDisk {
+pub(crate) struct RamDisk {
     bytes: IrqSpinLock<Vec<u8>>,
     limits: spin::Once<Limits>,
     served: IrqSpinLock<Vec<(Op, u64, u64, usize)>>,
@@ -432,7 +432,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
 
 /// A device of `size` bytes that is the whole of a disk in memory, after
 /// `change`.
-pub(super) fn ram_device_with(
+pub(crate) fn ram_device_with(
     image: Vec<u8>,
     size: u64,
     change: impl FnOnce(&mut Disk),

@@ -88,6 +88,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("cairn", cairn::TESTS),
     ("ahci", block::ahci::test::TESTS),
     ("disks", disks::TESTS),
+    ("virtio_blk", block::virtio_blk::test::TESTS),
     ("dma", dma::TESTS),
     ("firmware", firmware::TESTS),
     ("net", net::TESTS),
