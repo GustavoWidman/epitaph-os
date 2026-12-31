@@ -752,6 +752,7 @@ impl Inode for ProcInode {
             Node::File(_) if node.is_secret() => (0o600, 1),
             Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::PacketQueues(_)) => (0o440, 1),
+            Node::File(File::Net(_, index)) if system::is_of_filter(index) => (0o440, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),

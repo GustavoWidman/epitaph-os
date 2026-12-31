@@ -887,3 +887,34 @@ fn a_record_that_lacks_something_is_no_table() {
     let cut = vec![pieces[0].clone(), first.whole.to_vec()];
     assert!(next.resume(&cut).is_err(), "the entries are missing");
 }
+
+#[test]
+fn programs_ask_for_revisions() {
+    let ask = |v6: bool, name: &str, revision: u8, target: bool| {
+        let mut asked = [0; legacy::REVISION];
+        asked[..name.len()].copy_from_slice(name.as_bytes());
+        asked[legacy::REVISION - 1] = revision;
+        let refused = legacy::revision(v6, &asked, target).err();
+        refused.map(|refused| refused.errno)
+    };
+    let (unknown, other) = (Some(Errno::ENOENT), Some(Errno::EPROTONOSUPPORT));
+    assert_eq!(ask(false, "conntrack", 3, false), None);
+    assert_eq!(ask(false, "conntrack", 4, false), other);
+    assert_eq!(ask(false, "conntrack", 3, true), unknown);
+    assert_eq!(ask(false, "MARK", 2, true), None);
+    assert_eq!(ask(false, "icmp", 0, false), None);
+    assert_eq!(ask(true, "icmp", 0, false), unknown);
+    assert_eq!(ask(true, "icmp6", 0, false), None);
+    for name in ["", "ERROR"] {
+        assert_eq!(ask(false, name, 0, true), None);
+        assert_eq!(ask(false, name, 1, true), other);
+        assert_eq!(ask(false, name, 0, false), unknown);
+    }
+
+    let names = |v6, target| legacy::names(v6, target).collect::<Vec<_>>();
+    let count = |names: &[&str], name| names.iter().filter(|&&one| one == name).count();
+    assert_eq!(count(&names(false, false), "conntrack"), 3);
+    assert_eq!(count(&names(false, false), "icmp6"), 0);
+    assert_eq!(count(&names(true, false), "icmp6"), 1);
+    assert_eq!(count(&names(true, true), "ERROR"), 1);
+}

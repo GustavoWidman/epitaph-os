@@ -22,6 +22,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use abi::Errno;
 
 use crate::{
+    compat,
     context::{Hook, Host},
     data::Verdict,
     expr::{Counter, Expression, Kind},
@@ -44,6 +45,10 @@ pub const INFO: usize = 84;
 pub const ADDITION: usize = 40;
 /// `NF_INET_NUMHOOKS`
 const HOOKS: usize = 5;
+/// The length of `struct xt_get_revision`.
+pub const REVISION: usize = 30;
+/// The target of an entry that starts a chain or ends a table.
+const ERROR: &str = "ERROR";
 /// The hook of an offset that is not there.
 const NOWHERE: u32 = u32::MAX;
 
@@ -77,7 +82,7 @@ impl Which {
     }
 
     /// The one that a field of 32 bytes names.
-    fn named(field: &[u8]) -> Result<Which> {
+    pub fn named(field: &[u8]) -> Result<Which> {
         let name = field.split(|&byte| byte == 0).next().unwrap_or_default();
         let mut all = Which::ALL.into_iter();
         let found = all.find(|which| which.name().as_bytes() == name);
@@ -283,6 +288,29 @@ impl Table {
 pub fn addition(bytes: &[u8; ADDITION]) -> Result<(Which, usize)> {
     let count = blob::u32_at(bytes, 32);
     Ok((Which::named(&bytes[..32])?, count as usize * COUNTERS))
+}
+
+/// Fails unless there is the match or target that `struct xt_get_revision` names,
+/// with the revision that it says.
+pub fn revision(v6: bool, asked: &[u8; REVISION], target: bool) -> Result<()> {
+    let (name, revision) = (&asked[..REVISION - 2], asked[REVISION - 1]);
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+    // Verdicts and the names of chains are targets as well.
+    if target && (name.is_empty() || name == ERROR.as_bytes()) {
+        return match revision {
+            0 => Ok(()),
+            _ => Err(Errno::EPROTONOSUPPORT.into()),
+        };
+    }
+    let family = Layout::of(v6).family;
+    compat::last_revision(name, revision.into(), family, target).map(drop)
+}
+
+/// The matches or targets that entries may have, each as often as there are
+/// revisions of it.
+pub fn names(v6: bool, target: bool) -> impl Iterator<Item = &'static str> {
+    let known = compat::names(Layout::of(v6).family, target);
+    known.chain(target.then_some(ERROR))
 }
 
 /// The ruleset with a table, which it gets if it has not got it yet.
