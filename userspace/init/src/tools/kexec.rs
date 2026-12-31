@@ -51,29 +51,10 @@ pub fn load_default(programs: Programs) -> Result<(), String> {
 }
 
 pub fn find_default() -> Result<Next, String> {
-    let partition = PARTITIONS
-        .map(Path::new)
-        .into_iter()
-        .find(|path| path.join("loader/loader.conf").is_file())
-        .ok_or("No partition of systemd-boot is mounted.")?;
-    let read = |path: &Path| {
-        fs::read_to_string(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))
-    };
-    let config = read(&partition.join("loader/loader.conf"))?;
-    let directory = partition.join("loader/entries");
-    let mut found = Vec::new();
-    for file in fs::read_dir(&directory)
-        .map_err(|error| format!("Cannot list {}: {error}", directory.display()))?
-        .flatten()
-    {
-        let name = file.file_name();
-        if let Some(name) = name.to_str().filter(|name| name.ends_with(".conf")) {
-            found.extend(Entry::parse(name, &read(&file.path())?));
-        }
-    }
-    let entry = entries::default(&config, &found)?;
-    let options = entry.kernel(ARCH).map_err(|problem| {
-        let Some(spent) = entries::spent(&config, &found) else {
+    let menu = Menu::read()?;
+    let entry = entries::default(&menu.config, &menu.entries)?;
+    menu.next(entry).map_err(|problem| {
+        let Some(spent) = entries::spent(&menu.config, &menu.entries) else {
             return problem;
         };
         format!(
@@ -81,12 +62,59 @@ pub fn find_default() -> Result<Next, String> {
              machine, nixos-rebuild switch gives it one.",
             spent.id
         )
-    })?;
-    Ok(Next {
-        entry: entry.id.clone(),
-        options,
-        partition,
     })
+}
+
+/// The kernel of the entry that systemd-boot passes over, as it has no try left.
+pub fn find_spent() -> Option<Next> {
+    let menu = Menu::read().ok()?;
+    menu.next(entries::spent(&menu.config, &menu.entries)?).ok()
+}
+
+/// What systemd-boot reads.
+struct Menu {
+    partition: &'static Path,
+    config: String,
+    entries: Vec<Entry>,
+}
+
+impl Menu {
+    fn read() -> Result<Self, String> {
+        let partition = PARTITIONS
+            .map(Path::new)
+            .into_iter()
+            .find(|path| path.join("loader/loader.conf").is_file())
+            .ok_or("No partition of systemd-boot is mounted.")?;
+        let read = |path: &Path| {
+            fs::read_to_string(path)
+                .map_err(|error| format!("Cannot read {}: {error}", path.display()))
+        };
+        let config = read(&partition.join("loader/loader.conf"))?;
+        let directory = partition.join("loader/entries");
+        let mut found = Vec::new();
+        for file in fs::read_dir(&directory)
+            .map_err(|error| format!("Cannot list {}: {error}", directory.display()))?
+            .flatten()
+        {
+            let name = file.file_name();
+            if let Some(name) = name.to_str().filter(|name| name.ends_with(".conf")) {
+                found.extend(Entry::parse(name, &read(&file.path())?));
+            }
+        }
+        Ok(Self {
+            partition,
+            config,
+            entries: found,
+        })
+    }
+
+    fn next(&self, entry: &Entry) -> Result<Next, String> {
+        Ok(Next {
+            entry: entry.id.clone(),
+            options: entry.kernel(ARCH)?,
+            partition: self.partition,
+        })
+    }
 }
 
 impl Next {
