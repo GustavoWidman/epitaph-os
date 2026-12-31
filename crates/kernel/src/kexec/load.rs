@@ -20,6 +20,7 @@ use vfs::{FileType, OpenFile, Running};
 use super::{
     memory::{Memory, Supply, TableBuilder, TableFrames, STEP},
     programs::{Holding, Programs, Room},
+    steps,
 };
 use crate::{
     arch::{
@@ -359,6 +360,13 @@ impl Next {
             return Ok(None);
         };
         Programs::leave(find(&self.settings)?, page, &self.room).map(Some)
+    }
+
+    /// Tells it how long the way to it took so far, if programs go on under it.
+    pub fn leave_steps(&mut self) {
+        if let Some(page) = &mut self.handover {
+            steps::leave(page.page(0));
+        }
     }
 
     /// Starts it.

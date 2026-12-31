@@ -66,6 +66,11 @@ impl IoStats {
         all.map(|op| op.completed.load(Relaxed)).iter().sum()
     }
 
+    /// How many of them were reads and writes.
+    pub fn finished(&self) -> [u64; 2] {
+        [&self.reads, &self.writes].map(|op| op.completed.load(Relaxed))
+    }
+
     /// How many requests were sent that may have changed its first page. `None`
     /// while one of them is under way.
     pub(super) fn starts(&self) -> Option<u64> {

@@ -24,7 +24,7 @@ use crate::{
     fanotify, fatal,
     fs::{self, places::Arrived, resume},
     inotify,
-    kexec::programs::pages_to_make,
+    kexec::{programs::pages_to_make, steps},
     log,
     mm::{
         self,
@@ -53,6 +53,7 @@ pub fn start_init(mut left: Option<Box<Record>>) {
     let arrived = left.as_deref_mut().map(groups_and_files);
     let (mut arrived, paying) = arrived.unwrap_or_default();
     let (vfs, rdinit) = fs::init(&mut arrived, left.as_deref_mut());
+    steps::end("mounts");
     epoll::init();
     inotify::init();
     fanotify::init();
@@ -67,6 +68,7 @@ pub fn start_init(mut left: Option<Box<Record>>) {
 fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
     cgroup::record::arrive(record)
         .unwrap_or_else(|error| crate::fail(format_args!("cannot go on with the groups: {error}")));
+    steps::end("control groups");
     let order = resume::order(record);
     let mut paying = Paying::of(record);
     // Each frame has one owner so far, for the one place that names it.
@@ -74,8 +76,10 @@ fn groups_and_files(record: &mut Record) -> (Arrived, Paying) {
     let in_memory = fs::memory::arrive(record, &mut own).unwrap_or_else(|error| {
         crate::fail(format_args!("cannot go on with the files: {error}"));
     });
+    steps::end("files in memory");
     // The root may be on one of their disks, and is that filesystem then.
     let on_disks = resume::all(record, order, &in_memory);
+    steps::end("filesystems on disks");
     let users = UserNamespaces::of(&record.user_namespaces).unwrap_or_else(|why| {
         crate::fail(format_args!("cannot go on with the user namespaces: {why}"));
     });
@@ -146,12 +150,14 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     if let Err(why) = known::wait_for_all() {
         crate::fail(format_args!("cannot go on with the network: {why}"));
     }
+    steps::end("cards found");
     if let Err(why) = known::go_on(&record, &files) {
         crate::fail(format_args!("cannot go on with a network namespace: {why}"));
     }
     if let Err(why) = made::go_on(&record, |net| files.net(net)) {
         crate::fail(format_args!("cannot go on with the network: {why}"));
     }
+    steps::end("interfaces");
     // For a test that what the last kernel counted is enough.
     #[cfg(feature = "handover")]
     let held = (crate::cmdline::value("epitaph.handover") == Some("tight"))
@@ -214,6 +220,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     }
     // That one took one too, which is free again.
     set_next();
+    steps::end("settings");
     entered.set_timers(&record, &files);
     let quiet_since = record.network.as_ref().map(|left| left.quiet_since);
     let quiet_since = quiet_since.map(time::Instant::from_nanos);
@@ -222,6 +229,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
     drop((record, files));
     fatal::has_taken_over();
     entered.threads.iter().for_each(sched::wake);
+    steps::end("timers and connections");
     if let Some(since) = quiet_since {
         let quiet = time::now().saturating_duration_since(since);
         log!(
@@ -230,6 +238,7 @@ fn go_on(record: Box<Record>, mut paying: Paying, mut files: Arrived, vfs: &Vfs)
             quiet.as_micros()
         );
     }
+    steps::tell();
 }
 
 /// Runs `body` in a process of root's that nobody finds, and that is gone when

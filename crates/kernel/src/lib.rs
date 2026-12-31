@@ -91,7 +91,10 @@ use epitaph_boot::{
 use errata::leaks::{Leak, NOT_AFFECTED};
 use handover::Record;
 
-use crate::arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial};
+use crate::{
+    arch::{Arch, Cpu, CurrentArch, Paging, Platform, Serial},
+    kexec::steps,
+};
 
 /// What the release begins with: the Linux whose interface programs may expect.
 pub const LINUX: &str = "6.18.0-epitaph-";
@@ -149,6 +152,7 @@ static SETTINGS_NOTE: Note<[u8; procfs::settings::PATHS.len()]> =
 /// Called once, by `_start`, with the pointer the loader passed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
+    steps::begin();
     CurrentArch::exceptions().install();
 
     let boot_info = match unsafe { boot_info.as_ref() } {
@@ -167,6 +171,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     // A failure of what follows needs the way to reset the machine.
     power::init(boot_info.rsdp_addr);
     CurrentArch::init_kernel_address_space();
+    steps::end("firmware's tables read");
     if skipped != 0 {
         log!(
             Warning,
@@ -179,6 +184,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
     display::init(boot_info);
     dmi::init(boot_info);
+    steps::end("initramfs and display mapped");
 
     let stats = mm::stats();
     kprintln!(
@@ -214,8 +220,10 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     };
     #[cfg(feature = "ktest")]
     test::reach("platform");
+    steps::end("first lines");
     CurrentArch::init_platform(&madt);
     time::init(left.as_ref().map(|record| &record.clock));
+    steps::end("clock goes on");
     trial::begin();
     vdso::init();
     sched::pressure::init();
@@ -234,8 +242,10 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         test::reach("devices");
         pci::init(boot_info.rsdp_addr);
     });
+    steps::end("PCI functions found");
     random::init(boot_info);
     smp::start_secondary_cpus(&madt);
+    steps::end("CPUs up");
     if arch::leak(Leak::Meltdown) != NOT_AFFECTED {
         log!(
             Warning,
@@ -293,7 +303,9 @@ fn finish_boot(left: Option<Box<Record>>) {
     if let Some(record) = &left {
         expect_what_was_left(record);
     }
+    steps::end("network ready for cards");
     device::probe();
+    steps::end("drivers started");
     netdev::backlog::start();
     netdev::bridge::start();
     psi::start();

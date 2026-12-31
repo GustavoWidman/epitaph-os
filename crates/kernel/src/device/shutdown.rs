@@ -17,7 +17,9 @@ use super::{
 };
 use crate::{
     block::{self, BlockDevice, Flushed, Shutdown},
-    cmdline, log,
+    cmdline,
+    kexec::steps,
+    log,
     log::{say, Level},
     pci::Function,
     percpu,
@@ -55,11 +57,13 @@ type Outcome = Result<(), &'static str>;
 /// write to memory, so then the devices stop as for a restart.
 pub fn shut_down(how: Shutdown) -> Outcome {
     let Flushed { answered, silent } = block::flush_all(flush_limit());
+    steps::end("disks flushed");
     let devices = super::all();
     if how == Shutdown::NextKernel && silent.is_empty() {
         let steps = disk_steps(&answered, how).chain(device_steps(&devices, false, how));
-        let stopped = in_turn(steps);
-        return stopped.and(keep_from_memory(&devices));
+        let stopped = in_turn(steps).and(keep_from_memory(&devices));
+        steps::end("functions off");
+        return stopped;
     }
     let how = match how {
         Shutdown::NextKernel => Shutdown::Restart,
@@ -209,6 +213,7 @@ pub(crate) fn in_turn(steps: impl Iterator<Item = Step>) -> Outcome {
         let (who, end) = (step.who.clone(), step.end.clone());
         let stopped = step.wait_until(deadline);
         spent.add(&who, begun, &end);
+        steps::end(&format!("{who} off"));
         if stopped.is_err() {
             spent.tell(Level::Error);
             return stopped;

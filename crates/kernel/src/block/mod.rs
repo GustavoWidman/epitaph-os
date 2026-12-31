@@ -1472,6 +1472,18 @@ fn forget_pages(disk: &Arc<Disk>) {
     }
 }
 
+/// How many reads and writes the disks of the machine are done with, without
+/// those that are made of others. Nothing needs to be there for this.
+pub fn finished() -> [u64; 2] {
+    let devices = DEVICES.lock();
+    let disks = devices.values().map(|entry| &entry.device);
+    let disks = disks.filter(|device| device.is_whole() && device.hardware().is_some());
+    disks.fold([0; 2], |[reads, writes], disk| {
+        let [read, written] = disk.stats().finished();
+        [reads + read, writes + written]
+    })
+}
+
 /// Every block device, disks before their partitions.
 pub fn devices() -> Vec<Arc<BlockDevice>> {
     DEVICES

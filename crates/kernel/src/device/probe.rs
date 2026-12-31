@@ -5,6 +5,7 @@ use alloc::{collections::BTreeMap, format, string::ToString, sync::Arc, vec::Vec
 use super::{add, Device, What};
 use crate::{
     block::{self, ahci, nvme, virtio_blk, virtio_scsi, Shutdown},
+    kexec::steps,
     log, mm,
     netdev::{intel, virtio_net},
     pci::{self, Function},
@@ -132,6 +133,7 @@ pub fn probe() {
     // Sizing PCI BARs briefly disables memory decoding, including writes
     // to the firmware framebuffer. Finish before starting the display worker.
     let functions = pci::functions();
+    steps::end("PCI functions asked");
     if mm::boot_info().is_from_a_kernel() {
         name_unstopped(&functions);
     }
@@ -171,7 +173,10 @@ pub fn probe() {
             if !driver.takes.has(device) {
                 continue;
             }
-            match (driver.probe)(device, function.clone()) {
+            let who = format!("{} {} on", driver.name, function.address);
+            let probed = (driver.probe)(device, function.clone());
+            steps::end(&who);
+            match probed {
                 Ok(()) => device.bind(driver.name),
                 Err(why) => {
                     log!(Error, "Epitaph {} {}: {why}", driver.name, function.address);
