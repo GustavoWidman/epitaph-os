@@ -78,6 +78,19 @@ pub fn inode_of_file(record: &Record, number: u32) -> Result<(u32, u64), &'stati
     data_at(record, &node.place, node.is_from_below)
 }
 
+/// Whether the next kernel has the disk or partition `device` before any program
+/// goes on.
+pub fn has_disk(record: &Record, device: u64) -> bool {
+    let has = |disk: &LoopDisk| {
+        let partitions = disk.file.iter().flat_map(|file| &file.partitions);
+        let mut partitions = partitions.map(|partition| partition.device);
+        disk.device == device || partitions.any(|own| own == device)
+    };
+    (record.lower_disks.iter()).any(|lower| lower.part.device == device)
+        || record.mapped_disks.iter().any(|disk| disk.device == device)
+        || record.loop_disks.iter().any(has)
+}
+
 /// The place among those on disks of the filesystem that the open file `number`
 /// is in, or `None` if that is in memory.
 pub(crate) fn filesystem_of_file(

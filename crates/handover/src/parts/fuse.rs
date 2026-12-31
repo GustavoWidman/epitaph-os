@@ -14,6 +14,9 @@ use crate::{
 /// The type of the [`super::KernelFilesystem`] that each is. Its files are
 /// found by the numbers that they have in the record.
 pub const FUSE: &[u8] = b"fuse";
+/// The same of one on a disk, whose device number it has. Nobody else opens
+/// that disk with `O_EXCL`.
+pub const FUSE_ON_DISK: &[u8] = b"fuseblk";
 
 fields! {
     /// The connection of the kernel to one server.

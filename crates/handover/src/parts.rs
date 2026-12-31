@@ -239,7 +239,7 @@ sections! {
     145 NfsFiles "files of NFS" version 1,
     146 NfsOpens "opens of NFS" version 1,
     147 NfsLocks "locks of NFS" version 1,
-    159 FuseConnection "connection of FUSE" version 1,
+    159 FuseConnection "connection of FUSE" version 2 with the bytes of 1,
     160 FuseFiles "files of FUSE" version 1,
     161 FuseOpens "opens of FUSE" version 1,
     162 FuseLockOwners "lock owners of FUSE" version 1,

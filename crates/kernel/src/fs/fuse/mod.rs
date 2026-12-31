@@ -184,7 +184,8 @@ fn connect(
     let mode = rules.options.root_mode.ok_or(Errno::EINVAL)?;
     let dev = disk.as_ref().map_or_else(super::next_dev, |disk| disk.dev);
     let is_block = disk.is_some();
-    let disk = disk.map(|disk| BlockFile::open(disk, true)).transpose()?;
+    let disk = disk.map(|disk| BlockFile::open_for_program(disk, true));
+    let disk = disk.transpose()?;
     let pids = process::current().process().pid_ns().clone();
     let owner = cred.user_ns.clone();
     let (connection, number) = Connection::new(rules, owner, pids, device.head().clone(), disk);
@@ -296,9 +297,10 @@ impl Shared {
 }
 
 impl FuseFs {
-    /// Whether it is of the type `fuseblk`.
-    pub fn is_on_disk(&self) -> bool {
-        self.shared.is_block
+    /// Why the next kernel cannot go on with it, if it cannot.
+    pub fn why_not_left(&self) -> Option<&'static str> {
+        let is_gone = self.shared.connection.lost_its_disk();
+        is_gone.then_some("a filesystem that a program serves on a disk that is gone")
     }
 
     fn let_go(&self) {
