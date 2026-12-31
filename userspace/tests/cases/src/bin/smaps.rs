@@ -62,8 +62,17 @@ fn main() {
     let common = Region::anonymous(2, MAP_SHARED);
     common.set(0, 1);
     let (numbers, flags) = common.smaps(FIELDS);
-    check("shared memory", numbers, [8, 4, 4, 0, 0, 0, 4, 0, 0]);
+    let one = [8, 4, 4, 0, 0, 0, 4, 0, 0];
+    check("shared memory", numbers, one);
     check("its flags", flags.starts_with("rd wr sh mr mw me ms"), true);
+
+    // A pipe that has the pages maps none of them.
+    let (_reader, writer) = std::io::pipe().expect("a pipe");
+    let lent = [(own.at as u64, 4 * PAGE as u64), (common.at as u64, 1)];
+    let len = 4 * PAGE as u64 + 1;
+    check("vmsplice", vmsplice(&writer, &lent, 0), Ok(len));
+    check("in a pipe", own.smaps(FIELDS).0, stored);
+    check("shared in a pipe", common.smaps(FIELDS).0, one);
 
     for advice in [MADV_RANDOM, MADV_DONTFORK, MADV_DONTDUMP] {
         check("advice", own.advise(0..8, advice), Ok(()));

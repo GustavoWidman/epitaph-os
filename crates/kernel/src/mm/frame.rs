@@ -209,10 +209,18 @@ impl PageInfo {
         }
     }
 
+    /// How many of the page's owners are those of [`PageInfo::lend`].
+    pub(super) fn lends(&self) -> u32 {
+        match self.is_kept() {
+            true => 0,
+            false => (self.object.load(Ordering::Relaxed) / LENT).into(),
+        }
+    }
+
     /// Whether somebody reads the page who has to see what the program stores
     /// there, so that it has to stay the program's.
     pub(super) fn is_lent(&self) -> bool {
-        !self.is_kept() && self.object.load(Ordering::Relaxed) >= LENT
+        self.lends() != 0
     }
 
     /// The objects of a slab that are in use, which are its owners.
