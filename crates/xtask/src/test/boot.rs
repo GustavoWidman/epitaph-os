@@ -19,13 +19,13 @@ use super::catalog::{
     CONTAINER_TEST, DAMAGE_TEST, DATABASES_TEST, DISKS_TEST, EVENT_LOOP_TEST, FAMILY_TEST,
     FAR_END_TEST, FILTER_TEST, FULL_STORE_TEST, GROUPS_TEST, INTERFACES_TEST, KEXEC_APART,
     KEXEC_CAIRN_TEST, KEXEC_DISKS, KEXEC_FUSE_TEST, KEXEC_NFS_TEST, KEXEC_SLOW_MIB_A_SECOND,
-    KEXEC_SWAP_TEST, LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST, MEMORY_FILES_TEST,
-    MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST, NFS_CARRIED_TEST,
-    NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST, PAUSE_TEST,
-    PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST, RINGS_TEST,
-    SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB, SWAP_FAILED_READS,
-    SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND, TAILNET_TEST,
-    TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
+    KEXEC_SWAP_TEST, LAST_LINES_TEST, LOGIN_TEST, MADE_DISKS_TEST, MAIL_RESETS, MARIADB_TEST,
+    MEMORY_FILES_TEST, MOMENTS_TEST, MOUNTS_TEST, NAMESPACES_TEST, NETWORKS_TEST, NETWORK_TEST,
+    NFS_CARRIED_TEST, NFS_SILENT_TEST, NFS_WATCHED_TEST, NO_SCREEN, OPENED_TEST, OVERLAYS_TEST,
+    PAUSE_TEST, PIDFDS_TEST, PIDS_TEST, PIPELINE_TEST, PROGRAM_TEST, QUEUES_TEST, RESTART_TEST,
+    RINGS_TEST, SCREEN_PANIC, SECRETS_TEST, SHUTDOWN_TEST, SOCKETS_TEST, SWAP_DISK_MIB,
+    SWAP_FAILED_READS, SWAP_FAILED_WRITES, SWAP_FAULTY_MIB, SWAP_SLOW_MIB, SWAP_SLOW_MIB_A_SECOND,
+    TAILNET_TEST, TIMERS_TEST, UNITS_TEST, VOLUME_TEST, WIREGUARD_TEST, XFSTESTS_DISKS,
 };
 use super::console::Console;
 use super::expect::{Script, Step};
@@ -881,14 +881,33 @@ fn run_with_firmware(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     let mut first = boot.clone();
     first.variant.firmware_vars = Some(vars);
     let mut second = first.clone();
-    first.expected.retain(|name| name != FULL_STORE_TEST);
-    first.without.push(FULL_STORE_TEST.to_string());
+    let fails_first = |name: &str| boot.kernel == Kernel::Epitaph && name == LAST_LINES_TEST;
+    for name in [FULL_STORE_TEST, LAST_LINES_TEST] {
+        if name == FULL_STORE_TEST || fails_first(name) {
+            first.expected.retain(|expected| expected != name);
+            first.without.push(name.to_string());
+        }
+    }
     second
         .expected
         .retain(|name| name == RESTART_TEST || name == FULL_STORE_TEST);
     second.only = second.expected.clone();
 
-    let mut report = run_once(&first, &work_dir.join("first"), log);
+    let mut report = if first.expected.is_empty() && second.expected.is_empty() {
+        Report {
+            results: Vec::new(),
+            tail: None,
+            interrupted: false,
+        }
+    } else {
+        run_once(&first, &work_dir.join("first"), log)
+    };
+    if !report.interrupted && boot.expected.iter().any(|name| fails_first(name)) {
+        let last = run_after_failures(boot, &work_dir.join("failed"), log);
+        report.results.extend(last.results);
+        report.tail = report.tail.or(last.tail);
+        report.interrupted = last.interrupted;
+    }
     if report.interrupted || second.expected.is_empty() {
         return report;
     }
@@ -909,6 +928,46 @@ fn run_with_firmware(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     report.tail = report.tail.or(again.tail);
     report.interrupted = again.interrupted;
     report
+}
+
+/// Has two boots fail, with a store of variables that is empty at first, and
+/// then [`LAST_LINES_TEST`] look for what they left. It leads to each failure
+/// itself.
+fn run_after_failures(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    let log = |name: &str| log.with_extension(format!("{name}.log"));
+    let mut boot = boot.clone();
+    boot.expected = vec![LAST_LINES_TEST.to_string()];
+    boot.only = boot.expected.clone();
+    let failed = prepare_firmware_vars(boot.target, &work_dir.join("kept")).and_then(|vars| {
+        boot.variant.firmware_vars = Some(vars);
+        for (name, options, last) in [
+            ("panic", "panic=1", "Epitaph resets in 1 s"),
+            (
+                "trial",
+                "epitaph.trial=15",
+                "nobody confirmed this boot in time",
+            ),
+        ] {
+            run_to(
+                &boot,
+                options,
+                last,
+                wait_for_reset,
+                &work_dir.join(name),
+                &log(name),
+            )
+            .map_err(|err| format!("{name}: {err}"))?;
+        }
+        Ok(())
+    });
+    match failed {
+        Ok(()) => run_once(&boot, &work_dir.join("last"), &log("last")),
+        Err(reason) => Report {
+            results: vec![Raw::fail(LAST_LINES_TEST.to_string(), None, reason)],
+            tail: None,
+            interrupted: super::soak::interrupted(),
+        },
+    }
 }
 
 /// A running QEMU, its console and stderr arriving on `rx`.

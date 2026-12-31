@@ -1521,6 +1521,9 @@ pub(super) const FULL_STORE_TEST: &str = "firmware::full";
 /// This test leaves a variable for itself on the next boot.
 pub(super) const RESTART_TEST: &str = "firmware::restart";
 
+/// This test has two boots of Epitaph before its own fail. Linux skips it.
+pub(super) const LAST_LINES_TEST: &str = "firmware::last_lines";
+
 /// This test boots with the display as its only console.
 pub(super) const SCREEN_PANIC: &str = "console::screen_panic";
 
