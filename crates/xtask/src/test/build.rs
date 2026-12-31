@@ -1232,26 +1232,28 @@ fn rust_programs(target: Target, suites: &Suites) -> Result<PathBuf, String> {
     let triple = format!("{}-unknown-epitaph", target.as_str());
     let tests = userspace_dir();
     let output = tests.join("target");
-    let mut build = Command::new("nix");
-    build
-        .current_dir(crate::utils::workspace_root())
-        .args([
-            "develop",
-            ".#epitaph",
-            "-c",
-            "cargo",
-            "build",
-            "--locked",
-            "--manifest-path",
-        ])
-        .arg(tests.join("rust/Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&output)
-        .args(["--target", &triple]);
+    let cargo = |command: &str| {
+        let mut cargo = Command::new("nix");
+        cargo
+            .current_dir(crate::utils::workspace_root())
+            .args(["develop", ".#epitaph", "-c", "cargo", command, "--locked"])
+            .arg("--manifest-path")
+            .arg(tests.join("rust/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&output)
+            .args(["--target", &triple]);
+        cargo
+    };
     let made = output.join(&triple).join("debug");
     let programs: Vec<&str> = standalone(&suites.rust).collect();
-    Part::new(target, "rust", made, &programs)
-        .make(|| run_command(&mut build, &format!("build the Rust tests for {triple}")))
+    Part::new(target, "rust", made, &programs).make(|| {
+        let action = format!("build the Rust tests for {triple}");
+        run_command(&mut cargo("build"), &action)?;
+        // Over the one that counts nothing.
+        let mut counted = cargo("rustc");
+        counted.args(["--bin", "counted", "--", "-Cprofile-generate"]);
+        run_command(&mut counted, &action)
+    })
 }
 
 /// Adds `crates/unit/tests/nixos.rs` to the products, as the program

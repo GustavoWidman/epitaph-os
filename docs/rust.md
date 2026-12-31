@@ -47,9 +47,13 @@ The compiler wrapper treats a registry, git or vendored package as Epitaph-aware
 
 The standard library and its vendored dependencies compile with both OS values. The only patch to `rust-src` sets the value of `std::env::consts::OS`.
 
+## Profiles
+
+`-Cprofile-generate` works for both targets, as the shell's standard library comes with the part of LLVM that counts. A program adds its counts to the file that `LLVM_PROFILE_FILE` names when it ends, on Epitaph as on Linux. `llvm-profdata` of the compiler's LLVM merges such files for `-Cprofile-use`.
+
 ## Checks
 
-Run `nix develop -c cargo xtask test rust --jobs 2` to boot the runtime checks and a Tokio echo server on Epitaph and Linux.
+Run `nix develop -c cargo xtask test rust --jobs 2` to boot the runtime checks, a Tokio echo server and a program with a profile on Epitaph and Linux.
 
 The Rust 1.100.1 library tests ran in Epitaph guests with `--release` and `--test-threads 1`. Each target and its Linux musl counterpart passed 2,815 core tests, 1,490 alloc tests and 476 std tests, with four ignored and no failures.
 
