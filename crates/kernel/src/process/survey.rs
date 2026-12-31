@@ -110,11 +110,13 @@ pub fn before_rest() -> Result<String, Errno> {
     Ok(all)
 }
 
-/// The disks that programs made of files and of others.
+/// The disks that programs made of files, of others and of memory.
 fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
     let loops = block::loop_device::record::in_the_way()?;
     let mapped = block::mapper::record::in_the_way()?;
-    loops.iter().chain(&mapped).for_each(|line| lines.add(line));
+    let in_memory = block::zram::in_the_way();
+    let all = loops.iter().chain(&mapped).chain(&in_memory);
+    all.for_each(|line| lines.add(line));
     Ok(())
 }
 

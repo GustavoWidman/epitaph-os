@@ -24,7 +24,7 @@ const _: () = assert!(MOST == MOST_ON_EACH_OTHER as usize);
 /// Which disk `disk` is, if it is made of others or of a file.
 fn made(disk: &Disk) -> Option<usize> {
     match &disk.driver {
-        Backend::Hardware(_) => None,
+        Backend::Hardware(_) | Backend::Memory(_) => None,
         Backend::File(driver) => Some(Arc::as_ptr(driver).addr()),
         Backend::Mapped(driver) => Some(Arc::as_ptr(driver).addr()),
     }

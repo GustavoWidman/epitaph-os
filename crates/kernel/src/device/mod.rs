@@ -112,7 +112,7 @@ pub enum Subsystem {
 impl Subsystem {
     pub const BUSES: [&'static str; 7] =
         ["cpu", "node", "pci", "platform", "scsi", "usb", "virtio"];
-    pub const CLASSES: [&'static str; 14] = [
+    pub const CLASSES: [&'static str; 15] = [
         "ata_port",
         "block",
         "dmi",
@@ -127,6 +127,7 @@ impl Subsystem {
         "rtc",
         "tty",
         "watchdog",
+        "zram-control",
     ];
 
     pub fn name(self) -> &'static str {

@@ -21,6 +21,7 @@ Epitaph runs the binaries that nixpkgs builds for Linux, for `x86_64` and `aarch
 - **Swap** goes to partitions, disks and files.
 - **Encrypted disks** go through a device mapper that knows `linear` and `crypt`, enough for `cryptsetup` to open LUKS1 and LUKS2 volumes.
 - **Loop devices** turn files into disks for `losetup` and `mount -o loop`, including files on tmpfs and on another loop mount.
+- **Disks in memory** (`zram`) keep what is written to them compressed with lz4. Swap does not go there.
 
 ## Network
 

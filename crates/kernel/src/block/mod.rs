@@ -33,6 +33,7 @@ pub use stats::{paging, IoStats};
 pub mod virtio_blk;
 pub mod virtio_scsi;
 pub mod watchdog;
+pub mod zram;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{
@@ -220,6 +221,8 @@ pub enum Backend {
     File(Arc<loop_device::Loop>),
     /// Other disks, by a table.
     Mapped(Arc<mapper::Mapped>),
+    /// Memory, where pages take less room.
+    Memory(Arc<zram::Zram>),
 }
 
 /// Geometry of a disk whose medium can change while a node is open.
@@ -288,6 +291,19 @@ impl Disk {
         }
     }
 
+    /// The driver of a disk in memory.
+    pub fn in_memory(&self) -> Option<&Arc<zram::Zram>> {
+        match &self.driver {
+            Backend::Memory(driver) => Some(driver),
+            _ => None,
+        }
+    }
+
+    /// Whether it never has partitions, whatever is on it.
+    fn has_no_partitions(&self) -> bool {
+        matches!(self.driver, Backend::Mapped(_) | Backend::Memory(_))
+    }
+
     /// What it can do, which for a disk made of others is what they can.
     pub fn features(&self) -> Features {
         self.mapped()
@@ -298,7 +314,7 @@ impl Disk {
     /// of a file. `ENXIO` for a loop disk without one.
     fn below(&self) -> Result<Vec<Arc<BlockDevice>>, Errno> {
         match &self.driver {
-            Backend::Hardware(_) => Ok(Vec::new()),
+            Backend::Hardware(_) | Backend::Memory(_) => Ok(Vec::new()),
             Backend::File(driver) => driver.below(),
             Backend::Mapped(driver) => Ok(driver.below()),
         }
@@ -352,6 +368,7 @@ impl Disk {
             Backend::Hardware(driver) => driver.media(),
             Backend::File(driver) => Some(&driver.media),
             Backend::Mapped(driver) => Some(driver.media()),
+            Backend::Memory(driver) => Some(&driver.media),
         }
     }
 
@@ -380,8 +397,10 @@ impl Disk {
         match &self.driver {
             Backend::File(driver) => driver.media.discard_granularity.load(Ordering::Acquire),
             Backend::Mapped(driver) => driver.media().discard_granularity.load(Ordering::Acquire),
-            Backend::Hardware(_) if self.features.discard => self.limits.discard_granularity,
-            Backend::Hardware(_) => 0,
+            Backend::Hardware(_) | Backend::Memory(_) if self.features.discard => {
+                self.limits.discard_granularity
+            }
+            Backend::Hardware(_) | Backend::Memory(_) => 0,
         }
     }
 
@@ -567,7 +586,7 @@ impl BlockDevice {
     pub fn hardware(&self) -> Option<&Arc<dyn Driver>> {
         match &self.disk.driver {
             Backend::Hardware(driver) => Some(driver),
-            Backend::File(_) | Backend::Mapped(_) => None,
+            Backend::File(_) | Backend::Mapped(_) | Backend::Memory(_) => None,
         }
     }
 
@@ -1171,6 +1190,7 @@ impl<'a> Batch<'a> {
                     driver.submit(requests, core::mem::take(&mut self.pieces), buffer)
                 }
                 Backend::Mapped(driver) => driver.submit(requests),
+                Backend::Memory(driver) => driver.submit(requests),
             }
         }
         self.submitted = true;

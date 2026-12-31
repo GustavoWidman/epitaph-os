@@ -1812,6 +1812,7 @@ fn devices() -> String {
     for major in block::SCSI_MAJORS {
         let _ = writeln!(out, "{major:3} sd");
     }
+    let _ = writeln!(out, "{:3} zram", block::zram::MAJOR);
     let _ = writeln!(out, "{:3} device-mapper", block::mapper::MAJOR);
     let _ = writeln!(out, "{:3} virtblk", block::VIRTIO_MAJOR);
     let _ = writeln!(out, "{:3} blkext", block::EXTENDED_MAJOR);

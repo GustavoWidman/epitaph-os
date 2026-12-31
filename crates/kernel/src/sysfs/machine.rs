@@ -7,7 +7,9 @@ use alloc::{
     vec::Vec,
 };
 
+use ::cgroup::number::{int, trimmed};
 use ::uevent::{Event, Request};
+use abi::Errno;
 use errata::leaks::Leak;
 use vfs::{Dev, Result};
 
@@ -18,6 +20,7 @@ use super::{
 };
 use crate::{
     arch,
+    block::zram,
     device::{self, Subsystem, What},
     dmi, firmware,
     inet::netfilter,
@@ -194,6 +197,7 @@ const BUILTINS: &[&str] = &[
     "xt_state",
     "xt_statistic",
     "xt_tcpudp",
+    "zram",
 ];
 
 const CONNTRACK: &[File<()>] = &[File {
@@ -360,8 +364,26 @@ fn address(of: fn(&efi::table::SystemTable) -> u64) -> String {
     format!("{:#x}\n", firmware::system().map_or(0, of))
 }
 
+/// What adds and removes disks in memory.
+const ZRAM: &[File<()>] = &[
+    File {
+        name: "hot_add",
+        read: Read::Private(|()| zram::hot_add()),
+        write: None,
+    },
+    File {
+        name: "hot_remove",
+        read: Read::Never,
+        write: Some(|(), text| {
+            let number = int(trimmed(text)?)?;
+            zram::remove(u32::try_from(number).map_err(|_| Errno::EINVAL)?)
+        }),
+    },
+];
+
 const TABLES: &[Table<()>] = &[
     table("kernel/mm/hugepages/hugepages-2048kB", HUGE),
+    table("class/zram-control", ZRAM),
     table("devices/system/clocksource/clocksource0", CLOCKSOURCE),
     table("devices/system/cpu", PROCESSORS),
     table("devices/system/cpu/smt", THREADS),
