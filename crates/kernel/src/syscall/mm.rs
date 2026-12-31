@@ -222,6 +222,11 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         None => crate::kcov::map(&file, offset)?,
         object => object,
     };
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    let object = match object {
+        None => crate::kvm::map(&file, offset)?,
+        object => object,
+    };
     if let Some(object) = object {
         if sharing != Sharing::Shared {
             return Err(Errno::EINVAL);

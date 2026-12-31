@@ -22,7 +22,6 @@ const FLAGS_ALWAYS: u64 = 1 << 1;
 const SYSTEM: u16 = 1 << 4;
 const PRESENT: u16 = 1 << 7;
 const AVAILABLE: u16 = 1 << 8;
-const IS_32_BITS: u16 = 1 << 10;
 /// The limit counts pages.
 const IN_PAGES: u16 = 1 << 11;
 /// Of a task: the CPU is in it.
@@ -86,7 +85,7 @@ fn given_of(segment: &Segment) -> Given {
         kind: segment.attributes as u8 & 0xf,
         present: has(PRESENT),
         dpl: (segment.attributes >> 5) as u8 & 3,
-        db: has(IS_32_BITS),
+        db: has(Segment::IS_32_BITS),
         s: has(SYSTEM),
         l: has(Segment::IS_LONG),
         g: in_pages,
@@ -107,7 +106,7 @@ fn segment_of(given: &Given) -> Segment {
             | bit(is_there, PRESENT)
             | bit(given.avl, AVAILABLE)
             | bit(given.l, Segment::IS_LONG)
-            | bit(given.db, IS_32_BITS)
+            | bit(given.db, Segment::IS_32_BITS)
             | bit(given.g, IN_PAGES),
         limit: given.limit,
         base: given.base,

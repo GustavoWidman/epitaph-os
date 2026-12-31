@@ -10,7 +10,7 @@ pub const BANKS: usize = 32;
 pub const BANKS_HAVE_CONTROL: u64 = 1 << 8;
 
 const TSC: u32 = 0x10;
-const APIC_BASE: u32 = 0x1b;
+pub const APIC_BASE: u32 = 0x1b;
 const TSC_ADJUST: u32 = 0x3b;
 const SPEC_CTRL: u32 = 0x48;
 const PRED_CMD: u32 = 0x49;

@@ -115,9 +115,10 @@ enum Step {
     Start,
     /// The operand comes.
     Loaded,
-    /// The result is where it belongs. The flags and a register get these.
+    /// The result is where it belongs. The flags that tell of it and a register
+    /// get these, if any.
     Stored {
-        flags: u64,
+        flags: Option<u64>,
         register: Option<(Register, u64)>,
     },
     /// An element of a string is where it belongs.
@@ -159,6 +160,12 @@ impl Run {
         &self.registers
     }
 
+    /// Goes on as if the guest had come to the instruction, or to this element
+    /// of a string, with `registers`. What it loaded stays.
+    pub fn set_registers(&mut self, registers: &Registers) {
+        self.registers = *registers;
+    }
+
     /// Goes on with what the last step asked for, or 0.
     pub fn next(&mut self, loaded: u128) -> Need {
         if let What::String { operation, repeats } = self.instruction.what {
@@ -171,7 +178,7 @@ impl Run {
             (Step::Start, What::Store(source)) => self.store(at, self.source(source), None),
             (Step::Start, What::StoreVector(_)) => {
                 let value = self.vector & (!0 >> (128 - 8 * u32::from(size)));
-                self.stored(at, value, self.registers.flags, None)
+                self.stored(at, value, None, None)
             }
             (Step::Start, _) => {
                 self.step = Step::Loaded;
@@ -197,7 +204,7 @@ impl Run {
                     self.registers.flags = flags;
                     return self.end();
                 }
-                self.stored(at, value.into(), flags, None)
+                self.stored(at, value.into(), Some(flags), None)
             }
             (Step::Loaded, What::Combine(operation, register)) => {
                 let own = self.registers.get(register);
@@ -226,10 +233,12 @@ impl Run {
                     BitOperation::Reset => value & !bit,
                     BitOperation::Complement => value ^ bit,
                 };
-                self.stored(at, value.into(), flags, None)
+                self.stored(at, value.into(), Some(flags), None)
             }
             (Step::Stored { flags, register }, _) => {
-                self.registers.flags = flags;
+                if let Some(flags) = flags {
+                    self.registers.flags = self.registers.flags & !OF_RESULT | flags & OF_RESULT;
+                }
                 if let Some((register, value)) = register {
                     self.registers.set(register, value);
                 }
@@ -247,7 +256,7 @@ impl Run {
     }
 
     fn store(&mut self, at: u64, value: u64, register: Option<(Register, u64)>) -> Need {
-        self.stored(at, value.into(), self.registers.flags, register)
+        self.stored(at, value.into(), None, register)
     }
 
     /// Stores `value`, and has the registers get the rest after that.
@@ -255,7 +264,7 @@ impl Run {
         &mut self,
         at: u64,
         value: u128,
-        flags: u64,
+        flags: Option<u64>,
         register: Option<(Register, u64)>,
     ) -> Need {
         self.step = Step::Stored { flags, register };
@@ -581,6 +590,50 @@ mod tests {
         machine.long(&[0x87, 0x33]);
         assert_eq!(machine.load(0x8000, 4), 0x5566_7788);
         assert_eq!(machine.registers.general[6], 0xffff_fffe);
+    }
+
+    #[test]
+    fn registers_may_change_on_the_way() {
+        const RDX: usize = 2;
+        let start = Machine::with(&[(0, 1), (3, 0x8000)]).registers;
+        let segments = Segments {
+            is_long: true,
+            ..Segments::default()
+        };
+        let changed = |flags: u64| {
+            let mut registers = start;
+            registers.general[RDX] = 9;
+            registers.flags = flags | 2;
+            registers
+        };
+        let run = |bytes: &[u8]| {
+            let instruction = decode(bytes, Code::Bits64).unwrap();
+            Run::new(instruction, start, segments, |_| 0)
+        };
+        let store = |value: u128| Need::Store {
+            at: 0x8000,
+            size: 4,
+            value,
+        };
+
+        // add [rbx], eax
+        let mut add = run(&[0x01, 0x03]);
+        assert!(matches!(add.next(0), Need::Load { at: 0x8000, .. }));
+        add.set_registers(&changed(SIGN));
+        assert_eq!(add.next(0xffff_ffff), store(0));
+        add.set_registers(&changed(SIGN | DOWN));
+        assert_eq!(add.next(0), Need::Done(None));
+        assert_eq!(add.registers().general[RDX], 9);
+        let of_result = CARRY | PARITY | ADJUST | ZERO;
+        assert_eq!(add.registers().flags, of_result | DOWN | 2);
+        assert_eq!(add.registers().rip, start.rip + 2);
+
+        // mov [rbx], eax
+        let mut mov = run(&[0x89, 0x03]);
+        assert_eq!(mov.next(0), store(1));
+        mov.set_registers(&changed(CARRY));
+        assert_eq!(mov.next(0), Need::Done(None));
+        assert_eq!(mov.registers().flags, CARRY | 2);
     }
 
     #[test]

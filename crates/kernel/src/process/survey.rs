@@ -107,7 +107,23 @@ pub fn before_rest() -> Result<String, Errno> {
         all: &mut all,
         about: About::Part("disks"),
     })?;
+    look_at_guests(&mut Lines {
+        all: &mut all,
+        about: About::Part("virtual machines"),
+    });
     Ok(all)
+}
+
+/// The next kernel would have to know all that a CPU keeps of a guest.
+fn look_at_guests(lines: &mut Lines<'_>) {
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    if let count @ 1.. = crate::kvm::count() {
+        lines.add(format_args!(
+            "there are {count}, which end with this kernel"
+        ));
+    }
+    #[cfg(not(all(feature = "kvm", target_arch = "x86_64")))]
+    let _ = lines;
 }
 
 /// The disks that programs made of files, of others and of memory.
@@ -176,6 +192,9 @@ pub fn report() -> Result<String, Errno> {
         .for_each(|number| lines.add(format_args!("tty{number} is in graphics mode")));
     lines.about = About::Part("disks");
     look_at_disks(&mut lines)?;
+    lines.about = About::Part("virtual machines");
+    look_at_guests(&mut lines);
+    lines.about = About::Part("disks");
     swap::for_each_area_in_place(|area| {
         if let Some(why) = swap::record::in_the_way(area) {
             let name = area.path.name_from(&fs::vfs().root());

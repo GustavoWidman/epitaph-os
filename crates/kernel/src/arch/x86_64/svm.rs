@@ -7,6 +7,7 @@
 //! and `vmload` do; and those of [`Others`], which stay the guest's until
 //! [`Loaded`] goes.
 
+use alloc::vec::Vec;
 use core::{
     arch::{asm, x86_64::__cpuid},
     marker::PhantomData,
@@ -21,18 +22,18 @@ use ::kvm::{
 };
 use abi::Errno;
 use errata::{leaks::Leak, x86_64::Vendor};
-use ptrace::xsave::X87;
+use ptrace::xsave::{self, FXSAVE_SIZE, X87};
 use spin::Once;
 
 use super::{
-    apic, control,
+    apic, clock, control,
     cpu::{self, read_msr, write_msr},
     debug,
     fpu::{self, Area},
     leaks,
 };
 use crate::{
-    mm::{frame, nested::Memory, PhysAddr, PAGE_SIZE},
+    mm::{asked, frame, nested::Memory, PhysAddr, PAGE_SIZE},
     percpu::{self, MAX_CPUS},
     process::Mm,
     sched,
@@ -248,6 +249,11 @@ pub(crate) fn tsc() -> u64 {
     cpu::read_tsc_unordered()
 }
 
+/// How many thousand times a second it counts.
+pub(crate) fn tsc_khz() -> u64 {
+    clock::tsc_hz() / 1000
+}
+
 /// Has the CPU do `value` of `PRED_CMD`, which it has.
 pub(crate) fn forget_branches(value: u64) {
     write_msr(leaks::IA32_PRED_CMD, value);
@@ -332,6 +338,52 @@ impl Hardware {
 
     pub(crate) fn xcr0(&self) -> u64 {
         self.others.xcr0
+    }
+
+    /// Takes what [`::kvm::control::check_xcr0`] does.
+    pub(crate) fn keep_xcr0(&mut self, value: u64) {
+        self.others.xcr0 = value;
+    }
+
+    pub(crate) fn breakpoints(&mut self) -> &mut [u64; 4] {
+        &mut self.others.breakpoints
+    }
+
+    /// The guest's x87 and vector registers.
+    pub(crate) fn vectors(&mut self) -> &mut Area {
+        &mut self.others.area
+    }
+
+    /// The same as an image of `xsave`, or of `fxsave` on a CPU without that.
+    pub(crate) fn image(&self) -> Result<Vec<u8>, Errno> {
+        let saved = self.others.area.bytes();
+        let layout = fpu::layout();
+        let mut image = asked::room(layout.map_or(FXSAVE_SIZE, |layout| layout.size()))?;
+        match layout {
+            Some(layout) => layout.read_to(saved, &mut image),
+            None => image.extend_from_slice(&saved[..FXSAVE_SIZE]),
+        }
+        Ok(image)
+    }
+
+    /// Refuses an image that the CPU would not take.
+    pub(crate) fn set_image(&mut self, image: &[u8]) -> Result<(), Errno> {
+        let mut fresh = Area::try_new()?;
+        match fpu::layout() {
+            Some(layout) => {
+                let image = image.get(..layout.size()).ok_or(Errno::EINVAL)?;
+                layout.write(image, fresh.bytes_mut(), fpu::mxcsr_mask())?;
+            }
+            None => {
+                let image = image.get(..FXSAVE_SIZE).ok_or(Errno::EINVAL)?;
+                if !xsave::is_mxcsr(image, fpu::mxcsr_mask()) {
+                    return Err(Errno::EINVAL);
+                }
+                fresh.bytes_mut()[..FXSAVE_SIZE].copy_from_slice(image);
+            }
+        }
+        self.others.area = fresh;
+        Ok(())
     }
 
     /// Something changed that the guest's translations depend on.
@@ -610,6 +662,7 @@ unsafe fn switch(block: PhysAddr, saved: PhysAddr, registers: *mut [u64; 16]) {
 
 /// The registers of the kernel on this CPU that a guest has values of its own
 /// for. The base of GS for programs is among them, but not that of FS.
+#[cfg(feature = "ktest")]
 pub(crate) fn kernels_own() -> [u64; 14] {
     const REGISTERS: [u32; 12] = [
         0x174,
@@ -635,6 +688,7 @@ pub(crate) fn kernels_own() -> [u64; 14] {
 }
 
 /// The vector registers that the CPU has.
-pub(crate) fn vectors() -> alloc::vec::Vec<u8> {
+#[cfg(feature = "ktest")]
+pub(crate) fn vectors() -> Vec<u8> {
     Area::current().bytes().to_vec()
 }

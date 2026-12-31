@@ -21,6 +21,10 @@ use crate::{kexec::memory::list_of, process::signal};
 const CPUID_STATE: u32 = 0xd;
 const CPUID_XSAVEOPT: u32 = 1 << 0;
 
+/// Where the SSE registers are in an image.
+#[cfg(feature = "kvm")]
+const VECTORS: core::ops::Range<usize> = 160..416;
+
 /// The MXCSR a new program starts with: every exception masked, round to
 /// nearest.
 const MXCSR_DEFAULT: u32 = 0x1f80;
@@ -178,6 +182,36 @@ impl Area {
     pub fn load(&self) {
         // SAFETY: whoever writes here checks that the CPU takes it.
         unsafe { load(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(feature = "kvm")]
+impl Area {
+    /// Vector register `number` of the first 16, as SSE has it.
+    pub fn vector(&self, number: u8) -> u128 {
+        let bytes = self.bytes();
+        // Without a header all of them count.
+        let has_all = layout().is_none() || ptrace::xsave::features_of(bytes) & SSE != 0;
+        let at = Self::vector_at(number);
+        match has_all {
+            true => u128::from_le_bytes(bytes[at].try_into().expect("16 bytes")),
+            false => 0,
+        }
+    }
+
+    pub fn set_vector(&mut self, number: u8, value: u128) {
+        let there = layout().map(|_| ptrace::xsave::features_of(self.bytes()));
+        let bytes = self.bytes_mut();
+        if let Some(there) = there.filter(|there| there & SSE == 0) {
+            bytes[VECTORS].fill(0);
+            ptrace::xsave::set_features(bytes, there | SSE);
+        }
+        bytes[Self::vector_at(number)].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn vector_at(number: u8) -> core::ops::Range<usize> {
+        let start = VECTORS.start + 16 * usize::from(number & 15);
+        start..start + 16
     }
 }
 
