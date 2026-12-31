@@ -1,5 +1,6 @@
 //! By the vendor, family, model and stepping that `cpuid` gives.
 
+pub mod buffers;
 pub mod leaks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

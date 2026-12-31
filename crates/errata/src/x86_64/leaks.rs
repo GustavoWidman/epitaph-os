@@ -1,10 +1,14 @@
 //! What a program can find out through the CPU that it may not read, and what
-//! the kernel sets against it, which are a few registers. It has none of the
-//! guards that cost time at each system call or switch, and says so.
+//! the kernel sets against it: a few registers, and what [`super::buffers`]
+//! clears. It has none of the other guards that cost time at each system call or
+//! switch, and says so.
 
 use core::fmt::{self, Write};
 
-use super::{Cpu, Vendor};
+use super::{
+    buffers::{Buffers, Guard},
+    Cpu, Vendor,
+};
 use crate::leaks::{Leak, NOT_AFFECTED, VULNERABLE};
 
 /// What a CPU says of itself, a word of `cpuid` each but for the last two.
@@ -27,7 +31,7 @@ pub struct Facts {
     pub extended21_ecx: u32,
     /// Whether a core runs more than one thread.
     pub has_threads: bool,
-    /// The revision of the microcode, where it counts: on Zen 2.
+    /// The revision of the microcode, where it counts: on AMD's CPUs.
     pub microcode: u32,
     /// `IA32_ARCH_CAPABILITIES`, or 0.
     pub capabilities: u64,
@@ -45,6 +49,8 @@ pub struct Registers {
     /// In AMD's `DE_CFG`.
     pub decode: u64,
     pub programs: Programs,
+    /// What [`Facts::buffers`] said, if the kernel does it.
+    pub buffers: Buffers,
 }
 
 /// How a program that asks is kept apart from others in what the CPU guesses
@@ -176,7 +182,7 @@ impl Cpu {
             (Vendor::Amd, 0x15 | 0x16) => RETBLEED,
             (Vendor::Amd, 0x17) | (Vendor::Hygon, 0x18) => RETBLEED | SRSO | VMSCAPE,
             (Vendor::Amd, 0x19) => SRSO | TSA | VMSCAPE,
-            (Vendor::Amd, 0x1a) => SRSO | VMSCAPE,
+            (Vendor::Amd, 0x1a) => SRSO | TSA | VMSCAPE,
             (Vendor::Intel, 6) => match self.model {
                 // Sandy Bridge and Ivy Bridge.
                 0x2a | 0x2d | 0x3e => VMSCAPE,
@@ -215,6 +221,11 @@ impl Cpu {
         }
     }
 
+    fn is_zen5(&self) -> bool {
+        let models = matches!(self.model, 0x00..=0x2f | 0x40..=0x4f | 0x60..=0x7f | 0xd0..=0xd7);
+        (self.vendor, self.family) == (Vendor::Amd, 0x1a) && models
+    }
+
     pub fn is_zen2(&self) -> bool {
         let models = matches!(self.model, 0x30..=0x4f | 0x60..=0x7f | 0x90 | 0x91 | 0xa0..=0xaf);
         (self.vendor, self.family) == (Vendor::Amd, 0x17) && models
@@ -239,7 +250,7 @@ impl Facts {
         self.capabilities & capability != 0
     }
 
-    fn is_guest(&self) -> bool {
+    pub(super) fn is_guest(&self) -> bool {
         self.leaf1_ecx & 1 << 31 != 0
     }
 
@@ -282,7 +293,7 @@ impl Facts {
         }
     }
 
-    fn has_rtm(&self) -> bool {
+    pub(super) fn has_rtm(&self) -> bool {
         self.leaf7_ebx & 1 << 11 != 0
     }
 
@@ -329,7 +340,13 @@ impl Facts {
                     && (self.is_guest() || listed(is::ITS))
             }
             Leak::Tsa => {
-                let is_safe = says(self.extended21_ecx, 1) && says(self.extended21_ecx, 2);
+                // The two kinds of Zen 3 and 4, and the one of Zen 5. A guest may
+                // move to another CPU, and goes by the bits alone.
+                let is_zen5 = self.cpu.is_zen5() || self.is_guest();
+                let is_zen3 = self.cpu.family == 0x19 || is_zen5;
+                let is_safe = (says(self.extended21_ecx, 1) && says(self.extended21_ecx, 2)
+                    || !is_zen3)
+                    && (says(self.extended21_ecx, 7) || !is_zen5);
                 let is_zen = is_amd && self.cpu.family >= 0x17;
                 self.cpu.vendor == Vendor::Amd
                     && !is_safe
@@ -406,9 +423,22 @@ impl Facts {
             }
             Leak::SpectreV2 => return self.tell_branches(set, programs_load_bpf, out),
             Leak::Mds => {
-                return write!(out, "{VULNERABLE}; SMT {}", self.threads());
+                let threads = match (self.threads(), set.buffers.mds) {
+                    ("vulnerable", guard) if guard.clears() && self.cpu.leaks_stores_alone() => {
+                        "mitigated"
+                    }
+                    (threads, _) => threads,
+                };
+                return write!(out, "{}; SMT {threads}", cleared(set.buffers.mds));
             }
             Leak::TsxAsyncAbort if !self.has_rtm() => "Mitigation: TSX disabled",
+            Leak::TsxAsyncAbort => return self.tell_cleared(set.buffers.tsx_async_abort, out),
+            Leak::MmioStaleData => return self.tell_cleared(set.buffers.mmio_stale_data, out),
+            Leak::RegisterFileDataSampling => match set.buffers.reg_file_data_sampling {
+                Guard::On => "Mitigation: Clear Register File",
+                guard => cleared(guard),
+            },
+            Leak::Tsa => cleared(set.buffers.tsa),
             Leak::ItlbMultihit => "Processor vulnerable",
             Leak::Srbds => self.random_numbers(),
             Leak::GatherDataSampling => self.gathers(),
@@ -420,6 +450,14 @@ impl Facts {
             }
             _ => VULNERABLE,
         })
+    }
+
+    fn tell_cleared(&self, guard: Guard, out: &mut dyn Write) -> fmt::Result {
+        out.write_str(cleared(guard))?;
+        match guard {
+            Guard::Off => Ok(()),
+            _ => write!(out, "; SMT {}", self.threads()),
+        }
     }
 
     fn threads(&self) -> &'static str {
@@ -509,6 +547,18 @@ impl Facts {
     }
 }
 
+/// What clearing the buffers makes of a leak.
+fn cleared(guard: Guard) -> &'static str {
+    match guard {
+        Guard::Off => VULNERABLE,
+        Guard::Missing => "Vulnerable: No microcode",
+        Guard::Tried => "Vulnerable: Clear CPU buffers attempted, no microcode",
+        Guard::On => "Mitigation: Clear CPU buffers",
+        Guard::Programs => "Mitigation: Clear CPU buffers: user/kernel boundary",
+        Guard::Guests => "Mitigation: Clear CPU buffers: VM",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -516,6 +566,7 @@ mod tests {
     use std::string::String;
 
     use super::*;
+    use crate::x86_64::buffers::{Wish, Wishes};
 
     const AVX: u32 = 1 << 28;
     const RDRAND: u32 = 1 << 30;
@@ -569,7 +620,10 @@ mod tests {
 
     fn told(facts: &Facts, leak: Leak, guards: bool) -> String {
         let mut text = String::new();
-        let set = facts.registers(guards);
+        let set = Registers {
+            buffers: facts.buffers(guards, &Wishes::default()),
+            ..facts.registers(guards)
+        };
         facts.tell(leak, &set, false, &mut text).unwrap();
         text
     }
@@ -599,10 +653,19 @@ mod tests {
                 V1,
                 (Leak::Meltdown, VULNERABLE),
                 (Leak::L1tf, VULNERABLE),
-                (Leak::Mds, "Vulnerable; SMT vulnerable"),
-                (Leak::TsxAsyncAbort, VULNERABLE),
+                (
+                    Leak::Mds,
+                    "Vulnerable: Clear CPU buffers attempted, no microcode; SMT vulnerable",
+                ),
+                (
+                    Leak::TsxAsyncAbort,
+                    "Vulnerable: Clear CPU buffers attempted, no microcode; SMT vulnerable",
+                ),
                 (Leak::ItlbMultihit, "Processor vulnerable"),
-                (Leak::MmioStaleData, VULNERABLE),
+                (
+                    Leak::MmioStaleData,
+                    "Vulnerable: Clear CPU buffers attempted, no microcode; SMT vulnerable",
+                ),
                 (Leak::Retbleed, VULNERABLE),
                 (Leak::GatherDataSampling, "Vulnerable: No microcode"),
                 (Leak::Srbds, "Mitigation: Microcode"),
@@ -678,7 +741,7 @@ mod tests {
                 V1,
                 (Leak::ReturnStackOverflow, VULNERABLE),
                 (Leak::StoreBypass, VULNERABLE),
-                (Leak::Tsa, VULNERABLE),
+                (Leak::Tsa, "Vulnerable: No microcode"),
                 (Leak::VmScape, VULNERABLE),
                 (
                     Leak::SpectreV2,
@@ -708,6 +771,131 @@ mod tests {
         cpu.has_threads = false;
         let alone = told(&cpu, Leak::ReturnStackOverflow, true);
         assert_eq!(alone, "Mitigation: SMT disabled");
+    }
+
+    /// Where a `verw` goes: before programs, guests and halts.
+    fn places(facts: &Facts, guards: bool, wishes: &Wishes) -> [bool; 3] {
+        let buffers = facts.buffers(guards, wishes);
+        [buffers.programs, buffers.guests, buffers.halts]
+    }
+
+    #[test]
+    fn buffers_of_zen() {
+        const CLEARS: &str = "Mitigation: Clear CPU buffers";
+        let none = Wishes::default();
+        // Zen 3 goes by the revision, which a guest does not know.
+        let mut cpu = facts(Vendor::Amd, 0x19, 0x21, 2);
+        cpu.microcode = 0x0a20_1210;
+        assert_eq!(told(&cpu, Leak::Tsa, true), "Vulnerable: No microcode");
+        assert_eq!(places(&cpu, true, &none), [false; 3]);
+        cpu.microcode += 1;
+        assert_eq!(told(&cpu, Leak::Tsa, true), CLEARS);
+        assert_eq!(places(&cpu, true, &none), [true; 3]);
+        assert_eq!(told(&cpu, Leak::Tsa, false), VULNERABLE);
+        assert_eq!(places(&cpu, false, &none), [false; 3]);
+        let tsa = |text| Wishes {
+            tsa: Wish::read(text),
+            ..Wishes::default()
+        };
+        for (text, guards, wanted) in [
+            ("off", true, [false; 3]),
+            ("on", false, [true; 3]),
+            ("user", true, [true, false, true]),
+            ("vm", true, [false, true, true]),
+            ("what", true, [true; 3]),
+        ] {
+            assert_eq!(places(&cpu, guards, &tsa(text)), wanted, "tsa={text}");
+        }
+        cpu.has_threads = false;
+        assert_eq!(places(&cpu, true, &none), [true, true, false]);
+        cpu.leaf1_ecx |= GUEST;
+        assert_eq!(places(&cpu, true, &none), [false; 3]);
+        cpu.extended21_eax = 1 << 5;
+        assert_eq!(told(&cpu, Leak::Tsa, true), CLEARS);
+
+        // The bits of a CPU without the leaks, one of which is Zen 5's alone.
+        let mut cpu = facts(Vendor::Amd, 0x19, 0x21, 2);
+        cpu.extended21_ecx = 0b110;
+        assert!(!cpu.has(Leak::Tsa));
+        cpu.leaf1_ecx |= GUEST;
+        assert!(cpu.has(Leak::Tsa));
+        cpu.extended21_ecx |= 1 << 7;
+        assert!(!cpu.has(Leak::Tsa));
+        let mut cpu = facts(Vendor::Amd, 0x1a, 0x44, 0);
+        cpu.extended21_ecx = 0b110;
+        assert!(cpu.has(Leak::Tsa));
+        assert!(!facts(Vendor::Amd, 0x1a, 0x50, 0).has(Leak::Tsa));
+        assert!(!facts(Vendor::Amd, 0x17, 0x71, 0).has(Leak::Tsa));
+    }
+
+    #[test]
+    fn buffers_of_intel() {
+        const MD_CLEAR: u32 = 1 << 10;
+        const FLUSH_L1D: u32 = 1 << 28;
+        const FB_CLEAR: u64 = 1 << 17;
+        let none = Wishes::default();
+        let off = |mds, tsx_async_abort, mmio_stale_data| Wishes {
+            mds,
+            tsx_async_abort,
+            mmio_stale_data,
+            ..Wishes::default()
+        };
+        // Skylake whose hypervisor does not say what the microcode has.
+        let mut cpu = facts(Vendor::Intel, 6, 0x5e, 3);
+        cpu.leaf1_ecx |= GUEST;
+        assert_eq!(cpu.buffers(true, &none).mds, Guard::Tried);
+        assert_eq!(places(&cpu, true, &none), [true; 3]);
+        assert_eq!(places(&cpu, false, &none), [false; 3]);
+
+        // With the microcode. Devices may see its buffers when it halts.
+        let mut cpu = facts(Vendor::Intel, 6, 0x5e, 3);
+        cpu.leaf7_ebx = RTM;
+        cpu.leaf7_edx = MD_CLEAR | FLUSH_L1D;
+        for leak in [Leak::Mds, Leak::TsxAsyncAbort, Leak::MmioStaleData] {
+            let text = told(&cpu, leak, true);
+            assert_eq!(text, "Mitigation: Clear CPU buffers; SMT vulnerable");
+        }
+        assert_eq!(places(&cpu, true, &none), [true; 3]);
+        // One guard brings the others along, unless all of them are off.
+        let one = off(Wish::Off, Wish::Off, Wish::None);
+        assert_eq!(cpu.buffers(true, &one).mds, Guard::On);
+        let all = off(Wish::Off, Wish::Off, Wish::Off);
+        assert_eq!(cpu.buffers(true, &all), Buffers::default());
+
+        // Ice Lake has no MDS, and stale data of devices is for guests alone.
+        let mut cpu = facts(Vendor::Intel, 6, 0x6a, 6);
+        cpu.capabilities = RDCL_NO | MDS_NO | TAA_NO | FB_CLEAR;
+        assert_eq!(places(&cpu, true, &none), [false, true, true]);
+        cpu.capabilities |= 1 << 14;
+        assert_eq!(places(&cpu, true, &none), [false, true, false]);
+
+        // Cascade Lake with TSX, whose microcode says that it clears, and does
+        // not before it has a register to turn TSX off.
+        let mut cpu = facts(Vendor::Intel, 6, 0x55, 7);
+        cpu.leaf7_ebx = RTM;
+        cpu.leaf7_edx = MD_CLEAR;
+        cpu.capabilities = RDCL_NO | MDS_NO | MMIO_NO;
+        assert_eq!(cpu.buffers(true, &none).tsx_async_abort, Guard::Tried);
+        cpu.capabilities |= TSX_CTRL;
+        assert_eq!(cpu.buffers(true, &none).tsx_async_abort, Guard::On);
+        assert_eq!(places(&cpu, true, &none), [true, true, false]);
+
+        // Gracemont.
+        let mut cpu = facts(Vendor::Intel, 6, 0xbe, 0);
+        cpu.capabilities = RDCL_NO | MDS_NO | TAA_NO;
+        let leak = Leak::RegisterFileDataSampling;
+        assert_eq!(told(&cpu, leak, true), "Vulnerable: No microcode");
+        assert_eq!(places(&cpu, true, &none), [false; 3]);
+        cpu.capabilities |= RFDS_CLEAR;
+        assert_eq!(told(&cpu, leak, true), "Mitigation: Clear Register File");
+        assert_eq!(places(&cpu, true, &none), [true, true, false]);
+
+        // Silvermont shows stores alone, and none to a thread that halts.
+        let mut cpu = facts(Vendor::Intel, 6, 0x37, 8);
+        cpu.leaf7_edx = MD_CLEAR;
+        let text = told(&cpu, Leak::Mds, true);
+        assert_eq!(text, "Mitigation: Clear CPU buffers; SMT mitigated");
+        assert_eq!(places(&cpu, true, &none), [true; 3]);
     }
 
     #[test]
