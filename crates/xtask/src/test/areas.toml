@@ -41,6 +41,7 @@ host = [
     "crates/*/src/*tests/",
     "crates/*/tests/",
     "!crates/kernel/",
+    "crates/kvm/",
     "crates/nfsd/",
     "crates/xtask/src/bench*",
     "crates/xtask/src/commands/host.rs",
