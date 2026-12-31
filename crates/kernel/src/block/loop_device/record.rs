@@ -28,7 +28,10 @@ use crate::{
     },
     device::Device,
     exec::HOST_PERSONALITY,
-    fs::places::{self, Places},
+    fs::{
+        overlays,
+        places::{self, Places},
+    },
     kexec::{
         memory::{bytes_of, list_of, push},
         programs::refused,
@@ -226,24 +229,26 @@ impl Backing {
         if let Some(why) = places::in_the_way(path) {
             return Some(format!("a file on {why}"));
         }
-        let filesystem = path.filesystem();
-        if !places::has_files(filesystem) {
+        let On::File(data) = &self.on else {
+            return None;
+        };
+        let filesystem = overlays::filesystem_with(path, &data.inode);
+        if !places::has_files(&filesystem) {
             let name = filesystem.name();
             return Some(format!(
                 "a file on {name}, which is neither on a disk nor in memory"
             ));
         }
-        self.has_news()
+        data.has_news()
             .then(|| "a file that lost data, which no flush of the disk has told of yet".into())
     }
+}
 
+impl Data {
     /// Whether the next flush fails for data that the file lost.
     fn has_news(&self) -> bool {
-        let On::File(data) = &self.on else {
-            return false;
-        };
-        let lost: Option<&WriteErrors> = data.inode.lost();
-        lost.is_some_and(|lost| lost.unheard(&data.told).is_some())
+        let lost: Option<&WriteErrors> = self.inode.lost();
+        lost.is_some_and(|lost| lost.unheard(&self.told).is_some())
     }
 }
 

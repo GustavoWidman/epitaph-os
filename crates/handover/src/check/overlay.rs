@@ -8,13 +8,13 @@ use super::{
     mounts::{filesystem_of, inode_at, keeps_numbers},
     rising,
     tmpfs::LONGEST_NAME,
-    Checked,
+    Checked, NO_FILE,
 };
 use crate::{
     order::sort_by_key,
     parts::{
         File, KernelFilesystem, LayerFile, NamedFile, Overlay, OverlayFile, OverlayFiles,
-        OverlayLayer, OverlayNumbers, To, Watches, OVERLAY, OVERLAY_ROOT,
+        OverlayLayer, OverlayNumbers, Place, To, Watches, OVERLAY, OVERLAY_ROOT,
     },
     section::Section,
     Error, Record, Why,
@@ -163,6 +163,50 @@ fn check_layer(record: &Record, layer: &OverlayLayer) -> Result<u32, &'static st
         true => Ok(filesystem),
         false => Err("a layer whose files are not found again"),
     }
+}
+
+/// The filesystem and the number of what holds the data of the file at `place`,
+/// or held them before they were copied if it `is_from_below`. That of an
+/// overlay is in one of its layers.
+pub fn data_at(
+    record: &Record,
+    place: &Place,
+    is_from_below: bool,
+) -> Result<(u32, u64), &'static str> {
+    let (mut filesystem, mut inode) = inode_at(record, place)?;
+    let mut is_from_below = is_from_below;
+    for _ in 0..=DEEPEST {
+        let Some(own) = find_overlay(record, filesystem) else {
+            return Ok((filesystem, inode));
+        };
+        let file = file_of(record, filesystem, inode).ok_or(NO_FILE)?;
+        let copy = file.upper.filter(|_| file.is_whole && !is_from_below);
+        let below = file.lower.last();
+        let (layer, number) = copy
+            .map(|copy| (0, copy))
+            .or(below.map(|below| (below.layer, below.inode)))
+            .ok_or("a file of no layer")?;
+        let layer = own.layers.get(layer as usize).ok_or(NO_LAYER)?;
+        // The next kernel asks as well, once it has taken the filesystems in
+        // memory out of the record.
+        let mount = find(&record.mounts, |mount| mount.number, layer.mount);
+        let mount = mount.ok_or("no such mount")?;
+        (filesystem, inode) = (filesystem_of(record, mount.mounted)?, number);
+        is_from_below = false;
+    }
+    Err("too many overlays on top of each other")
+}
+
+/// The file `number` of the overlay `filesystem`.
+fn file_of(record: &Record, filesystem: u32, number: u64) -> Option<&OverlayFile> {
+    let sections = &record.overlay_files;
+    let is_before = |section: &OverlayFiles| {
+        let first = section.files.first();
+        first.is_none_or(|first| (section.filesystem, first.number) <= (filesystem, number))
+    };
+    let at = sections.partition_point(is_before).checked_sub(1)?;
+    let section = Some(&sections[at]).filter(|own| own.filesystem == filesystem)?;
+    find(&section.files, |file| file.number, number)
 }
 
 /// Whether each source is one filesystem.

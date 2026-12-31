@@ -4,9 +4,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    each, exists, find, list_of,
-    mounts::{check_place, inode_at},
-    rising, sort_by_key, Checked, NO_FILE,
+    each, exists, find, list_of, mounts::check_place, overlay::data_at, rising, sort_by_key,
+    Checked, NO_FILE,
 };
 use crate::{
     parts::{
@@ -69,14 +68,14 @@ pub fn check(record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
-/// The number of the filesystem that the open file `number` is in, and that of
-/// its inode there.
+/// The number of the filesystem that has the data of the open file `number`, and
+/// that of their inode there. Those of a file of an overlay are in a layer.
 pub fn inode_of_file(record: &Record, number: u32) -> Result<(u32, u64), &'static str> {
     let file = find(&record.files, |file| file.number, number).ok_or(NO_FILE)?;
     let To::Node(node) = &file.to else {
         return Err("on what is no file of a filesystem");
     };
-    inode_at(record, &node.place)
+    data_at(record, &node.place, node.is_from_below)
 }
 
 /// The place among those on disks of the filesystem that the open file `number`
