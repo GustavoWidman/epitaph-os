@@ -57,6 +57,7 @@ pub(super) const TESTS: &[Test] = &[
     ("several", several),
     ("beside_changes", beside_changes),
     ("early_visitor", early_visitor),
+    ("slot_beside_changes", slot_beside_changes),
 ];
 
 /// A machine with one slot, and the program that owns it.
@@ -624,6 +625,45 @@ fn early_visitor() -> TestResult {
     };
     let owner = owner();
     visits.is_over.store(true, Ordering::Release);
+    join.wait(1)?;
+    owner
+}
+
+/// A slot goes while the owner takes its memory away. Whoever of the two comes
+/// first, the guest has none of it once the memory is gone.
+fn slot_beside_changes() -> TestResult {
+    let machine = Arc::new(Machine::new()?);
+    let (join, is_over) = (Join::new(), Arc::new(AtomicBool::new(false)));
+    let other = (machine.clone(), is_over.clone());
+    join.spawn(move || {
+        let (machine, is_over) = other;
+        while !is_over.load(Ordering::Acquire) {
+            for new in [slot(0, 0, 0, 0), slot(0, START, machine.base, PAGES)] {
+                let set = machine.memory.set_slot(new);
+                check(set.is_ok(), "a slot was refused")?;
+                sched::yield_now();
+            }
+        }
+        Ok(())
+    })?;
+    let owner = || {
+        let all = machine.own(0).as_u64()..machine.own(PAGES).as_u64();
+        for _ in 0..rounds_of_race(500) {
+            for page in (0..PAGES).step_by(16) {
+                // Without the slot there is a device.
+                check(machine.fault(page, true).is_ok(), "a fault failed")?;
+            }
+            let gone = machine
+                .mm
+                .advise(all.clone(), Advice::Discard { locked: false });
+            check(gone.is_ok(), "madvise failed")?;
+            check(machine.count(0..PAGES) == 0, "a guest has what is gone")?;
+            sched::yield_now();
+        }
+        Ok(())
+    };
+    let owner = owner();
+    is_over.store(true, Ordering::Release);
     join.wait(1)?;
     owner
 }
