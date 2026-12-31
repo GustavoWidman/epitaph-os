@@ -1,6 +1,6 @@
-//! Connections that a program serves in turns. A turn sends what the program
-//! has for any of them, hands it what arrived for any of them and waits if
-//! that is nothing, all in one call.
+//! Connections and sockets of datagrams that a program serves in turns. A turn
+//! sends what the program has for any of them, hands it what arrived for any of
+//! them and waits if that is nothing, all in one call.
 //!
 //! What arrives lies in memory of the queue that the program sees. The program
 //! has it until it says that it is done with it, and may send it on from
@@ -12,23 +12,26 @@ pub mod record;
 use alloc::sync::Weak;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
-    net::SocketAddr,
     ops::{Deref, Range, RangeInclusive},
     time::Duration,
 };
 
 use abi::{native::*, socket::SHUT_WR, Errno, OpenFlags, Pod};
-use buffer::{Share, Tail};
-use net::Bytes;
+use buffer::{Buffer, Share, Tail};
+use net::{Bytes, Payload};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
     pool::Pool,
-    served::{Connection, Gate, Served, What, READABLE},
+    served::{Connection, Datagrams, Gate, Served, What, READABLE},
 };
 use crate::{
     epoll::Epoll,
-    inet::tcp::{Take, TcpSocket, PIECES},
+    inet::{
+        tcp::{Take, TcpSocket, PIECES},
+        udp::UdpSocket,
+        Asked,
+    },
     mm::user::{Backing, Placement, Protection, Sharing, VmaName},
     netdev::doorbell,
     process::{self, rest, signal::Restart, RLIMIT_NOFILE},
@@ -37,12 +40,14 @@ use crate::{
         timer::{self, TimerKey},
     },
     sync::Mutex,
+    syscall::inet::send_from_queue,
     uaccess,
 };
 
 /// How many blocks a queue may have.
 const BLOCKS: RangeInclusive<u64> = 16..=1 << 14;
-/// How many bytes of one connection a program may have at a time.
+/// How many bytes of one handle a program may have at a time. The last run of
+/// datagrams may go past that.
 const CREDIT: usize = 512 << 10;
 /// Lent bytes up to this many are copied behind the others, as a share of
 /// their block would keep all of that.
@@ -58,6 +63,9 @@ const EVENTS: usize = 64;
 /// The most events that looking at one handle gives.
 const MOST_EVENTS: usize = PIECES + 2;
 const _: () = assert!(MOST_EVENTS as u64 <= FEWEST_EVENTS);
+/// What the last events of a look at a socket of datagrams may be: how many were
+/// lost, a run, and an error.
+const LAST_EVENTS: usize = 3;
 /// How many connections a look at a listener takes.
 const ACCEPTS: usize = 16;
 /// A handle has the place in these bits, and how often that was used in those
@@ -198,6 +206,10 @@ pub fn attach(queue_fd: i32, fd: i32, how: u32) -> Result<u64, Errno> {
                 false => What::Connection(Connection::new(socket, Some(file))),
             }
         }
+        DATAGRAMS => {
+            let socket = file.ops_as::<UdpSocket>().ok_or(Errno::ENOTSOCK)?;
+            What::Datagrams(Datagrams::new(socket, file))
+        }
         WATCH => {
             // One that may lead back here would never go away.
             if file.is_ops::<Queue>() || file.is_ops::<Epoll>() {
@@ -226,6 +238,7 @@ pub fn descriptor(queue_fd: i32, handle: u32) -> Result<u64, Errno> {
             }
         },
         What::Listener { _file: file, .. } => file.clone(),
+        What::Datagrams(Datagrams { file, .. }) => file.clone(),
         What::Watched { file, .. } => file.upgrade().ok_or(Errno::EBADF)?,
     };
     drop(state);
@@ -326,6 +339,14 @@ impl State {
         }
     }
 
+    /// The same for a socket of datagrams.
+    fn datagrams(&mut self, handle: u32) -> Option<&mut Datagrams> {
+        match &mut self.served(handle).ok()?.what {
+            What::Datagrams(datagrams) => Some(datagrams),
+            _ => None,
+        }
+    }
+
     /// The handle that what is at `index` has.
     fn handle(&self, index: u32) -> u32 {
         self.slots[index as usize].uses << INDEX_BITS | index
@@ -370,7 +391,7 @@ impl State {
         for event in core::mem::take(&mut self.unsaid) {
             if is_kept(&event) {
                 self.unsaid.push_back(event);
-            } else if event.kind == DATA {
+            } else if matches!(event.kind, DATA | RUN) {
                 // The program never had it.
                 let _ = self.share(event.at as usize / BLOCK, false);
             }
@@ -397,15 +418,17 @@ impl State {
         !(self.ready.is_empty() && self.events.is_empty() && self.unsaid.is_empty())
     }
 
-    /// The program is done with `count` bytes of the connection `handle`.
+    /// The program is done with `count` bytes of `handle`.
     fn give_credit(&mut self, handle: u32, count: usize) {
-        // One that is closed needs none.
-        let Ok(connection) = self.connection(handle) else {
-            return;
+        let held = match self.served(handle).map(|served| &mut served.what) {
+            Ok(What::Connection(connection)) => &mut connection.held,
+            Ok(What::Datagrams(datagrams)) => &mut datagrams.held,
+            // One that is closed needs none.
+            _ => return,
         };
-        let was_out = connection.held >= CREDIT;
-        connection.held = connection.held.saturating_sub(count);
-        if was_out && connection.held < CREDIT {
+        let was_out = *held >= CREDIT;
+        *held = held.saturating_sub(count);
+        if was_out && *held < CREDIT {
             self.look_soon(handle & INDEX);
         }
     }
@@ -556,8 +579,11 @@ impl Queue {
                 Ok(_) => {}
             }
             for (op, index) in some[..part].iter().zip(done..) {
-                if let Err(error) = self.carry_out(state, call, op) {
-                    state.events.push_back(refusal(op.handle, index, error));
+                if let Err(Refused { error, longest }) = self.carry_out(state, call, op) {
+                    state.events.push_back(Event {
+                        len: longest,
+                        ..refusal(op.handle, index, error)
+                    });
                 }
                 if op.credit > 0 {
                     state.give_credit(op.from, op.credit as usize);
@@ -571,7 +597,7 @@ impl Queue {
         Ok(())
     }
 
-    fn carry_out(&self, state: &mut State, call: &mut Call, op: &Op) -> Result<(), Errno> {
+    fn carry_out(&self, state: &mut State, call: &mut Call, op: &Op) -> Result<(), Refused> {
         match op.code & 0xff {
             SEND => {
                 let lent = match op.lent_len {
@@ -586,7 +612,10 @@ impl Queue {
                         Some(unsafe { share.bytes(range) })
                     }
                 };
-                self.send(state, op, lent)?;
+                match state.datagrams(op.handle).is_some() {
+                    true => self.send_run(state, op, lent)?,
+                    false => self.send(state, op, lent)?,
+                }
             }
             RELEASE => {
                 let (block, _) = self.find_lent(op.lent, 1)?;
@@ -618,7 +647,7 @@ impl Queue {
                 self.gate.set_waker(state.waker());
                 self.gate.head.echo(READABLE);
             }
-            _ => return Err(Errno::EINVAL),
+            _ => return Err(Errno::EINVAL.into()),
         }
         Ok(())
     }
@@ -676,6 +705,77 @@ impl Queue {
         };
         state.pieces = pieces;
         state.events.extend(said);
+        result
+    }
+
+    /// Sends a run of datagrams, or a single one, from the socket that `op` is
+    /// for.
+    fn send_run(&self, state: &mut State, op: &Op, lent: Option<Bytes>) -> Result<(), Refused> {
+        let datagrams = state.datagrams(op.handle).ok_or(Errno::EBADF)?;
+        let socket = &datagrams.socket;
+        let mut asked = Asked {
+            // Not what the socket has for others.
+            segment: Some(0),
+            ..Asked::default()
+        };
+        let mut to = None;
+        let (mut from, mut own) = (op.data, op.data_len as usize);
+        if op.code & LABELED != 0 {
+            own = own.checked_sub(size_of::<Label>()).ok_or(Errno::EINVAL)?;
+            let label: Label = uaccess::read(from)?;
+            from += size_of::<Label>() as u64;
+            if label.ecn > 3 {
+                return Err(Errno::EINVAL.into());
+            }
+            asked.ecn = Some(label.ecn);
+            // No datagram is longer than that.
+            asked.segment = Some(label.each.try_into().unwrap_or(0));
+            if let Some((peer, local)) = label.names.ends() {
+                asked.source = Some(local.ip()).filter(|ip| !ip.is_unspecified());
+                if !socket.is_connected() {
+                    to = Some(send_from_queue(socket, peer, &mut asked)?);
+                }
+            }
+        }
+        let refused = |error| Refused {
+            error,
+            longest: match error {
+                Errno::EMSGSIZE => socket.longest_packet(to).map_or(0, |[_, own]| own as u32),
+                _ => 0,
+            },
+        };
+        let len = own + lent.as_ref().map_or(0, |lent| lent.len());
+        if len > usize::from(u16::MAX) {
+            return Err(refused(Errno::EMSGSIZE));
+        }
+        let copied = lent.as_ref().filter(|_| self.pool.is_low());
+        let mut data = Payload::new();
+        if own > 0 || copied.is_some() {
+            let room = own + copied.map_or(0, |lent| lent.len());
+            let mut room = Buffer::try_new(room).ok_or(Errno::ENOMEM)?;
+            if uaccess::append_from_user(&mut room, from, own) < own {
+                return Err(Errno::EFAULT.into());
+            }
+            copied.inspect(|lent| room.extend(lent));
+            data.push(room.freeze());
+        }
+        if copied.is_none() {
+            data.push(lent.unwrap_or_default());
+        }
+        let result = socket.send_run(data, to, &asked);
+        let is_behind = match result {
+            Ok(has_room) => !has_room,
+            Err(Errno::ENOBUFS) => !socket.is_caught_up(),
+            Err(_) => false,
+        };
+        let result = result.map(|_| ()).map_err(refused);
+        if is_behind && !core::mem::replace(&mut datagrams.is_behind, true) {
+            state.events.push_back(Event {
+                kind: BEHIND,
+                handle: op.handle,
+                ..Event::default()
+            });
+        }
         result
     }
 
@@ -775,6 +875,7 @@ impl Queue {
                 let socket = socket.clone();
                 return self.accept(state, index, &socket, batch);
             }
+            What::Datagrams(_) => return self.look_at_datagrams(state, handle, batch),
             What::Watched { file, .. } => {
                 let value = file.upgrade().map_or(0, |file| file.poll().0);
                 if value != 0 {
@@ -901,6 +1002,106 @@ impl Queue {
         told
     }
 
+    /// Lends the program `bytes`, which are in the queue's memory, and returns
+    /// where they are there.
+    fn lend(&self, state: &mut State, bytes: Bytes) -> u64 {
+        let home = Arc::as_ptr(&self.pool).cast::<()>();
+        let (block, start) = bytes.place_in(home).expect("it is from there");
+        state.lend(block, bytes);
+        u64::from(block) * BLOCK as u64 + u64::from(start)
+    }
+
+    /// Lends the program the datagrams that came for `handle`, as many as there
+    /// is room for. If others wait for their turn, it is a block of them.
+    fn look_at_datagrams(&self, state: &mut State, handle: u32, batch: &mut Batch) {
+        let index = handle & INDEX;
+        let most = match state.ready.is_empty() {
+            true => CREDIT,
+            false => BLOCK,
+        };
+        let of = |kind, value| Event {
+            kind,
+            handle,
+            value,
+            ..Event::default()
+        };
+        let datagrams = state.datagrams(handle).expect("looked up by the caller");
+        let socket = datagrams.socket.clone();
+        if datagrams.is_behind && socket.is_caught_up() {
+            datagrams.is_behind = false;
+            batch.add(of(ROOM, 0));
+        }
+        let (mut held, mut lost) = (datagrams.held, datagrams.lost);
+        let mut drops = datagrams.drops;
+        if held >= CREDIT {
+            return;
+        }
+        let mut taken = core::mem::take(&mut datagrams.taken);
+        let mut has_more = socket.take_all(&mut taken);
+        let mut is_starved = false;
+        let mut told = 0;
+        while held < CREDIT && told < most && batch.takes(LAST_EVENTS) {
+            let (next, too_long) = taken.next_run();
+            lost += too_long;
+            let Some(next) = next else {
+                break;
+            };
+            let whole = size_of::<Label>() + next.run.len;
+            let Some(mut room) = self.pool.buffer_in(&mut state.tail, whole) else {
+                is_starved = true;
+                break;
+            };
+            lost += next.drops.wrapping_sub(drops.unwrap_or(next.drops));
+            drops = Some(next.drops);
+            if lost != 0 {
+                batch.add(of(LOST, core::mem::take(&mut lost)));
+            }
+            let label = Label {
+                names: Names::new(next.from, next.to),
+                each: match next.run.count {
+                    1 => 0,
+                    _ => next.run.each as u32,
+                },
+                ecn: next.ecn,
+                ..Label::default()
+            };
+            room.extend(label.as_bytes());
+            socket.hand_out(&mut taken, &next, &mut room);
+            held += whole;
+            told += whole;
+            batch.add(Event {
+                at: self.lend(state, room.freeze()),
+                len: next.run.len as u32,
+                ..of(RUN, next.run.count as u32)
+            });
+        }
+        if let Some(error) = taken.trouble() {
+            let longest = match error {
+                Errno::EMSGSIZE => socket
+                    .longest_packet(None)
+                    .map_or(0, |[path, _]| path as u64),
+                _ => 0,
+            };
+            batch.add(Event {
+                at: longest,
+                ..of(TROUBLE, error as u32)
+            });
+        }
+        if !taken.is_empty() {
+            socket.put_back(&mut taken);
+            has_more = true;
+        }
+        let datagrams = state.datagrams(handle).expect("as above");
+        datagrams.taken = taken;
+        (datagrams.held, datagrams.lost) = (held, lost);
+        datagrams.drops = drops;
+        if is_starved {
+            state.look_later(index);
+        } else if has_more && held < CREDIT {
+            state.look_soon(index);
+        }
+    }
+
     fn accept(&self, state: &mut State, index: u32, listener: &Arc<TcpSocket>, batch: &mut Batch) {
         let handle = state.handle(index);
         for _ in 0..ACCEPTS {
@@ -931,26 +1132,36 @@ impl Queue {
                 socket.release();
                 continue;
             };
-            room.extend(names(peer, socket.local_address()).as_bytes());
+            room.extend(Names::new(peer, socket.local_address()).as_bytes());
             let new = What::Connection(Connection::new(socket.clone(), None));
             let Ok(value) = self.serve(state, new) else {
                 socket.release();
                 continue;
             };
-            let bytes = room.freeze();
-            let home = Arc::as_ptr(&self.pool).cast::<()>();
-            let (block, start) = bytes.place_in(home).expect("it is from there");
             batch.add(Event {
                 kind: ACCEPTED,
                 handle,
-                at: u64::from(block) * BLOCK as u64 + u64::from(start),
-                len: bytes.len() as u32,
+                at: self.lend(state, room.freeze()),
+                len: size_of::<Names>() as u32,
                 value,
             });
-            state.lend(block, bytes);
         }
         // There may be more.
         state.look_soon(index);
+    }
+}
+
+/// Why an op was not carried out.
+struct Refused {
+    error: Errno,
+    /// The longest packet that the path of a datagram takes, if it was too long,
+    /// or 0.
+    longest: u32,
+}
+
+impl From<Errno> for Refused {
+    fn from(error: Errno) -> Refused {
+        Refused { error, longest: 0 }
     }
 }
 
@@ -1005,28 +1216,6 @@ fn copy_in(
     Ok(())
 }
 
-fn names(peer: SocketAddr, local: SocketAddr) -> Names {
-    let bytes = |address: SocketAddr| match address {
-        SocketAddr::V4(address) => {
-            let mut bytes = [0; 16];
-            bytes[..4].copy_from_slice(&address.ip().octets());
-            (bytes, 0)
-        }
-        SocketAddr::V6(address) => (address.ip().octets(), address.scope_id()),
-    };
-    let ((peer_bytes, peer_scope), (local_bytes, local_scope)) = (bytes(peer), bytes(local));
-    Names {
-        peer: peer_bytes,
-        local: local_bytes,
-        peer_port: peer.port(),
-        local_port: local.port(),
-        version: if peer.is_ipv4() { 4 } else { 6 },
-        reserved: 0,
-        peer_scope,
-        local_scope,
-    }
-}
-
 /// Events on their way to a program.
 struct Batch {
     events: [Event; EVENTS],
@@ -1049,6 +1238,11 @@ impl Batch {
 
     fn has_room(&self, count: usize) -> bool {
         self.written + self.count + count <= self.most
+    }
+
+    /// Whether `count` events can be added before any is written.
+    fn takes(&self, count: usize) -> bool {
+        self.has_room(count) && self.count + count <= EVENTS
     }
 
     /// Writes what there is, unless `count` events can be added before that.

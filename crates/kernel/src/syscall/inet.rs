@@ -1948,15 +1948,7 @@ fn send_datagram(
     let to = match to {
         None => None,
         Some(to) => match Argument::of(to)?.target(socket.family(), true)? {
-            Target::Address(address) => {
-                let to = peer(socket, address)?;
-                let to = match watches_sockets() {
-                    true => peer(socket, programs::send(socket, address, &mut asked)?)?,
-                    false => to,
-                };
-                name_link(socket, to, &mut asked)?;
-                Some(inet::scoped(to, 0))
-            }
+            Target::Address(address) => Some(send_to(socket, address, &mut asked)?),
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
     };
@@ -1973,6 +1965,41 @@ fn send_datagram(
             raw.send(&source.gather(0, length)?, to, &asked, nonblocking)
         }
     }
+}
+
+/// Where a datagram goes that `socket` sends to `address`. The interface that
+/// this names is `asked` for then.
+fn send_to(socket: &Socket, address: SocketAddr, asked: &mut Asked) -> Result<SocketAddr> {
+    let to = peer(socket, address)?;
+    let to = match watches_sockets() {
+        true => peer(socket, programs::send(socket, address, asked)?)?,
+        false => to,
+    };
+    name_link(socket, to, asked)?;
+    Ok(inet::scoped(to, 0))
+}
+
+/// The same for what a queue of the caller sends, if the caller may.
+pub fn send_from_queue(
+    socket: &Arc<UdpSocket>,
+    address: SocketAddr,
+    asked: &mut Asked,
+) -> Result<SocketAddr> {
+    let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+    let may_send = process::with_cred(|cred| {
+        let domain = cred.domain.as_ref();
+        let domain = domain.filter(|domain| domain.handles_port(right));
+        domain.is_none_or(|domain| domain.allows_port(right, address.port()))
+    });
+    if !may_send {
+        return Err(Errno::EACCES);
+    }
+    let ip = net::ip::unmap(address.ip());
+    if socket.family == Family::V4 && ip.is_ipv6() {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    let address = inet::scoped(SocketAddr::new(ip, address.port()), scope(address));
+    send_to(&Socket::Udp(socket.clone()), address, asked)
 }
 
 /// How many of the `total` bytes of a datagram `socket` has to look at. IPv4

@@ -31,9 +31,9 @@ What arrives lies in memory of the queue that the program can read. The kernel l
 | Call | |
 | --- | --- |
 | `queue(bytes, place)` | Makes a queue that holds up to `bytes` of what arrived, between 1 MiB and 1 GiB, maps its memory, writes a `Place` with the address and the length, and returns a descriptor. It is closed on `execve`. |
-| `attach(queue, fd, how)` | Serves what `fd` names and returns its handle. With `how` 0 that is a TCP socket that is connected or listens. The queue keeps it open, so the descriptor can be closed. One queue at a time serves a connection, and `EBUSY` says that one does. With `WATCH` it is anything that `poll` takes, which the queue does not keep open: the program closes the handle, as nothing says when the file is gone. |
+| `attach(queue, fd, how)` | Serves what `fd` names and returns its handle. With `how` 0 that is a TCP socket that is connected or listens. The queue keeps it open, so the descriptor can be closed. One queue at a time serves a connection, and `EBUSY` says that one does. With `DATAGRAMS` it is a UDP socket, which the queue keeps open too ([below](#datagrams)). With `WATCH` it is anything that `poll` takes, which the queue does not keep open: the program closes the handle, as nothing says when the file is gone. |
 | `turn(queue, ops, op_count, events, event_count, patience)` | Carries out the ops in order, writes events and returns how many. If there are none, it waits for up to `patience` nanoseconds, or without an end if that is negative. A signal ends the wait with 0, and so does the start of a [next kernel](boot.md#programs-that-go-on-under-the-next-kernel), once each. There has to be room for at least 32 events (`FEWEST_EVENTS`), or for none to carry out ops without waiting. |
-| `descriptor(queue, handle)` | A new Linux descriptor of a connection or a listener, for `getsockopt` and the like. The queue goes on to serve it. |
+| `descriptor(queue, handle)` | A new Linux descriptor of a connection, a listener or a UDP socket, for `getsockopt` and the like. The queue goes on to serve it. |
 
 A handle names one thing for as long as the queue serves it. Its low 20 bits, `INDEX`, are a small number that no other handle has at the same time, so a program can keep its connections in a table. The bits above change when the number is used again.
 
@@ -78,11 +78,50 @@ An op that cannot be carried out gives `REFUSED`, and the others go on. A `SEND`
 | `ACCEPTED` | Somebody connected to a listener. The connection has the handle `value` and is served already. `Names` with both addresses are lent. |
 | `READY` | What is watched is ready for the bits of `poll` in `value`. It comes once each time that something happens, as with `EPOLLET`. |
 | `REFUSED` | The op at index `at` of the turn failed with `value`. |
+| `RUN`, `LOST`, `TROUBLE` | Of [datagrams](#datagrams) only. |
 | `WOKEN` | Somebody sent `WAKE`. |
 
 After the turn that closes a handle nothing is said of it any more, other than which ops were refused and who connected before that. Events that could not be written, for which a turn fails with `EFAULT`, come with the next turn.
 
 A queue serves up to as many handles as the process may have descriptors (`RLIMIT_NOFILE`). Connections past that wait in the listener until a handle is closed.
+
+### Datagrams
+
+`attach` with `DATAGRAMS` serves a UDP socket of IPv4 or IPv6, connected or not, alone at its port or with others. A kernel that cannot do this fails with `EINVAL`. What the program set on the socket before stays in force (`IP_TOS`, `IP_MTU_DISCOVER`, `SO_RCVBUF` and so on). It need not ask for `UDP_GRO`, `UDP_SEGMENT`, `IP_PKTINFO` or `IP_RECVTOS`, as the queue always says what these are about.
+
+Datagrams come and go in runs. A run is some that follow each other between the same two ends, all of one length but for the last, which may be shorter. It has a `Label` of 64 bytes:
+
+| Field | |
+| --- | --- |
+| `names` | `Names`, as with `ACCEPTED`: `peer` is who sent the run or who gets it, `local` the address here. A socket of IPv6 has IPv4 peers under their IPv4 addresses, with `version` 4. |
+| `each` | How long each datagram is, or 0 for a single one. |
+| `ecn` | The two bits of ECN in the IP headers. |
+
+| Event | |
+| --- | --- |
+| `RUN` | `value` datagrams arrived. Their label is at `at` in the queue's memory and their `len` bytes are right behind it, at `at + 64`. An empty datagram is a run of its own. |
+| `LOST` | `value` datagrams were dropped since the last run, as the socket was full. It comes right before the next run, and not without one. |
+| `TROUBLE` | An ICMP message said that something did not get there that a connected socket sent, with the error `value`: `ECONNREFUSED`, `EHOSTUNREACH` and so on. It comes after everything that had arrived before, and the handle goes on. With `EMSGSIZE`, `at` is the longest IP packet that the path takes. |
+| `BEHIND`, `ROOM` | The send buffer of the socket is full; half of it is free. |
+
+There is no `ERROR` and no `END`. A run has up to 512 datagrams (`MOST_RUN`), and with its label it fits in a block of 64 KiB. A single datagram of more than 65,472 bytes (`LONGEST_RUN`), which only fragments or `lo` can carry, does not, and counts as lost.
+
+| Op | |
+| --- | --- |
+| `SEND` | Sends `data` and then `lent` as one datagram to the peer of a connected socket. |
+| `SEND` with `LABELED` | `data` begins with a label, whose length `data_len` includes. What is behind it, and then `lent`, is a run, which is cut every `each` bytes. It goes to `peer`, or to the peer of a connected socket whatever the label says. It comes from `local`, or from an address that the kernel picks if that is all zeros. The port is always the socket's own. A connected socket takes a label without names (`version` 0). |
+
+So the label that came with a run is right for an answer as it is, but for `each` and `ecn`. What was sent to a multicast or broadcast address has that as its `local`, which nothing can be sent from: an answer to it needs zeros there. A program passes a run on by a label of its own in `data` and the bytes at `at + 64` in `lent`, and nobody copies them.
+
+A run is sent whole or refused whole, before any of it goes out. `REFUSED` has the error that `sendmsg` would fail with. For `EMSGSIZE`, `len` is the longest IP packet that the path takes. A run whose datagrams are too long for the path goes out as if each of them had been sent alone: in fragments, or refused, as `IP_MTU_DISCOVER` says. What cannot leave yet waits in the send buffer. Past the size of that `BEHIND` asks the program to stop, and past twice the size a run is refused with `ENOBUFS` and gone. An error that an ICMP message brought never keeps anything from being sent, as it does with `sendmsg`.
+
+`RELEASE`, `GIVES`, `from` and `credit` are as with a connection. A run counts for its bytes and the 64 of the label (`Event::credit`). Once 512 KiB of a handle are lent, what arrives waits in the socket, and is dropped there when that is full.
+
+A turn that looks at several sockets takes up to a block from each before it goes round again, so one that gets a lot does not keep others waiting.
+
+A socket can go from one process to another while others send to it. The old one asks for a `descriptor`, closes the handle and passes the descriptor on, and the new one attaches it. Until the old one closed the handle that fails with `EBUSY`. `sendmsg` on the descriptor of the old process goes on to work for late answers. What the queue has not told of by then stays in the socket for whoever reads it next.
+
+A [next kernel](boot.md#programs-that-go-on-under-the-next-kernel) cannot go on with a queue that serves datagrams.
 
 ## An echo server
 
@@ -170,5 +209,6 @@ At 64 KiB and above the origin's CPU is the limit. All of this is between socket
 - `queue.rs` has the handles, the ops and the events. `State::lent` counts for each block how much of it the program has, so a program can give back only what it was lent.
 - `queue/record.rs` writes down a queue for the next kernel and makes it again there: its handles, what the program has of each block, and the events that no turn has written. Only blocks of which the program has something are copied.
 - `inet/tcp/turns.rs` is the side of the socket: it hands out what arrived as shared slices and takes slices to send.
+- `inet/udp/turns.rs` is the same for datagrams. A look exchanges the full inbox of a socket for an empty one, so the lock of the socket is held for a moment however much is there. The datagrams are then copied into the queue's memory behind each other, 64 bytes apart at the most and with one label for each run, and what finds no room goes back in front of what arrived since.
 
 Two connected sockets of one machine exchange buffers without segments ([architecture.md](architecture.md#tcpip-with-interfaces)). Whoever writes to a connection that a queue serves at the other end copies its bytes straight into that queue's memory, whatever call it makes, so they are copied once on their way in. What comes from a network card, or passes a packet filter first, is copied into the queue's memory when the queue looks at it.

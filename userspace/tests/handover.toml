@@ -22,6 +22,7 @@ refused = [
 
     # Sockets.
     "leads to a UDP socket that has a datagram that waits for the rest of it",
+    "leads to a queue that serves datagrams",
     "leads to a netlink socket that gets what a packet filter logs",
     "leads to a netlink socket that has more of a list than its program has read",
 

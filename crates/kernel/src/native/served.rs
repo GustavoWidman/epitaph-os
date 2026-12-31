@@ -13,7 +13,10 @@ use vfs::{OpenFile, PollEvents, PollHead, WatchPlace, Watcher};
 
 use super::pool::Pool;
 use crate::{
-    inet::tcp::TcpSocket,
+    inet::{
+        tcp::TcpSocket,
+        udp::{turns::Taken, UdpSocket},
+    },
     poll::Head,
     sched::timer::{Expiry, TimerKey},
     sync::IrqSpinLock,
@@ -160,6 +163,7 @@ pub enum What {
         /// Keeps it open.
         _file: Arc<OpenFile>,
     },
+    Datagrams(Datagrams),
     /// A file that the program wants to hear of.
     Watched {
         file: Weak<OpenFile>,
@@ -181,6 +185,39 @@ pub struct Connection {
     pub unsaid: Option<Errno>,
     /// The program knows what the connection failed with.
     pub has_failed: bool,
+}
+
+/// A UDP socket.
+pub struct Datagrams {
+    pub socket: Arc<UdpSocket>,
+    /// Keeps it open.
+    pub file: Arc<OpenFile>,
+    /// How many of its bytes the program has, with the labels.
+    pub held: usize,
+    /// The program was told to wait before it sends more.
+    pub is_behind: bool,
+    /// How many datagrams the socket had dropped before the last that the
+    /// program knows of, if it knows of any.
+    pub drops: Option<u32>,
+    /// How many were dropped beside those, which the program does not know of.
+    pub lost: u32,
+    /// Empty, for what a look at the socket takes. Both exchange their room, so
+    /// each handle has its own: what one of them once needed is not for all.
+    pub taken: Taken,
+}
+
+impl Datagrams {
+    pub fn new(socket: Arc<UdpSocket>, file: Arc<OpenFile>) -> Datagrams {
+        Datagrams {
+            socket,
+            file,
+            held: 0,
+            is_behind: false,
+            drops: None,
+            lost: 0,
+            taken: Taken::default(),
+        }
+    }
 }
 
 impl Connection {
@@ -206,19 +243,27 @@ impl Connection {
 
 impl Served {
     /// Starts to serve `what`, as number `index` of the queue that has `gate`
-    /// and `pool`. Fails with `EBUSY` for a connection that a queue serves
-    /// already.
+    /// and `pool`. Fails with `EBUSY` for a connection or a socket of datagrams
+    /// that a queue serves already.
     pub fn new(
         index: u32,
         gate: &Arc<Gate>,
         pool: &Arc<Pool>,
         what: What,
     ) -> Result<Served, Errno> {
-        if let What::Connection(Connection { socket, .. }) = &what {
-            if socket.is_served_from_now(true) {
-                return Err(Errno::EBUSY);
+        match &what {
+            What::Connection(Connection { socket, .. }) => {
+                if socket.is_served_from_now(true) {
+                    return Err(Errno::EBUSY);
+                }
+                socket.receive_in(Some(pool));
             }
-            socket.receive_in(Some(pool));
+            What::Datagrams(Datagrams { socket, .. }) => {
+                if socket.is_served_from_now(true) {
+                    return Err(Errno::EBUSY);
+                }
+            }
+            What::Listener { .. } | What::Watched { .. } => {}
         }
         let served = Served {
             bell: Bell::new(index, gate),
@@ -237,6 +282,9 @@ impl Served {
         match &self.what {
             What::Connection(Connection { socket, .. }) | What::Listener { socket, .. } => {
                 socket.head().watch(place, bell, TcpSocket::NEWS)
+            }
+            What::Datagrams(Datagrams { socket, .. }) => {
+                socket.head().watch(place, bell, UdpSocket::NEWS)
             }
             What::Watched { head, .. } => {
                 // Others that watch the file have to hear as well.
@@ -259,6 +307,10 @@ impl Served {
                 }
             }
             What::Listener { socket, .. } => socket.head().unwatch(place),
+            What::Datagrams(Datagrams { socket, .. }) => {
+                socket.head().unwatch(place);
+                socket.is_served_from_now(false);
+            }
             What::Watched { head, .. } => head.unwatch(place),
         }
     }
