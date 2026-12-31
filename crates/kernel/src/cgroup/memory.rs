@@ -80,6 +80,9 @@ pub struct Owner {
     /// it.
     number: AtomicU32,
     group: Id,
+    /// The group that what is written of the account's pages counts for, 0 for
+    /// none, or [`ABOVE`].
+    io_group: AtomicU64,
     /// How many [`Payer`]s have the account.
     payers: AtomicU32,
     /// What the account's pages have beside its objects.
@@ -92,6 +95,10 @@ pub struct Owner {
     /// account's last pages back.
     pub files: AtomicU64,
 }
+
+/// [`Owner::io_group`] of an account whose group is gone or counts no memory any
+/// more: what is left of its pages counts as those of the account above it.
+const ABOVE: Id = Id::MAX;
 
 impl Owner {
     pub fn number(&self) -> u32 {
@@ -166,6 +173,7 @@ pub fn open(group: Id, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
     let owner = Owner {
         number: AtomicU32::new(0),
         group,
+        io_group: AtomicU64::new(ABOVE),
         payers: AtomicU32::new(0),
         loose: Loose::new(),
         claims: AtomicBool::new(false),
@@ -221,6 +229,7 @@ fn enter(account: &Arc<Account>) -> Entry {
 /// those above it.
 pub fn close(account: &Account) {
     debug_assert_eq!(account.owner.payers.load(Ordering::Relaxed), 0);
+    account.owner.io_group.store(ABOVE, Ordering::Relaxed);
     empty_stocks(account);
     let number = account.owner.number();
     mm::empty_bytes(|ahead| ahead == number);
@@ -805,6 +814,25 @@ pub fn is_number_within(number: u32, account: &Account) -> bool {
 /// The number of the account that the page at `frame` is charged to.
 pub fn number_of(frame: PhysAddr) -> u32 {
     number_in(frame::page_info(frame).note())
+}
+
+/// Has what is written of the pages of `account` count for `group`, or for none
+/// if that is 0. It is called with the hierarchy, while the account's group is
+/// there.
+pub(super) fn count_io_for(account: &Account, group: Id) {
+    account.owner.io_group.store(group, Ordering::Relaxed);
+}
+
+/// The group that writing the page at `frame`, which the caller holds, counts
+/// for, or 0.
+pub fn io_group_of(frame: PhysAddr) -> Id {
+    let number = number_of(frame);
+    if number == 0 {
+        return 0;
+    }
+    let groups = held(number).upward();
+    let mut groups = groups.map(|account| account.owner.io_group.load(Ordering::Relaxed));
+    groups.find(|&group| group != ABOVE).unwrap_or(0)
 }
 
 /// The accounts that the pages of one file were ever charged to, in short:

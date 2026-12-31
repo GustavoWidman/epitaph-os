@@ -250,7 +250,12 @@ impl Area {
     }
 
     fn transfer(&self, slots: impl Iterator<Item = (u32, PhysAddr)>, op: Op) -> bool {
-        let mut batch = Batch::new(&self.device);
+        // A page comes back for whoever asks for it, and goes for whoever it is
+        // charged to.
+        let mut batch = match op {
+            Op::Read => Batch::new(&self.device),
+            _ => Batch::new(&self.device).paid_by_pages(),
+        };
         for (slot, frame) in slots {
             let segment = segment_of(frame);
             let sector = self.sector(slot);

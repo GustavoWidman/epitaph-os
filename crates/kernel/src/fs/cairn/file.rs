@@ -23,7 +23,7 @@ use crate::{
         Batch, Op,
     },
     cgroup::memory::{self, Choice},
-    mm::{contents, Row},
+    mm::{contents, PhysAddr, Row},
     process, sched,
     sync::MutexGuard,
 };
@@ -323,11 +323,17 @@ impl Node {
                 // The volume takes the checksums of this copy, as programs
                 // may store to the pages meanwhile.
                 let count = most.min(all.end - start);
+                // As a run goes out in one piece, the first page says for whom.
+                let mut payer = 0;
                 let blocks = self.shared.writes.blocks(count, |index, copy| {
                     let index = start + index;
                     let Lookup::Ready(page) = self.pages.get(index) else {
                         return Err(Errno::EIO);
                     };
+                    if index == start {
+                        let frame = PhysAddr::new(cache::page_address(&page, 0));
+                        payer = memory::io_group_of(frame);
+                    }
                     let len = PAGE.min(size - index * PAGE) as usize;
                     cache::store(copy, 0, contents::bytes(&page, 0..len));
                     contents::fill(copy, len..PAGE_SIZE, |rest| rest.fill(0));
@@ -372,7 +378,9 @@ impl Node {
                 let before = self.shared.writes.sent();
                 self.change_data(&mut volume, |volume| {
                     let first = run.start as usize;
-                    volume.store_blocks(self.id, first, &blocks, len, mtime, is_promised)
+                    volume.paid_by(payer, |volume| {
+                        volume.store_blocks(self.id, first, &blocks, len, mtime, is_promised)
+                    })
                 })?;
                 let after = self.shared.writes.sent();
                 if after != before {
@@ -1299,7 +1307,10 @@ impl Node {
             let is_promised = promised.count != 0;
             let stored = self.change_data(&mut volume, |volume| {
                 let first = pages.start as usize;
-                volume.store_blocks(self.id, first, &blocks, data.len(), Some(now), is_promised)
+                volume.paid_by(process::io_group(), |volume| {
+                    let time = Some(now);
+                    volume.store_blocks(self.id, first, &blocks, data.len(), time, is_promised)
+                })
             });
             if stored.is_ok() {
                 self.stamped(&mut volume, true, Stamps::Both);

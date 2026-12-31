@@ -49,7 +49,7 @@ use vfs::{Dev, Page, PollEvents, Watcher, WriteErrors};
 use crate::{
     device::{self, Device, What},
     kprintln, log,
-    mm::PAGE_SIZE,
+    mm::{PhysAddr, PAGE_SIZE},
     sched::{self, WaitQueue},
     sync::{IrqSpinLock, Mutex},
     time::{self, Instant},
@@ -631,12 +631,30 @@ impl BlockDevice {
     }
 
     /// Starts to discard the sectors of `runs`, each a start and a length.
-    /// Nobody may write to them before the completion.
+    /// Nobody may write to them before the completion. They are what a
+    /// filesystem let go of for anybody, so they count for no group.
     pub fn discard(
         &self,
         runs: impl IntoIterator<Item = (u64, u64)>,
     ) -> Result<Arc<Completion>, Errno> {
-        Ok(self.erasure(Op::Discard, runs)?.submit())
+        Ok(self.erasure(Op::Discard, runs)?.paid_by(0).submit())
+    }
+
+    /// Counts `bytes` for the control group `group`, if it is not 0, as one
+    /// request. They are its share of a write that counts for nobody, as when a
+    /// filesystem has data of several groups in one record of its log. A mapped
+    /// disk on one other passes it on to that. Of one on several, nobody knows
+    /// which has the bytes.
+    pub fn count_share(&self, group: Id, bytes: u64) {
+        if group == 0 {
+            return;
+        }
+        let mut sent = Counts::default();
+        (sent.requests[1], sent.bytes[1]) = (1, bytes);
+        self.disk.stats.count(group, sent);
+        if let Some(lower) = self.disk.mapped().and_then(|disk| disk.only_below()) {
+            lower.count_share(group, bytes);
+        }
     }
 
     /// The requests that erase the sectors of `runs`.
@@ -931,6 +949,16 @@ impl Segment {
     }
 }
 
+/// The control group that requests count for, 0 for none.
+#[derive(Clone, Copy)]
+enum Payer {
+    /// That of the thread that sends them.
+    Caller,
+    Group(Id),
+    /// See [`Batch::paid_by_pages`].
+    Pages,
+}
+
 /// Requests gathered for one block device before they go to its driver.
 ///
 /// The batch holds its completion open until it is submitted, so a reader
@@ -946,9 +974,7 @@ pub struct Batch<'a> {
     /// Whether the requests carry out those of a disk above, which already
     /// count for the machine and for the task.
     below: bool,
-    /// The control group that the requests count for, 0 for none. If nobody
-    /// says so, that of the calling thread.
-    payer: Option<Id>,
+    payer: Payer,
     submitted: bool,
 }
 
@@ -961,7 +987,7 @@ impl<'a> Batch<'a> {
             done: Completion::new(),
             fua: false,
             below: false,
-            payer: None,
+            payer: Payer::Caller,
             submitted: false,
         }
     }
@@ -977,7 +1003,15 @@ impl<'a> Batch<'a> {
     /// Has the requests count for the control group `payer`, or for none if that
     /// is 0, whoever sends them.
     pub fn paid_by(mut self, payer: Id) -> Batch<'a> {
-        self.payer = Some(payer);
+        self.payer = Payer::Group(payer);
+        self
+    }
+
+    /// Has each request count for the control group that its first page is
+    /// charged to, for pages that some thread writes out for whoever changed
+    /// them.
+    pub fn paid_by_pages(mut self) -> Batch<'a> {
+        self.payer = Payer::Pages;
         self
     }
 
@@ -1120,13 +1154,17 @@ impl<'a> Batch<'a> {
             }
         }
         self.done.pending.fetch_add(1, Ordering::AcqRel);
+        let mut done = stats::Ticket::new(self.done.clone(), self.device, op, sector);
+        if let (Payer::Pages, Some(segment)) = (self.payer, segment) {
+            done.payer = crate::cgroup::memory::io_group_of(PhysAddr::new(segment.phys));
+        }
         self.requests.push(Request {
             op,
             sector,
             sectors,
             segments: segment.into_iter().collect(),
             fua: self.fua && op == Op::Write,
-            done: stats::Ticket::new(self.done.clone(), self.device, op, sector),
+            done,
         });
     }
 
@@ -1205,8 +1243,24 @@ impl<'a> Batch<'a> {
     #[inline(never)]
     fn begin(&mut self) -> Vec<Request> {
         let mut requests = core::mem::take(&mut self.requests);
+        let all = match self.payer {
+            Payer::Caller => Some(crate::process::io_group()),
+            Payer::Group(id) => Some(id),
+            Payer::Pages => None,
+        };
+        let stats = &self.device.disk.stats;
+        let mut read = 0;
+        // What `payer` sent. The table of the groups is asked for once for all
+        // that one of them sends in a row.
         let mut sent = Counts::default();
+        let mut payer = all.unwrap_or(0);
         for request in &mut requests {
+            let pays = all.unwrap_or(request.done.payer);
+            request.done.payer = pays;
+            if pays != payer {
+                stats.count(payer, core::mem::take(&mut sent));
+                payer = pays;
+            }
             let way = match request.op {
                 Op::Read => 0,
                 Op::Write | Op::WriteZeroes | Op::Flush => 1,
@@ -1214,14 +1268,14 @@ impl<'a> Batch<'a> {
             };
             sent.requests[way] += 1;
             sent.bytes[way] += request.sectors * SECTOR_SIZE;
+            if request.op == Op::Read {
+                read += request.sectors * SECTOR_SIZE;
+            }
             request.done.submit(request.sectors, !self.below);
         }
-        if sent.bytes[0] != 0 && !self.below {
-            crate::process::count_disk_read(sent.bytes[0]);
-        }
-        let payer = self.payer.unwrap_or_else(crate::process::io_group);
-        if payer != 0 && !requests.is_empty() {
-            self.device.disk.stats.count(payer, sent);
+        stats.count(payer, sent);
+        if read != 0 && !self.below {
+            crate::process::count_disk_read(read);
         }
         requests
     }

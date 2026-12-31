@@ -28,6 +28,7 @@ use crate::{
         self, mapper::Mapped, stack::MOST, Backend, Batch, BlockDevice, Disk, Driver, Features,
         Limits, Op, Request, Segment, SECTOR_SIZE,
     },
+    device::What,
     fs::disk::Links,
     kprintln,
     mm::{frame, PhysAddr},
@@ -40,6 +41,7 @@ pub const TESTS: &[Test] = &[
     ("crypt_is_aes_xts", crypt_is_aes_xts),
     ("crypt_counts_large_units", crypt_counts_large_units),
     ("crypt_large_requests", crypt_large_requests),
+    ("payers_go_down", payers_go_down),
     (
         "small_disks_get_small_requests",
         small_disks_get_small_requests,
@@ -439,6 +441,44 @@ fn crypt_large_requests() -> TestResult {
     let stored = below.ram.bytes.lock().clone();
     check(stored == sealed(&data, 0, 1, SECTOR), "the disk differs")?;
     check(read(&upper.device, 0, LEN)? == data, "a read differs")
+}
+
+/// What counts for a group at a mapped disk counts for it at the one below as
+/// well, also what threads encrypt.
+fn payers_go_down() -> TestResult {
+    const LEN: usize = 1 << 20;
+    const PAYER: ::cgroup::Id = 7;
+    let below = below(LEN / SECTOR, CACHED);
+    let What::Block(lower) = &below.entry.what else {
+        return Err("no disk");
+    };
+    let pages = paged(&pattern(5, LEN))?;
+    let bytes = LEN as u64;
+    // Two pieces on the same disk are as one.
+    let half = (LEN / SECTOR / 2) as u64;
+    let [first, second] = [0, half].map(|start| format!("{} {start}", below.name));
+    for upper in [
+        upper(&[(0, half, "linear", &first), (half, half, "linear", &second)])?,
+        crypt(&below, LEN / SECTOR, "")?,
+    ] {
+        let sums_are = |sums: [u64; 3], what| {
+            let sent = |device: &BlockDevice| device.disk.stats.sent_by(&[PAYER]).bytes;
+            check(sent(&upper.device) == sums && sent(lower) == sums, what)
+        };
+        for op in [Op::Write, Op::Read] {
+            for payer in [PAYER, 0] {
+                let batch = batch(&upper.device, op, 0, &pages, LEN, PAGE_SIZE)?;
+                let done = batch.paid_by(payer).submit().wait();
+                done.map_err(|_| "a request failed")?;
+            }
+        }
+        sums_are([bytes, bytes, 0], "the sums of the requests")?;
+        upper.device.count_share(PAYER, SECTOR_SIZE);
+        sums_are([bytes, bytes + SECTOR_SIZE, 0], "a share")?;
+        // The next one begins without a line.
+        lower.disk.stats.fold(PAYER, ::cgroup::ROOT);
+    }
+    Ok(())
 }
 
 /// A mapped disk takes more at once than most disks below it, which get

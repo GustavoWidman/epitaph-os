@@ -598,6 +598,7 @@ impl Inode for Dir {
             })?;
             if tree.has(child.id, File::MemoryCurrent) {
                 child.count_memory(true, super::account(tree, self.id));
+                super::io::charge(tree, child.id);
             }
             self.children.fetch_add(1, Ordering::Relaxed);
             Ok(child)

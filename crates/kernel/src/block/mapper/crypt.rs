@@ -547,11 +547,11 @@ impl Shared for Writing {
         if self.work() {
             // Outlives the target here, so that whoever waits for the parent
             // finds the target unused.
-            let _parent = self.parent.clone();
+            let parent = self.parent.clone();
             let crypt = self.crypt.clone();
             let batch = crypt.encrypted(self);
             if let Some(batch) = batch {
-                batch.submit();
+                batch.paid_by(parent.done.payer).submit();
             }
         }
     }

@@ -4355,7 +4355,7 @@ impl Node {
         };
         let mut result = Ok(());
         let device = &self.shared.device;
-        let mut batch = Batch::new(device);
+        let mut batch = Batch::new(device).paid_by_pages();
         // A direct write that began before the cache had the page comes
         // first.
         for done in self.landings_in(&indexes) {
@@ -4906,7 +4906,7 @@ impl Node {
         let write = |physical, _: &[u8]| {
             // Only a file with data has it written.
             let page = page.as_ref().ok_or(Error::Io)?;
-            let mut batch = Batch::new(&self.shared.device);
+            let mut batch = Batch::new(&self.shared.device).paid_by_pages();
             let sector = physical * bs / SECTOR_SIZE;
             let sent = batch.page(Op::Write, sector, page, 0, bs as usize);
             sent.and_then(|()| batch.submit().wait())
