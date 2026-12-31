@@ -890,9 +890,30 @@ impl Vfs {
         Ok((parent.dir, name))
     }
 
+    /// Makes a file where there is none, and returns it.
+    pub fn make_at(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        kind: NodeKind,
+        mode: u32,
+    ) -> Result<Path> {
+        let perm = match kind {
+            NodeKind::Directory => mode & 0o1777,
+            NodeKind::Symlink { target: b"" } => return Err(Errno::ENOENT),
+            NodeKind::Symlink { target } if target.len() >= PATH_MAX => {
+                return Err(Errno::ENAMETOOLONG);
+            }
+            NodeKind::Symlink { .. } => 0o777,
+            _ => mode & 0o7777,
+        };
+        let (dir, name) = self.new_entry(caller, dirfd, path, kind == NodeKind::Directory)?;
+        self.create(caller, &dir, &name, kind, perm)
+    }
+
     pub fn mkdirat(&self, caller: &Caller, dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
-        let (dir, name) = self.new_entry(caller, dirfd, path, true)?;
-        self.create(caller, &dir, &name, NodeKind::Directory, mode & 0o1777)?;
+        self.make_at(caller, dirfd, path, NodeKind::Directory, mode)?;
         Ok(())
     }
 
@@ -916,20 +937,12 @@ impl Vfs {
             Some(FileType::Directory) => return Err(Errno::EPERM),
             Some(FileType::Symlink) | None => return Err(Errno::EINVAL),
         };
-        let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
-        self.create(caller, &dir, &name, kind, mode & 0o7777)?;
+        self.make_at(caller, dirfd, path, kind, mode)?;
         Ok(())
     }
 
     pub fn symlinkat(&self, caller: &Caller, target: &[u8], dirfd: i32, path: &[u8]) -> Result<()> {
-        if target.is_empty() {
-            return Err(Errno::ENOENT);
-        }
-        if target.len() >= PATH_MAX {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
-        self.create(caller, &dir, &name, NodeKind::Symlink { target }, 0o777)?;
+        self.make_at(caller, dirfd, path, NodeKind::Symlink { target }, 0o777)?;
         Ok(())
     }
 
@@ -969,15 +982,26 @@ impl Vfs {
             old_path,
             follow | (flags & AtFlags::AT_EMPTY_PATH),
         )?;
+        self.link_at(caller, &old, new_dirfd, new_path)
+    }
+
+    /// Gives the file at `old` another name.
+    pub fn link_at(
+        &self,
+        caller: &Caller,
+        old: &Path,
+        new_dirfd: i32,
+        new_path: &[u8],
+    ) -> Result<()> {
         let (dir, name) = self.new_entry(caller, new_dirfd, new_path, false)?;
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
-        shared_dirs::may_link(caller.cred, &old)?;
+        shared_dirs::may_link(caller.cred, old)?;
         if old.has_flag(crate::flags::PROTECTED) {
             return Err(Errno::EPERM);
         }
-        self.link(caller, &old, &dir, &name)?;
+        self.link(caller, old, &dir, &name)?;
         settle_names(&[&dir])
     }
 
