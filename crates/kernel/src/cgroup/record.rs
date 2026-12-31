@@ -38,6 +38,7 @@ const CONTROLLERS: [(Controllers, GroupControllers); Controllers::COUNT] = [
     (Controllers::MEMORY, GroupControllers::MEMORY),
     (Controllers::PIDS, GroupControllers::PIDS),
     (Controllers::CPUSET, GroupControllers::CPUSET),
+    (Controllers::IO, GroupControllers::IO),
 ];
 
 /// Adds all groups to `record`.

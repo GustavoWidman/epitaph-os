@@ -47,9 +47,7 @@ fn events(tree: &Tree<Id>, id: Id) -> (u32, u32) {
 }
 
 #[test]
-fn files_are_in_the_order_of_their_names() {
-    let names: Vec<&str> = File::all().map(File::name).collect();
-    assert!(names.is_sorted());
+fn files_are_found_by_their_names() {
     for (index, file) in File::all().enumerate() {
         assert_eq!(file as usize, index);
         assert_eq!(File::named(file.name().as_bytes()), Some(file));
@@ -1068,6 +1066,30 @@ fn a_partition_is_an_invalid_one() {
     assert_eq!(read(&tree, a, file), "member\n");
 }
 
+#[test]
+fn weights_of_disks_go_with_the_controller_and_the_disk() {
+    let mut tree: Tree<Id> = Tree::new(ROOT, ALL.with(Controllers::IO));
+    let a = make(&mut tree, ROOT, "a");
+    assert_eq!(read(&tree, ROOT, File::Controllers), "cpu io memory pids\n");
+    assert!(tree.has(ROOT, File::IoStat) && !tree.has(ROOT, File::IoWeight));
+    assert!(!tree.has(a, File::IoStat));
+    give(&mut tree, ROOT, "+io").unwrap();
+    assert!(tree.has(a, File::IoStat));
+    assert_eq!(read(&tree, a, File::IoWeight), "default 100\n");
+    write(&mut tree, a, File::IoWeight, "default 300\n").unwrap();
+    write(&mut tree, a, File::IoWeight, "8:0 20").unwrap();
+    write(&mut tree, a, File::IoWeight, "8:16 30").unwrap();
+    assert_eq!(write(&mut tree, a, File::IoWeight, "0"), Err(Errno::EINVAL));
+    tree.forget_disk((8, 0));
+    assert_eq!(read(&tree, a, File::IoWeight), "default 300\n8:16 30\n");
+    give(&mut tree, ROOT, "-io").unwrap();
+    give(&mut tree, ROOT, "+io").unwrap();
+    assert_eq!(read(&tree, a, File::IoWeight), "default 100\n");
+    // A group with processes gives it to none below it.
+    tree.join(a, ONE);
+    assert_eq!(give(&mut tree, a, "+io"), Err(Errno::EBUSY));
+}
+
 /// Programs know a file by its inode number, which follows from its place in
 /// the list and stays the same under the next kernel.
 #[test]
@@ -1119,6 +1141,8 @@ fn new_files_come_after_all_others() {
         "pids.events.local",
         "pids.max",
         "pids.peak",
+        "io.stat",
+        "io.weight",
     ];
     let names = File::all().map(File::name);
     assert!(names.take(known.len()).eq(known));

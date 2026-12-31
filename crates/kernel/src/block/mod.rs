@@ -41,6 +41,7 @@ use core::{
     time::Duration,
 };
 
+use ::cgroup::{io::Counts, Id};
 use ::paged::{Pieces, Row};
 use abi::Errno;
 use vfs::{Dev, Page, PollEvents, Watcher, WriteErrors};
@@ -539,7 +540,7 @@ impl BlockDevice {
         self.stats.as_ref().unwrap_or(&self.disk.stats)
     }
 
-    fn is_whole(&self) -> bool {
+    pub fn is_whole(&self) -> bool {
         self.partition.is_none()
     }
 
@@ -945,6 +946,9 @@ pub struct Batch<'a> {
     /// Whether the requests carry out those of a disk above, which already
     /// count for the machine and for the task.
     below: bool,
+    /// The control group that the requests count for, 0 for none. If nobody
+    /// says so, that of the calling thread.
+    payer: Option<Id>,
     submitted: bool,
 }
 
@@ -957,6 +961,7 @@ impl<'a> Batch<'a> {
             done: Completion::new(),
             fua: false,
             below: false,
+            payer: None,
             submitted: false,
         }
     }
@@ -967,6 +972,13 @@ impl<'a> Batch<'a> {
         let mut batch = Batch::new(device);
         batch.below = true;
         batch
+    }
+
+    /// Has the requests count for the control group `payer`, or for none if that
+    /// is 0, whoever sends them.
+    pub fn paid_by(mut self, payer: Id) -> Batch<'a> {
+        self.payer = Some(payer);
+        self
     }
 
     /// Has every write added from here on reach stable storage before it
@@ -1193,15 +1205,23 @@ impl<'a> Batch<'a> {
     #[inline(never)]
     fn begin(&mut self) -> Vec<Request> {
         let mut requests = core::mem::take(&mut self.requests);
-        let mut read = 0;
+        let mut sent = Counts::default();
         for request in &mut requests {
-            if request.op == Op::Read {
-                read += request.sectors;
-            }
+            let way = match request.op {
+                Op::Read => 0,
+                Op::Write | Op::WriteZeroes | Op::Flush => 1,
+                Op::Discard => 2,
+            };
+            sent.requests[way] += 1;
+            sent.bytes[way] += request.sectors * SECTOR_SIZE;
             request.done.submit(request.sectors, !self.below);
         }
-        if read != 0 && !self.below {
-            crate::process::count_disk_read(read * SECTOR_SIZE);
+        if sent.bytes[0] != 0 && !self.below {
+            crate::process::count_disk_read(sent.bytes[0]);
+        }
+        let payer = self.payer.unwrap_or_else(crate::process::io_group);
+        if payer != 0 && !requests.is_empty() {
+            self.device.disk.stats.count(payer, sent);
         }
         requests
     }
@@ -1427,6 +1447,7 @@ fn withdraw_with(entry: &Arc<Device>, first: &[String]) -> Result<(), Errno> {
             old.links.remove(block);
         }
         crate::fs::remove_block(block);
+        crate::cgroup::io::forget(block);
     }
     device::remove_with(entry, first)
 }
@@ -1518,6 +1539,13 @@ pub fn finished() -> [u64; 2] {
         let [read, written] = disk.stats().finished();
         [reads + read, writes + written]
     })
+}
+
+/// Whether `dev` is a whole disk that is there.
+pub fn has_disk(dev: Dev) -> bool {
+    let devices = DEVICES.lock();
+    let entry = devices.get(&dev);
+    entry.is_some_and(|entry| entry.device.is_whole())
 }
 
 /// Every block device, disks before their partitions.

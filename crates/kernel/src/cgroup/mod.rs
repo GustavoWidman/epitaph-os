@@ -12,6 +12,7 @@
 
 mod devices;
 pub mod files;
+pub mod io;
 pub mod memory;
 mod packets;
 pub mod record;
@@ -62,7 +63,8 @@ pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
         let controllers = Controllers::CPU
             .with(Controllers::MEMORY)
             .with(Controllers::PIDS)
-            .with(Controllers::CPUSET);
+            .with(Controllers::CPUSET)
+            .with(Controllers::IO);
         IrqSpinLock::new(Tree::new(root, controllers).with_cpus(percpu::online().0))
     });
     let (result, changed) = {
@@ -149,6 +151,7 @@ fn read(id: Id, file: File) -> Result<Vec<u8>, Errno> {
     }
     match file {
         File::CpuStat => cpu_stat(id).map(String::into_bytes),
+        File::IoStat => io::stat(id).map(String::into_bytes),
         File::MemoryCurrent
         | File::MemoryPeak
         | File::MemoryStat
@@ -303,8 +306,13 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
         }
         return pressure(id)?.keep(value == 1);
     }
+    let still = (file == File::SubtreeControl).then(io::hold_still);
+    let mut uncounted = Vec::new();
     let mut account = None;
     let (effect, within) = with_tree(|tree| {
+        if file == File::IoWeight {
+            io::check_disk(data)?;
+        }
         let effect = tree.write(id, file, data)?;
         let mut within = Vec::new();
         match effect {
@@ -323,6 +331,10 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
                 if disabled.contains(Controllers::CPUSET) {
                     within = processes_within(tree, id);
                 }
+                if disabled.contains(Controllers::IO) {
+                    let children = tree.children(id);
+                    uncounted = children.iter().map(|(_, child)| child.id()).collect();
+                }
             }
             Effect::Cpus => within = processes_within(tree, id),
             Effect::Cpu => tree.handle(id).cpu().configure(tree.cpu(id)),
@@ -336,6 +348,8 @@ fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
         }
         Ok::<_, Errno>((effect, within))
     })?;
+    io::fold(&uncounted, id);
+    drop(still);
     if let Some(account) = account {
         match effect {
             Effect::Reclaim(pages) => memory::reclaim_asked(&account, pages)?,
@@ -380,6 +394,10 @@ pub(crate) fn control(
             process.charge(tree);
         }
         before.iter().for_each(|account| memory::close(account));
+    } else if changed.contains(Controllers::IO) {
+        for process in processes_within(tree, id) {
+            process.charge(tree);
+        }
     }
     if changed.contains(Controllers::CPU) {
         children.iter().for_each(|(_, child)| child.cpu().reset());

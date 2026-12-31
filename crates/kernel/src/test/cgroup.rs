@@ -13,11 +13,13 @@ use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::UserNs;
 use vfs::{
-    notify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Path, Vfs,
+    notify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Page,
+    Path, Vfs,
 };
 
-use super::{check, sched::Join, Test, TestResult};
+use super::{check, sched::Join, smp::only, storage::Spare, Test, TestResult};
 use crate::{
+    block::{self, Batch, BlockDevice, Op},
     cgroup::{
         self,
         files::{filesystem, Dir},
@@ -42,6 +44,7 @@ pub(super) const TESTS: &[Test] = &[
     ("memory_races", memory_races),
     ("object_races", object_races),
     ("turn_goes_on", turn_goes_on),
+    ("requests_count_for_groups", requests_count_for_groups),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -153,6 +156,8 @@ impl World {
     }
 }
 
+/// How many sectors a page is.
+const SECTORS: u64 = PAGE_SIZE as u64 / block::SECTOR_SIZE;
 const EMPTY: &str = "populated 0\nfrozen 0\n";
 const POPULATED: &str = "populated 1\nfrozen 0\n";
 
@@ -803,4 +808,104 @@ fn give_turn_to_another(here: CpuSet) -> TestResult {
         was_first,
         "who gave its turn back went on before who waited",
     )
+}
+
+/// Sends a write and two reads of a page each to `disk`, one batch for each
+/// way, which count for `group`.
+fn send(disk: &BlockDevice, group: Id) -> TestResult {
+    const APART: u64 = 2 * SECTORS;
+    let page = Arc::new(Page::new().map_err(|_| "no page")?);
+    for (op, sectors) in [(Op::Write, &[0][..]), (Op::Read, &[0, APART])] {
+        let mut batch = Batch::new(disk).paid_by(group);
+        for &sector in sectors {
+            let added = batch.page(op, sector, &page, 0, PAGE_SIZE);
+            added.map_err(|_| "a request was refused")?;
+        }
+        batch.submit().wait().map_err(|_| "a request failed")?;
+    }
+    Ok(())
+}
+
+/// The reads and the writes in the text of an `io.stat`, which has one line. All
+/// are of a page.
+fn sent(text: &str) -> Result<[u64; 2]> {
+    let number = |name: &str| {
+        let mut fields = text.split_ascii_whitespace();
+        let value = fields.find_map(|field| field.strip_prefix(name)?.strip_prefix('='));
+        let value = value.and_then(|value| value.parse::<u64>().ok());
+        value.ok_or("a line lacks a number")
+    };
+    let (reads, writes) = (number("rios")?, number("wios")?);
+    let page = PAGE_SIZE as u64;
+    let said = format!(
+        "259:79 rbytes={} wbytes={} rios={reads} wios={writes} dbytes=0 dios=0\n",
+        reads * page,
+        writes * page
+    );
+    check(text == said, "a line has other numbers")?;
+    Ok([reads, writes])
+}
+
+/// A group counts what it and those below it sent, on whichever CPU, and keeps
+/// that when they go: whoever reads it meanwhile sees it only grow. The counts
+/// of a disk go with the disk.
+fn requests_count_for_groups() -> TestResult {
+    const ROUNDS: u64 = 40;
+    const SENDS: u64 = 25;
+    let world = World::new()?;
+    let (disk, _ram) = Spare::disk("counted", 79, alloc::vec![0; 4 * PAGE_SIZE])?;
+    let entry = block::publish(None, disk.clone());
+    let result = (|| {
+        world.control(ROOT, b"+io")?;
+        let a = world.create("/a")?;
+        world.control(a, b"+io")?;
+        check(world.read("/a/io.stat")?.is_empty(), "a new group counts")?;
+        send(&disk, a)?;
+        send(&disk, 0)?;
+        let over = Arc::new(AtomicBool::new(false));
+        let reader = Join::new();
+        let (reading, ended) = (world.clone(), over.clone());
+        reader.spawn(move || {
+            let mut last = [2, 1];
+            while !ended.load(Ordering::Acquire) {
+                let now = sent(&reading.read("/a/io.stat")?)?;
+                check(now[0] >= last[0] && now[1] >= last[1], "a sum went back")?;
+                last = now;
+                crate::sched::yield_now();
+            }
+            Ok(())
+        })?;
+        let groups_go = || {
+            for _ in 0..ROUNDS {
+                let b = world.create("/a/b")?;
+                let senders = Join::new();
+                for cpu in percpu::online().iter() {
+                    let disk = disk.clone();
+                    senders.spawn_on(only(cpu), move || {
+                        (0..SENDS).try_for_each(|at| send(&disk, [a, b][at as usize % 2]))
+                    })?;
+                }
+                senders.wait(percpu::online().iter().count())?;
+                check(!world.read("/a/b/io.stat")?.is_empty(), "b sent nothing")?;
+                world.remove("/a/b").map_err(|_| "b stays busy")?;
+            }
+            Ok(())
+        };
+        let went = groups_go();
+        over.store(true, Ordering::Release);
+        reader.wait(1)?;
+        went?;
+        let all = 1 + ROUNDS * SENDS * percpu::online().iter().count() as u64;
+        let is = |text: &str, sends: u64| Ok(sent(text)? == [2 * sends, sends]);
+        check(is(&world.read("/a/io.stat")?, all)?, "a sum is off")?;
+        let root = world.read("/io.stat")?;
+        let mut lines = root.split_inclusive('\n');
+        let line = lines.find(|line| line.starts_with("259:79 "));
+        check(is(line.unwrap_or(""), all + 1)?, "the disk is off")
+    })();
+    block::withdraw(&entry);
+    result?;
+    check(world.read("/a/io.stat")?.is_empty(), "a disk left its line")?;
+    world.remove("/a").map_err(|_| "a stays busy")?;
+    world.control(ROOT, b"-io")
 }

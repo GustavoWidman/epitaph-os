@@ -5,6 +5,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
+use ::cgroup::Controllers;
 use ::paged::Row;
 use abi::Errno;
 use vfs::OpenFile;
@@ -39,6 +40,9 @@ pub struct Membership {
     condemned: AtomicBool,
     /// What the pages of the process are charged to. Written as `group` is.
     payer: Payer,
+    /// The group that its requests to disks count for, or 0. Written as `group`
+    /// is.
+    io_group: AtomicU64,
 }
 
 impl Membership {
@@ -48,6 +52,7 @@ impl Membership {
             freezing: AtomicU8::new(0),
             condemned: AtomicBool::new(false),
             payer: Payer::nobody(),
+            io_group: AtomicU64::new(0),
         }
     }
 
@@ -57,6 +62,24 @@ impl Membership {
 
     pub fn payer(&self) -> &Payer {
         &self.payer
+    }
+
+    pub fn io_group(&self) -> Id {
+        self.io_group.load(Ordering::Relaxed)
+    }
+
+    /// Has the memory and the requests of the process, which is in group `id`,
+    /// count as the hierarchy says now.
+    fn charge(&self, tree: &Tree, id: Id) {
+        self.payer.set(cgroup::account(tree, id));
+        let io_group = tree.nearest_with(id, Controllers::IO).unwrap_or(0);
+        self.io_group.store(io_group, Ordering::Relaxed);
+    }
+
+    /// Has them count for nobody from now on.
+    fn charge_nobody(&self) {
+        self.payer.set(None);
+        self.io_group.store(0, Ordering::Relaxed);
     }
 
     /// Whether the threads of the process must rest instead of running.
@@ -159,7 +182,7 @@ impl Process {
             self.membership.freeze(tree);
             tree.charge_moved(id, 1);
             if !has_ended {
-                self.membership.payer.set(cgroup::account(tree, id));
+                self.membership.charge(tree, id);
             }
         });
     }
@@ -212,7 +235,7 @@ impl Process {
                     resting: u32::from(thread.resting.load(Ordering::Relaxed)),
                 };
                 if last {
-                    self.membership.payer.set(None);
+                    self.membership.charge_nobody();
                 }
                 tree.leave(place.id, members);
                 tree.uncharge(place.id, u64::from(thread.tid() != self.pid));
@@ -270,7 +293,7 @@ impl Process {
         self.membership.freeze(tree);
         self.place_all(&threads, tree, id);
         self.grant_all(&threads, tree, id);
-        self.membership.payer.set(cgroup::account(tree, id));
+        self.membership.charge(tree, id);
         tree.leave(from, members);
         tree.uncharge(from, charges);
     }
@@ -331,13 +354,13 @@ impl Process {
         sched::set_place(task, None);
     }
 
-    /// Has the memory of the process charged as the hierarchy says now.
+    /// Has the memory and the requests of the process count as the hierarchy
+    /// says now.
     pub fn charge(&self, tree: &Tree) {
         let threads = self.threads.lock();
         // One that has ended takes no more.
         if !threads.is_empty() {
-            let account = cgroup::account(tree, self.membership.group());
-            self.membership.payer.set(account);
+            self.membership.charge(tree, self.membership.group());
         }
     }
 
@@ -477,7 +500,7 @@ impl Birthplace {
                 // the child can be found: so it did so before and these are
                 // the new ones, or it comes after and finds the child.
                 sched::grant(task, cgroup::cpus(tree, id));
-                child.membership.payer.set(cgroup::account(tree, id));
+                child.membership.charge(tree, id);
                 let members = Members {
                     processes: 1,
                     threads: 1,

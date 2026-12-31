@@ -17,6 +17,7 @@ pub mod cpu;
 pub mod cpuset;
 pub mod devices;
 mod file;
+pub mod io;
 pub mod kept;
 pub mod memory;
 pub mod number;
@@ -129,6 +130,7 @@ struct Group<T> {
     cpu: cpu::Settings,
     cpuset: cpuset::Cpuset,
     memory: memory::Memory,
+    io: io::Weights,
     pids: Pids,
     filters: [devices::Filters; devices::HOOKS],
 }
@@ -186,6 +188,7 @@ impl<T: Clone> Tree<T> {
             cpu: cpu::Settings::DEFAULT,
             cpuset: cpuset::Cpuset::with(cpus),
             memory: memory::Memory::new(),
+            io: io::Weights::NEW,
             pids: Pids::new(0),
             filters: Default::default(),
         };
