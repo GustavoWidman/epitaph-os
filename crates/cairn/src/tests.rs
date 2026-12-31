@@ -18,6 +18,9 @@ struct Disk {
     unreadable: Option<u32>,
     /// Whether there is no memory for a checkpoint.
     lacks_memory: bool,
+    /// What was written for whom: blocks at once, and shares of the log.
+    direct: Vec<(u64, usize)>,
+    shares: Vec<(u64, usize)>,
 }
 impl Device for Disk {
     type Block = HeapBlock;
@@ -63,6 +66,13 @@ impl Device for Disk {
             self.sectors.insert(sector + i as u64, buf.to_vec());
         }
         Ok(())
+    }
+    fn write_data(&mut self, block: u32, blocks: Vec<HeapBlock>, payer: u64) -> Result<()> {
+        self.direct.push((payer, blocks.len() * BLOCK));
+        self.write_blocks(block, blocks)
+    }
+    fn shares(&mut self, payer: u64, bytes: usize) {
+        self.shares.push((payer, bytes));
     }
     fn flush(&mut self) -> Result<()> {
         if core::mem::take(&mut self.fail_flush) {

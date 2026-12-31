@@ -216,7 +216,7 @@ impl<D: Device> Volume<D> {
                     data,
                 );
             } else {
-                self.commit(|fs| fs.disk.write_blocks(block, run.to_vec()))?;
+                self.commit(|fs| fs.disk.write_data(block, run.to_vec(), fs.payer))?;
                 changes.push((
                     Key(id, NEW, index as u64),
                     Some(self.descriptor(block, &sums(run))?),
@@ -455,6 +455,17 @@ impl<D: Device> Volume<D> {
         self.store(id, offset, data, Some(self.now), false)
     }
 
+    /// Runs `store`, and tells the device that all data which that stores is
+    /// there for `payer`: with the [writes](Device::write_data) of what goes to
+    /// its blocks at once, and in [one sum](Device::shares) for what goes through
+    /// the log. The volume's own nodes, records and bitmaps are nobody's.
+    pub fn paid_by<T>(&mut self, payer: u64, store: impl FnOnce(&mut Self) -> T) -> T {
+        self.payer = payer;
+        let stored = store(self);
+        self.payer = 0;
+        stored
+    }
+
     /// Writes to a file what somebody put in it at an earlier time, or
     /// leaves its times as they are if they are right already. All of the
     /// data or none of it `is_promised`: then it is a part of what
@@ -546,7 +557,9 @@ impl<D: Device> Volume<D> {
             v[offset..end].copy_from_slice(data.part(0, end - offset));
             changes.push((inline, Some(v)));
             changes.push(self.inode_change(id, inode)?);
-            return self.record(changes);
+            self.record(changes)?;
+            self.disk.shares(self.payer, data.len());
+            return Ok(());
         }
 
         let (start, last) = (offset / BLOCK, end.div_ceil(BLOCK));
@@ -620,6 +633,8 @@ impl<D: Device> Volume<D> {
             true => end - start * BLOCK,
             false => (last - start) * BLOCK,
         };
+        // How much of the data goes through the log.
+        let mut logged = 0;
         let mut index = start;
         for (count, extent) in pieces {
             let at = index - start;
@@ -629,7 +644,11 @@ impl<D: Device> Volume<D> {
             if gives_way {
                 self.unmap(id, index, index + count, &mut changes)?;
             }
-            if gives_way || extent.is_none() {
+            let has_new = gives_way || extent.is_none();
+            if write.logged || !has_new {
+                logged += len(count);
+            }
+            if has_new {
                 self.allocate(
                     id,
                     index,
@@ -652,7 +671,11 @@ impl<D: Device> Volume<D> {
         if inode != before {
             changes.push(self.inode_change(id, inode)?);
         }
-        self.record(changes)
+        self.record(changes)?;
+        if logged != 0 {
+            self.disk.shares(self.payer, logged);
+        }
+        Ok(())
     }
 
     /// Takes the blocks `start..end` out of a file.

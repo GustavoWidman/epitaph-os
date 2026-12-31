@@ -1485,6 +1485,36 @@ fn stored_blocks_are_not_copied() -> Result<()> {
 }
 
 #[test]
+fn the_device_hears_whom_data_is_stored_for() -> Result<()> {
+    let mut fs = format_disk(Disk::default())?;
+    let id = fs.file(ROOT, b"x", b"")?;
+    fs.disk.shares.clear();
+    let mut store = |payer: u64, offset: usize, len: usize| {
+        fs.paid_by(payer, |fs| fs.store(id, offset, &vec![1; len], None, false))?;
+        let disk = &mut fs.disk;
+        let told = [&mut disk.direct, &mut disk.shares].map(core::mem::take);
+        Ok::<_, Error>(told)
+    };
+    // In the inode's node, in new blocks by way of the log, and in place of
+    // them.
+    assert_eq!(store(5, 0, 100)?, [vec![], vec![(5, 100)]]);
+    assert_eq!(store(6, 0, 3 * BLOCK)?, [vec![], vec![(6, 3 * BLOCK)]]);
+    assert_eq!(store(7, BLOCK, BLOCK)?, [vec![], vec![(7, BLOCK)]]);
+    // Straight to its blocks, whatever the file had.
+    let large = 512 * 1024;
+    let [direct, shares] = store(8, 0, large)?;
+    assert!(direct.iter().all(|&(payer, _)| payer == 8));
+    assert_eq!(direct.iter().map(|(_, bytes)| bytes).sum::<usize>(), large);
+    assert_eq!(shares, []);
+    // What follows is for nobody, and so is what a volume writes of its own.
+    fs.store(id, 0, &[1; BLOCK], None, false)?;
+    fs.checkpoint()?;
+    assert_eq!(fs.disk.shares, [(0, BLOCK)]);
+    assert_eq!(fs.disk.direct, []);
+    Ok(())
+}
+
+#[test]
 fn a_record_has_an_inode_once_for_writes_of_the_same_time() -> Result<()> {
     let mut fs = format_disk(Disk::default())?;
     let id = fs.file(ROOT, b"x", &[1; 8 * BLOCK])?;

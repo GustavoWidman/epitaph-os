@@ -642,6 +642,8 @@ pub struct Volume<D: Device> {
     /// What the caller has promised to store and has not yet. Changes that
     /// need its room fail with [`Error::Full`].
     pub promised: Promise,
+    /// Whom the data under way is stored for; see [`paid_by`](Self::paid_by).
+    payer: u64,
     /// How much memory the index of the tree may take, which has a little for
     /// each leaf and stays in memory as a whole. Changes that make it larger
     /// fail with [`Error::Full`] beyond that. One that others were promised
@@ -682,6 +684,7 @@ impl<D: Device> Volume<D> {
             label: [0; LABEL],
             secret: [0; 16],
             promised: Promise::default(),
+            payer: 0,
             most_memory: usize::MAX,
             at_once: AT_ONCE,
             now: 0,
