@@ -61,13 +61,14 @@ pub fn go_on_from(page: &Page) {
     }
 }
 
-/// Writes them to the log.
+/// Writes them to the log. No console shows each of them: they would push what
+/// the programs have there out of sight.
 pub fn tell() {
     let us_of = |ticks| time::ticks_to_nanos(ticks) / 1000;
     let step = |at| WAY.lock().steps.took(at);
     for took in (0..).map_while(step) {
         log!(
-            Info,
+            Debug,
             "Epitaph took {} us for \"{}\", with {} reads and {} writes of disks",
             us_of(took.ticks),
             took.name(),
