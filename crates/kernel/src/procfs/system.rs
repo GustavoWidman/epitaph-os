@@ -1248,6 +1248,13 @@ static SYS_VM: Table = Table {
                 |text| set_policy(&MEMFD_NOEXEC, 0..=2, text),
             ),
         ),
+        (
+            "min_free_kbytes",
+            Entry::Control(
+                || line((mm::frame::kept() * KIB_OF_PAGE) as u64),
+                set_kept_free,
+            ),
+        ),
         ("mmap_min_addr", Entry::File(|| line(mm::user::MMAP_MIN))),
         (
             "mmap_rnd_bits",
@@ -1304,6 +1311,19 @@ static SYS_VM: Table = Table {
             Entry::Control(
                 || limit(&caches::PRESSURE),
                 |text| set_policy(&caches::PRESSURE, 0..=i32::MAX as u32, text),
+            ),
+        ),
+        (
+            "watermark_scale_factor",
+            Entry::Control(
+                || line(mm::frame::ahead().into()),
+                |text| match policy_value(text)? {
+                    part @ 1..=3000 => {
+                        mm::frame::set_ahead(part as u32);
+                        Ok(())
+                    }
+                    _ => Err(abi::Errno::EINVAL),
+                },
             ),
         ),
     ],
@@ -1381,6 +1401,18 @@ fn set_watchdog(text: &[u8]) -> vfs::Result<()> {
 /// the settings its random number generator has outgrown.
 fn ignore(_text: &[u8]) -> vfs::Result<()> {
     Ok(())
+}
+
+const KIB_OF_PAGE: usize = mm::PAGE_SIZE / 1024;
+
+/// `/proc/sys/vm/min_free_kbytes`: with less free memory the machine is short of
+/// it.
+fn set_kept_free(text: &[u8]) -> vfs::Result<()> {
+    let kib = usize::try_from(policy_value(text)?).map_err(|_| abi::Errno::EINVAL)?;
+    match mm::frame::keep_free(kib / KIB_OF_PAGE) {
+        true => Ok(()),
+        false => Err(abi::Errno::EINVAL),
+    }
 }
 
 /// Zero or less stands for the usual time.
