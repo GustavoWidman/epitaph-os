@@ -44,6 +44,7 @@ use super::{
 };
 use crate::{
     device::{Device, What},
+    fs::overlays,
     process,
     sync::{IrqSpinLock, Mutex},
     time::Instant,
@@ -315,8 +316,9 @@ impl Backing {
         let (on, below) = match (path.file_type(), file.ops_as::<BlockFile>()) {
             (FileType::Regular, _) => {
                 let inode = file.holder().ok_or(Errno::EINVAL)?;
-                let data = Data::of(inode, &**path.filesystem());
-                (On::File(data), super::device(path.dev()))
+                let filesystem = overlays::filesystem_with(path, &inode);
+                let below = super::device(filesystem.dev());
+                (On::File(Data::of(inode, &*filesystem)), below)
             }
             (FileType::BlockDevice, Some(block)) => {
                 let below = block.device.clone();

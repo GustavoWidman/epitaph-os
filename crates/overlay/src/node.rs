@@ -16,9 +16,10 @@ use abi::{FallocFlags, OpenFlags};
 use lock::Mutex;
 use spin::RwLock;
 use vfs::{
-    ahead::Nearby, Access, AccessTimes, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry,
-    DirectIo, Errno, FileType, FileUsage, Inode, Known, Listing, Metadata, NewNode, Page, Refresh,
-    RenameMode, Result, RunSink, SetAttr, Shown, SleepyMutex, Tag, Told, Watcher, WriteAt, S_ISGID,
+    ahead::Nearby, holder_of, same_object, Access, AccessTimes, Acl, AclKind, Arrival, Cached,
+    Change, Dev, DirEntry, DirectIo, Errno, FileType, FileUsage, Inode, Known, Listing, Metadata,
+    NewNode, Page, Path, Refresh, RenameMode, Result, RunSink, SetAttr, Shown, SleepyMutex, Tag,
+    Told, Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -529,6 +530,15 @@ impl Node {
     fn data(&self) -> Result<Arc<dyn Inode>> {
         let body = self.body.read();
         Ok(body.data()?.inode.clone())
+    }
+
+    /// The file of a layer that holds its data in `held`, or did before they
+    /// were copied, and the root of that layer.
+    pub fn layer_with(&self, held: &Arc<dyn Inode>) -> Option<(Arc<dyn Inode>, Path)> {
+        let body = self.body();
+        let mut all = body.upper.iter().chain(body.lower.last());
+        let real = all.find(|real| same_object(&holder_of(&real.inode), held))?;
+        Some((real.inode.clone(), real.layer.root.clone()))
     }
 
     /// [`Node::data`], and whether that is in the upper layer.

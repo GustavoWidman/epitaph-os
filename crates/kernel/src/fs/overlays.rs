@@ -3,7 +3,7 @@
 //! which files of those each file of an overlay stands for.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::mem;
+use core::{any::Any, mem};
 
 use abi::Errno;
 use cred::Cred;
@@ -11,10 +11,10 @@ use handover::{
     parts::{self, KernelFilesystem, OverlayFiles},
     sort_by_key, Record, Why,
 };
-use overlay::{Around, Overlay};
+use overlay::{node::Node, Around, Overlay};
 use vfs::{
     places::{Held, HeldFiles, Mounts, NO_FILESYSTEM},
-    Dev, FileSystem, Inode,
+    Dev, FileSystem, Inode, Path,
 };
 
 use super::Kernel;
@@ -28,6 +28,20 @@ use crate::{
 
 /// Has the credentials in the record, and says which number they have there.
 pub type Credentials<'a> = dyn FnMut(&Arc<Cred>, &mut Record) -> Result<u32, Errno> + 'a;
+
+/// The filesystem without layers that has `held`, the pages of the file at
+/// `path`.
+pub fn filesystem_with(path: &Path, held: &Arc<dyn Inode>) -> Arc<dyn FileSystem> {
+    let (mut inode, mut filesystem) = (path.inode().clone(), path.filesystem().clone());
+    loop {
+        let any: &dyn Any = &*inode;
+        let node = any.downcast_ref::<Node>();
+        let Some((below, root)) = node.and_then(|node| node.layer_with(held)) else {
+            return filesystem;
+        };
+        (inode, filesystem) = (below, root.filesystem().clone());
+    }
+}
 
 /// Adds `overlays`, each with its number, which rise, to `record`, which has all
 /// mounts. The files that somebody has of them are among the `held`. Returns the

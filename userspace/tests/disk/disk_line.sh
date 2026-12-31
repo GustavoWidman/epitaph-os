@@ -1,10 +1,16 @@
-# Disks in files on disks in files, which all go with the last unmount: six
-# directly on each other, and more with an overlay between each.
+# Disks in files on disks in files, which all go with the last unmount: directly
+# on each other, and with an overlay between each.
 set -eu
 PATH=/nix/profile/disk:/nix/profile/bin:/bin
 mountpoint -q /sys || mount -t sysfs none /sys
 mkdir /line
 ls /sys/block > /disks
+
+# The most disks on top of each other. Linux has no limit.
+case $(uname -r) in
+*epitaph*) most=6 ;;
+*) most= ;;
+esac
 
 # line LEVELS KIND
 line() {
@@ -25,6 +31,13 @@ line() {
         fi
         i=$((i + 1))
     done
+    if [ "$1" = "$most" ]; then
+        truncate -s 1M "$at/more"
+        if losetup --find "$at/more"; then
+            echo "there are more than $most disks on top of each other"
+            exit 1
+        fi
+    fi
     # The file of each disk keeps the filesystem below, until the last goes.
     i=0
     while [ $i -lt "$1" ]; do
@@ -38,11 +51,8 @@ line() {
 
 line 6 plain
 # Each flush, of mkfs.ext4 and of every unmount, goes down through all the disks
-# below. That takes Linux on a busy host longer than the test may for 40.
-case $(uname -r) in
-*epitaph*) line 40 overlays ;;
-*) line 12 overlays ;;
-esac
+# below, so many of them take long.
+line "${most:-12}" overlays
 rmdir /line
 # The numbers go again, as another test may add one of them.
 python3 - <<'PY'
