@@ -58,7 +58,7 @@ let
       "wait for the swap on /dev/mapper/vg-swap"
     ];
     swap-lvm-nofail = [ { swapDevices = [ { device = "/dev/mapper/vg-swap"; options = [ "nofail" ]; } ]; } ];
-    nfs-server = [ { services.nfs.server.enable = true; } "!no NFS server" ];
+    nfs-server = [ { services.nfs.server.enable = true; } "!NFS server only reads" ];
     kvm = [ { virtualisation.libvirtd.enable = true; security.polkit.enable = true; } "!no KVM" ];
     bond = [ { networking.bonds.bond0.interfaces = [ "eth0" ]; } "!networking.bonds" ];
     module = [

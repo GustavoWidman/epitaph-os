@@ -77,7 +77,7 @@ in
     ++ lib.optional (config.networking.bonds != { })
       "Epitaph has no bonded network links: networking.bonds has no effect on it."
     ++ lib.optional config.services.nfs.server.enable
-      "Epitaph has no NFS server: services.nfs.server exports nothing on it."
+      "Epitaph's NFS server only reads, over versions 4.1 and 4.2: no client can change what services.nfs.server exports."
     ++ lib.optional config.virtualisation.libvirtd.enable
       "Epitaph has no KVM: the machines of virtualisation.libvirtd are emulated on it, or do not start."
     ++ lib.optional (modules != [ ])
