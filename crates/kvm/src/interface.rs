@@ -38,6 +38,46 @@ pub struct Special {
     pub cr8: u64,
 }
 
+impl Special {
+    /// As after a reset, 16 bytes below 4 GiB with the instruction pointer
+    /// [`RESET_RIP`].
+    pub fn at_reset() -> Special {
+        let segment = |kind: u16| Segment {
+            attributes: kind | PRESENT,
+            limit: 0xffff,
+            ..Segment::default()
+        };
+        let mut segments = [segment(SYSTEM | 3); 10];
+        segments[At::Cs as usize] = Segment {
+            selector: 0xf000,
+            base: 0xffff_0000,
+            ..segment(SYSTEM | 11)
+        };
+        for table in [At::Gdt, At::Idt] {
+            segments[table as usize] = Segment {
+                limit: 0xffff,
+                ..Segment::default()
+            };
+        }
+        segments[At::Ldt as usize] = segment(2);
+        segments[At::Task as usize] = segment(11);
+        Special {
+            segments,
+            control: Control {
+                // The caches are off, as far as anybody looks at that.
+                cr0: CR0_ET | 0b11 << 29,
+                cr3: 0,
+                cr4: 0,
+                efer: 0,
+            },
+            cr2: 0,
+            cr8: 0,
+        }
+    }
+}
+
+pub const RESET_RIP: u64 = 0xfff0;
+
 pub fn regs_of(registers: &Registers) -> Regs {
     let [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15] =
         registers.general;
@@ -413,6 +453,17 @@ mod tests {
             change(&mut events);
             assert_eq!(waiting_of(&events, &all), Err(Refused));
         }
+    }
+
+    #[test]
+    fn a_reset_leaves_the_registers_of_real_mode() {
+        let special = Special::at_reset();
+        let sregs = sregs_of(&special, 0, None);
+        assert_eq!(special_of(&sregs), special);
+        assert_eq!((sregs.cs.kind, sregs.ss.kind), (11, 3));
+        assert_eq!((sregs.tr.kind, sregs.ldt.kind, sregs.tr.s), (11, 2, 0));
+        assert_eq!(sregs.cs.base + RESET_RIP, 0xffff_fff0);
+        assert_eq!((sregs.cr0, sregs.idt.limit), (0x6000_0010, 0xffff));
     }
 
     #[test]
