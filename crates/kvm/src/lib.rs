@@ -18,6 +18,7 @@ pub mod decode;
 pub mod events;
 pub mod interface;
 pub mod msr;
+pub mod routes;
 pub mod run;
 pub mod slots;
 pub mod svm;
