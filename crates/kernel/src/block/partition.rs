@@ -2,7 +2,10 @@
 //! program adds and removes.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::{fmt::Write, sync::atomic::AtomicBool};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use abi::Errno;
 use vfs::{Dev, WriteErrors};
@@ -10,12 +13,20 @@ use vfs::{Dev, WriteErrors};
 use super::{
     file,
     names::{Number, Numbers},
-    publish, withdraw, BlockDevice, Cache, SECTOR_SIZE,
+    publish, withdraw, BlockDevice, Cache, PAGE_SECTORS, SECTOR_SIZE,
 };
 use crate::{
     device::{self, What},
     kprintln, log,
 };
+
+/// What a program does with a partition through `BLKPG`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Edit {
+    Add,
+    Remove,
+    Resize,
+}
 
 /// What the disk says of a partition besides where it is.
 #[derive(Clone)]
@@ -56,13 +67,14 @@ impl Partition {
 }
 
 impl BlockDevice {
-    /// Adds or removes a single partition, as parted does before a rescan. A
-    /// disk of the device mapper has none: a program makes one of those for each
-    /// of its partitions. A disk in memory has none either.
+    /// Changes a single partition, as parted and growpart do beside the table.
+    /// One in use can only be resized, and goes on where it starts. A disk of
+    /// the device mapper has none: a program makes one of those for each of its
+    /// partitions. A disk in memory has none either.
     pub(super) fn edit_partition(
         &self,
         part: &abi::BlkpgPartition,
-        add: bool,
+        edit: Edit,
     ) -> Result<(), Errno> {
         const MAX_PARTITIONS: i32 = 256;
         if !self.is_whole() || part.pno <= 0 {
@@ -76,7 +88,7 @@ impl BlockDevice {
         let mut overlap = false;
         let start = part.start as u64;
         let len = part.length as u64;
-        if add
+        if edit != Edit::Remove
             && (number >= MAX_PARTITIONS as u32
                 || part.start < 0
                 || part.length <= 0
@@ -100,34 +112,54 @@ impl BlockDevice {
             };
             if extent.number == number {
                 target = Some((entry, child));
+                continue;
             }
             let at = child.start * SECTOR_SIZE;
-            overlap |= add && start < at + child.bytes() && at < start + len;
+            // Who removes one need not say where it is.
+            overlap |= edit != Edit::Remove && start < at + child.bytes() && at < start + len;
         }
-        if !add {
-            let (entry, child) = target.ok_or(Errno::ENXIO)?;
-            if users.partitions.contains_key(&child.dev) {
-                return Err(Errno::EBUSY);
+        match (edit, target) {
+            (Edit::Add, None) if !overlap => {
+                let entry = Partition {
+                    number,
+                    uuid: String::new(),
+                    label: String::new(),
+                };
+                let extent = Extent {
+                    entry,
+                    start: start / SECTOR_SIZE,
+                    sectors: len / SECTOR_SIZE,
+                };
+                let child = partition(self, &mut Numbers::starting_at(self.dev), extent);
+                publish(Some(parent.ok_or(Errno::ENXIO)?), child);
             }
-            withdraw(entry);
-        } else {
-            if target.is_some() || overlap {
-                return Err(Errno::EBUSY);
+            (Edit::Add, _) => return Err(Errno::EBUSY),
+            (_, None) => return Err(Errno::ENXIO),
+            (Edit::Remove, Some((entry, child))) => {
+                if users.partitions.contains_key(&child.dev) {
+                    return Err(Errno::EBUSY);
+                }
+                withdraw(entry);
             }
-            let entry = Partition {
-                number,
-                uuid: String::new(),
-                label: String::new(),
-            };
-            let extent = Extent {
-                entry,
-                start: start / SECTOR_SIZE,
-                sectors: len / SECTOR_SIZE,
-            };
-            let child = partition(self, &mut Numbers::starting_at(self.dev), extent);
-            publish(Some(parent.ok_or(Errno::ENXIO)?), child);
+            (Edit::Resize, Some((_, child))) => {
+                if start != child.start * SECTOR_SIZE {
+                    return Err(Errno::EINVAL);
+                }
+                if overlap {
+                    return Err(Errno::EBUSY);
+                }
+                child.resize(len / SECTOR_SIZE);
+            }
         }
         Ok(())
+    }
+
+    /// Gives a partition a length of `sectors`.
+    fn resize(&self, sectors: u64) {
+        let old = self.sectors.swap(sectors, Ordering::AcqRel);
+        // The page at the old end has zeros for what lies behind it.
+        let changed = old.min(sectors) / PAGE_SECTORS..old.max(sectors).div_ceil(PAGE_SECTORS);
+        self.cache.forget(changed);
     }
 
     /// Drops the partition devices and reads the table from disk again.
@@ -240,7 +272,7 @@ fn device_of(
         dev,
         minor,
         start,
-        sectors,
+        sectors: sectors.into(),
         partition: Some(entry),
         removed: AtomicBool::new(false),
         swap: AtomicBool::new(false),

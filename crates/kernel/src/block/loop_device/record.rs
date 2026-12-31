@@ -205,7 +205,7 @@ fn partitions_of(whole: &BlockDevice) -> Result<Vec<LoopPartition>, Errno> {
             number: *number,
             device: device.dev.encode(),
             start: device.start,
-            sectors: device.sectors,
+            sectors: device.sectors(),
             label: bytes_of(label.as_bytes())?,
             uuid: bytes_of(uuid.as_bytes())?,
             is_protected: device.is_protected(),

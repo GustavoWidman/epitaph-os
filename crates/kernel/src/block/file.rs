@@ -15,13 +15,15 @@ use vfs::{
 };
 
 use super::{
-    loop_device, Batch, BlockDevice, Bounce, Completion, Op, Submitted, PAGE_SECTORS, SECTOR_SIZE,
+    loop_device, partition::Edit, Batch, BlockDevice, Bounce, Completion, Op, Submitted,
+    PAGE_SECTORS, SECTOR_SIZE,
 };
 use crate::{process, sched, uaccess};
 
 const BLKPG: u32 = 0x1269;
 const BLKPG_ADD_PARTITION: i32 = 1;
 const BLKPG_DEL_PARTITION: i32 = 2;
+const BLKPG_RESIZE_PARTITION: i32 = 3;
 const BLKROSET: u32 = 0x125d;
 const BLKRASET: u32 = 0x1262;
 const BLKFRASET: u32 = 0x1264;
@@ -450,12 +452,13 @@ impl FileOps for BlockFile {
                     return Err(Errno::EACCES);
                 }
                 let part: abi::BlkpgPartition = uaccess::read(command.data)?;
-                let add = match command.op {
-                    BLKPG_ADD_PARTITION => true,
-                    BLKPG_DEL_PARTITION => false,
+                let edit = match command.op {
+                    BLKPG_ADD_PARTITION => Edit::Add,
+                    BLKPG_DEL_PARTITION => Edit::Remove,
+                    BLKPG_RESIZE_PARTITION => Edit::Resize,
                     _ => return Err(Errno::EINVAL),
                 };
-                device.edit_partition(&part, add)?;
+                device.edit_partition(&part, edit)?;
             }
             BLKRRPART => {
                 process::require(Capability::SysAdmin)?;

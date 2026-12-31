@@ -953,7 +953,7 @@ const CAIRN_TESTS: [&str; 80] = [
 
 /// The files of the disk suite that the boot on Cairn leaves out, and why.
 #[cfg(test)]
-const NOT_ON_CAIRN: [(&str, &str); 67] = [
+const NOT_ON_CAIRN: [(&str, &str); 68] = [
     (
         "block_device.sh",
         "looks for ext4's superblock; the other devices run it",
@@ -1038,6 +1038,7 @@ const NOT_ON_CAIRN: [(&str, &str); 67] = [
         "an overlay on its own ext4, which has few inodes",
     ),
     ("reserved_blocks.sh", "the blocks that ext4 keeps for root"),
+    ("resized_partition.sh", "partitions of loop devices"),
     ("reused_blocks.sh", "ext4 in loop devices"),
     ("reused_inodes", "the inodes of ext4, which serve again"),
     (

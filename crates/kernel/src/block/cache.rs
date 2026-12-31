@@ -202,6 +202,12 @@ impl Cache {
                 }
                 break;
             }
+            // It has a page more, or more of this one, since the look above:
+            // what comes of that is not for others to find.
+            if sectors < SECTORS_PER_PAGE && sector + sectors != device.sectors() {
+                self.shard(next).abandon(next, &done);
+                break;
+            }
             #[cfg(feature = "handover")]
             mm::taken::give_to_cache();
             if let Err(err) =
