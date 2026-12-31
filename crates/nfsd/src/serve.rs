@@ -8,6 +8,7 @@ use nfs::{
     attr::{Attribute, Bitmap, Kind},
     handle::{Handle, StateId},
     ops::{access, share, Listing, Operation, Turn, Verifier},
+    rpc::{AUTH_NONE, AUTH_SYS},
     xdr::View,
 };
 
@@ -186,7 +187,9 @@ impl<H: Host> Work<'_, H> {
                 if let Arguments::Sequence(turn, is_kept) = arguments {
                     return self.begin(call, &request, &turn, is_kept);
                 }
-                self.operate(arguments, is_last).map(|()| None)
+                self.operate(arguments, is_last)?;
+                self.check_flavor(operation, &request, is_last)?;
+                Ok(None)
             });
             let (outcome, again) = match outcome {
                 Ok(again) => (Ok(()), again),
@@ -349,6 +352,23 @@ impl<H: Host> Work<'_, H> {
             }
             _ => self.operate_on_file(arguments, &ticket),
         }
+    }
+
+    /// Whether the file that `operation` went to may be reached with the
+    /// caller's kind of credential. Not asked if nothing is done with the file,
+    /// and not before operations with which a client finds out what the right
+    /// kind is (RFC 8881, section 2.6.3.1).
+    fn check_flavor(&self, operation: Operation, rest: &Request<'_>, is_last: bool) -> Outcome<()> {
+        if is_last || !goes_to_file(operation) || finds_flavor(rest.clone().operation().0) {
+            return Ok(());
+        }
+        let flavor = match self.peer.who {
+            Some(_) => AUTH_SYS,
+            None => AUTH_NONE,
+        };
+        let is_taken =
+            (self.current.as_ref()).is_none_or(|chosen| self.host.takes(&chosen.file, flavor));
+        is_taken.then_some(()).ok_or(Status::WRONGSEC)
     }
 
     /// The current file, which all operations from here on need.
@@ -656,6 +676,25 @@ impl<H: Host> Work<'_, H> {
         self.answer.data(is_end, data);
         Ok(())
     }
+}
+
+/// Whether an operation leaves another current file.
+fn goes_to_file(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::PUTFH
+            | Operation::PUTPUBFH
+            | Operation::PUTROOTFH
+            | Operation::RESTOREFH
+            | Operation::LOOKUP
+            | Operation::LOOKUPP
+    )
+}
+
+/// Whether an operation says what kind of credential a file takes, or leads to
+/// another file, which is looked at then.
+fn finds_flavor(operation: Operation) -> bool {
+    goes_to_file(operation) || matches!(operation, Operation::SECINFO | Operation::SECINFO_NO_NAME)
 }
 
 /// A request begins with its place in a session, or is one alone that is about
