@@ -10,7 +10,7 @@ use vfs::Result;
 use super::{
     channel::Files,
     counts::Shown,
-    nodes::{Content, Directory, Entry, Leaf, Special},
+    nodes::{Content, Directory, Entry, Id, Leaf, Special},
 };
 use crate::namespace::Net;
 
@@ -23,24 +23,30 @@ const EACH: u64 = 4;
 pub fn directory(net: &Net, ino: u64) -> Directory {
     let nfsd = super::of(net);
     let all = nfsd.caches.all();
-    Directory::new(ino, move || {
+    let id = Id::new(Arc::as_ptr(&nfsd), ino);
+    let net = net.clone();
+    Directory::new(id, move || {
         let of_each = all.iter().zip(0_u64..).map(|(files, place)| {
-            let ino = FIRST + EACH * place;
-            Entry::new(files.name(), topic(files.clone(), ino))
+            let id = id.with(FIRST + EACH * place);
+            Entry::new(files.name(), topic(files.clone(), &net, id))
         });
-        let counts = Leaf::new(FIRST + EACH * all.len() as u64, 0o444, Shown(nfsd.clone()));
+        let last = id.with(FIRST + EACH * all.len() as u64);
+        let counts = Leaf::new(last, 0o444, Shown(nfsd.clone()));
         Ok(of_each.chain([Entry::new("nfsd", counts)]).collect())
     })
 }
 
-fn topic(files: Arc<dyn Files>, ino: u64) -> Directory {
-    Directory::new(ino, move || {
-        let channel = files.clone();
-        let open = Box::new(move || channel.clone().open());
+fn topic(files: Arc<dyn Files>, net: &Net, id: Id) -> Directory {
+    let net = net.clone();
+    Directory::new(id, move || {
+        let (channel, net) = (files.clone(), net.clone());
+        let open = Box::new(move || channel.clone().open(net.clone(), Vec::new()));
+        let number = |place| id.with(id.ino + place);
+        let id = number(1);
         Ok(alloc::vec![
-            Entry::new("channel", Special { ino: ino + 1, open }),
-            Entry::new("content", Leaf::new(ino + 2, 0o400, Known(files.clone()))),
-            Entry::new("flush", Leaf::new(ino + 3, 0o600, Flush(files.clone()))),
+            Entry::new("channel", Special { id, open }),
+            Entry::new("content", Leaf::new(number(2), 0o400, Known(files.clone()))),
+            Entry::new("flush", Leaf::new(number(3), 0o600, Flush(files.clone()))),
         ])
     })
 }

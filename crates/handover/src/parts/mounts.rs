@@ -4,9 +4,14 @@ use crate::wire::{choices, fields, Bytes};
 
 /// The type of the [`KernelFilesystem`] that has the variables of the firmware.
 pub const VARIABLES: &[u8] = b"efivarfs";
-/// That of one that has the control groups, whose files are the only ones there
-/// with the same inode numbers under each kernel.
+/// That of one that has the control groups, whose files have the same inode
+/// numbers under each kernel.
 pub const CONTROL_GROUPS: &[u8] = b"cgroup2";
+/// That of one for the programs that help with NFS. The same holds for its
+/// directories.
+pub const PIPES: &[u8] = b"rpc_pipefs";
+/// That of one by which a server of NFS is run.
+pub const NFS_CONTROL: &[u8] = b"nfsd";
 /// That of one that has the processes.
 pub const PROCESSES: &[u8] = b"proc";
 /// The kind of the filesystem that has the devices and interfaces.
@@ -158,7 +163,8 @@ choices! {
         2 => Processes(u32),
         /// A `cgroup2`: the control groups from this one down.
         3 => Groups(u64),
-        /// A `sysfs`: the interfaces of this network namespace.
+        /// A `sysfs`: the interfaces of this network namespace. An `nfsd`: its
+        /// server.
         4 => Interfaces(u32),
     }
 }

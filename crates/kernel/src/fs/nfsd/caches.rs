@@ -12,13 +12,17 @@ use nfsd::{
     line::Line,
     Outcome, Status,
 };
-use vfs::{FileType, Path, Result};
+use vfs::{FileType, OpenFile, Path, Result};
 
 use super::{
-    channel::{errno, Channel, Files, Topic},
+    channel::{self, errno, Channel, Files, Topic},
     patience::Patience,
 };
-use crate::{fs::vfs, log, syscall::with_caller};
+use crate::{
+    fs::{vfs, written::Written},
+    log,
+    syscall::with_caller,
+};
 
 /// The filesystems that can be exported: their files have handles that hold.
 const EXPORTABLE: [&str; 3] = ["cairn", "ext4", "tmpfs"];
@@ -284,6 +288,14 @@ pub struct Caches {
     groups: Arc<Channel<Groups>>,
     exports: Arc<Channel<Exports>>,
     paths: Arc<Channel<Paths>>,
+}
+
+/// What `file` is an opening of, if it is one over which the program answers.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    channel::written::<Domains>(file)
+        .or_else(|| channel::written::<Groups>(file))
+        .or_else(|| channel::written::<Exports>(file))
+        .or_else(|| channel::written::<Paths>(file))
 }
 
 /// Somebody who asks for exports.

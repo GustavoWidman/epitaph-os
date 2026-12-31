@@ -17,7 +17,7 @@ use crate::{
     parts::{
         Group, KernelFilesystem, Kind, Made, Mount, MountedFilesystem, NamedFile, NamespaceFile,
         NextNumbers, Place, Shows, To, TreeHolder, VariableFile, CONTROL_GROUPS, DEVICES, INITIAL,
-        NAMESPACES, PROCESSES, VARIABLES,
+        NAMESPACES, NFS_CONTROL, PIPES, PROCESSES, VARIABLES,
     },
     section::Section,
     Error, Record, Why,
@@ -78,7 +78,9 @@ fn check_shown(record: &Record, at: &KernelFilesystem) -> Checked {
             let is_right = |own: &Kind| matches!(own, Kind::Numbers(_));
             namespaces::is_of_kind(record, number, is_right)
         }
-        Shows::Interfaces(number) if at.kind.0 == DEVICES && number != INITIAL => {
+        Shows::Interfaces(number)
+            if matches!(&at.kind.0[..], DEVICES | NFS_CONTROL) && number != INITIAL =>
+        {
             namespaces::is_of_kind(record, number, |own| *own == Kind::Net)
         }
         Shows::Groups(group) if at.kind.0 == CONTROL_GROUPS && group != Group::ROOT => {
@@ -111,8 +113,8 @@ fn is_disk_or_memory(record: &Record, number: u32) -> bool {
 /// numbers.
 pub fn keeps_numbers(record: &Record, number: u32) -> bool {
     let made = find(&record.kernel_filesystems, |at| at.number, number);
-    made.is_some_and(|at| at.kind.0 == CONTROL_GROUPS || is_overlay(at))
-        || is_disk_or_memory(record, number)
+    let has_fixed = |at: &KernelFilesystem| matches!(&at.kind.0[..], CONTROL_GROUPS | PIPES);
+    made.is_some_and(|at| has_fixed(at) || is_overlay(at)) || is_disk_or_memory(record, number)
 }
 
 /// Whether a server has the files of the filesystem, and the record those that

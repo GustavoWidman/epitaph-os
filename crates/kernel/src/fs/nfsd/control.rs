@@ -21,7 +21,7 @@ use vfs::{Dev, FileSystem, FsStats, Inode, NameLock, OpenFile, Result, NAME_MAX,
 use super::{
     connection::prepare,
     listen,
-    nodes::{Content, Directory, Entry, Leaf},
+    nodes::{Content, Directory, Entry, Id, Leaf},
     of,
     server::{now, Listener, Server, BACKLOG},
     Nfsd, Settings,
@@ -50,7 +50,11 @@ pub struct Control {
 /// That of the caller's network namespace. It gets the number of `dev` if
 /// nobody has mounted it.
 pub fn filesystem(dev: impl FnOnce() -> Dev) -> Arc<dyn FileSystem> {
-    let net = Net::current();
+    of_net(Net::current(), dev)
+}
+
+/// That of `net`.
+pub fn of_net(net: NetNs, dev: impl FnOnce() -> Dev) -> Arc<dyn FileSystem> {
     let nfsd = of(&net);
     let mut last = nfsd.control.lock();
     if let Some(control) = last.upgrade() {
@@ -63,6 +67,12 @@ pub fn filesystem(dev: impl FnOnce() -> Dev) -> Arc<dyn FileSystem> {
     });
     *last = Arc::downgrade(&control);
     control
+}
+
+impl Control {
+    pub fn net(&self) -> &Net {
+        &self.net
+    }
 }
 
 impl Drop for Control {
@@ -103,7 +113,8 @@ impl FileSystem for Control {
 }
 
 fn root(nfsd: Arc<Nfsd>, net: NetNs) -> Directory {
-    Directory::new(1, move || {
+    let id = Id::new(Arc::as_ptr(&nfsd), 1);
+    Directory::new(id, move || {
         let threads = Threads(nfsd.clone(), net.clone());
         let ports = Ports(nfsd.clone(), net.clone());
         let time = |of| Seconds {
@@ -112,26 +123,41 @@ fn root(nfsd: Arc<Nfsd>, net: NetNs) -> Directory {
         };
         let own = nfsd.clone();
         Ok(alloc::vec![
-            Entry::new("threads", Leaf::new(2, 0o600, threads)),
-            Entry::new("portlist", Leaf::new(3, 0o600, ports)),
-            Entry::new("versions", Leaf::new(4, 0o600, Versions(nfsd.clone()))),
+            Entry::new("threads", Leaf::new(id.with(2), 0o600, threads)),
+            Entry::new("portlist", Leaf::new(id.with(3), 0o600, ports)),
+            Entry::new(
+                "versions",
+                Leaf::new(id.with(4), 0o600, Versions(nfsd.clone()))
+            ),
             Entry::new(
                 "nfsv4leasetime",
-                Leaf::new(5, 0o600, time(|all| &mut all.lease))
+                Leaf::new(id.with(5), 0o600, time(|all| &mut all.lease))
             ),
             Entry::new(
                 "nfsv4gracetime",
-                Leaf::new(6, 0o600, time(|all| &mut all.grace))
+                Leaf::new(id.with(6), 0o600, time(|all| &mut all.grace))
             ),
-            Entry::new("v4_end_grace", Leaf::new(7, 0o600, EndGrace(nfsd.clone()))),
-            Entry::new("max_block_size", Leaf::new(8, 0o400, Block(nfsd.clone()))),
-            Entry::new("export_features", Leaf::new(9, 0o444, Features)),
-            Entry::new("exports", Leaf::new(10, 0o400, Exports(nfsd.clone()))),
+            Entry::new(
+                "v4_end_grace",
+                Leaf::new(id.with(7), 0o600, EndGrace(nfsd.clone()))
+            ),
+            Entry::new(
+                "max_block_size",
+                Leaf::new(id.with(8), 0o400, Block(nfsd.clone()))
+            ),
+            Entry::new("export_features", Leaf::new(id.with(9), 0o444, Features)),
+            Entry::new(
+                "exports",
+                Leaf::new(id.with(10), 0o400, Exports(nfsd.clone()))
+            ),
             Entry::new(
                 "unlock_filesystem",
-                Leaf::new(12, 0o200, Unlock(nfsd.clone()))
+                Leaf::new(id.with(12), 0o200, Unlock(nfsd.clone()))
             ),
-            Entry::new("clients", Directory::new(11, move || clients(&own))),
+            Entry::new(
+                "clients",
+                Directory::new(id.with(11), move || clients(&own, id))
+            ),
         ])
     })
 }
@@ -380,7 +406,7 @@ impl Content for Exports {
 }
 
 /// A directory for each client, with its number for a name.
-fn clients(nfsd: &Nfsd) -> Result<Vec<Entry>> {
+fn clients(nfsd: &Nfsd, id: Id) -> Result<Vec<Entry>> {
     let Some(server) = nfsd.server() else {
         return Ok(Vec::new());
     };
@@ -391,23 +417,32 @@ fn clients(nfsd: &Nfsd) -> Result<Vec<Entry>> {
     let directory = |key: ClientKey| {
         let server = server.clone();
         // Eight for each, above those of the other files.
-        let ino = (key.id() & 0xffff_ffff) * 8 + 16;
-        let files = move || Ok(client_files(&server, key, ino));
-        Entry::new(format!("{}", key.id()), Directory::new(ino, files))
+        let id = id.with((key.id() & 0xffff_ffff) * 8 + 16);
+        let files = move || Ok(client_files(&server, key, id));
+        Entry::new(format!("{}", key.id()), Directory::new(id, files))
     };
     asked::list(keys.len(), keys.into_iter().map(directory))
 }
 
-fn client_files(server: &Arc<Server>, key: ClientKey, ino: u64) -> Vec<Entry> {
+fn client_files(server: &Arc<Server>, key: ClientKey, id: Id) -> Vec<Entry> {
     let of = |what| OfClient {
         server: server.clone(),
         key,
         what,
     };
     alloc::vec![
-        Entry::new("info", Leaf::new(ino + 1, 0o400, of(What::Info))),
-        Entry::new("states", Leaf::new(ino + 2, 0o400, of(What::States))),
-        Entry::new("ctl", Leaf::new(ino + 3, 0o200, of(What::Control))),
+        Entry::new(
+            "info",
+            Leaf::new(id.with(id.ino + 1), 0o400, of(What::Info))
+        ),
+        Entry::new(
+            "states",
+            Leaf::new(id.with(id.ino + 2), 0o400, of(What::States))
+        ),
+        Entry::new(
+            "ctl",
+            Leaf::new(id.with(id.ino + 3), 0o200, of(What::Control))
+        ),
     ]
 }
 
@@ -553,6 +588,10 @@ impl OfClient {
 }
 
 impl Content for OfClient {
+    fn why_not_left(&self) -> Option<&'static str> {
+        Some("about a client of the NFS server")
+    }
+
     fn text(&self) -> Result<Vec<u8>> {
         match self.what {
             What::Info => self.info(),

@@ -26,11 +26,16 @@ use vfs::{
 };
 
 use super::{
-    nodes::{Directory, Entry, Special},
+    channel::why_not_left,
+    nodes::{Directory, Entry, Id, Special},
     patience::Patience,
 };
 use crate::{
-    fs::served::WRITABLE,
+    fs::{
+        served::WRITABLE,
+        text::Reading,
+        written::{Left, Written},
+    },
     log,
     namespace::Net,
     poll::Head,
@@ -223,6 +228,13 @@ impl ClientList {
         })
     }
 
+    /// That of a server that is gone.
+    fn gone() -> Arc<ClientList> {
+        let list = ClientList::new();
+        list.talk.lock().is_over = true;
+        list
+    }
+
     /// Finds the program, and has it say who may have something back. An error
     /// means that there is no list.
     pub fn begin(&self) -> Result<Vec<Vec<u8>>> {
@@ -375,8 +387,14 @@ impl List for ClientList {
 /// finds the file there that is of their own network namespace.
 pub fn directory() -> Arc<Directory> {
     static SHARED: Once<Arc<Directory>> = Once::new();
-    let new = || Arc::new(Directory::new(DIRECTORY, files));
+    let new = || Arc::new(Directory::new(id(DIRECTORY), files));
     SHARED.call_once(new).clone()
+}
+
+/// All are of the one directory.
+fn id(ino: u64) -> Id {
+    static PLACE: u8 = 0;
+    Id::new(&PLACE, ino)
 }
 
 fn files() -> Result<Vec<Entry>> {
@@ -385,9 +403,10 @@ fn files() -> Result<Vec<Entry>> {
     let list = server.map(|server| server.list.clone());
     let list = list.filter(|list| !list.is_over());
     let file = list.map(|list| {
-        let ino = list.ino;
-        let open = Box::new(move || Opening::begin(&list));
-        Entry::new(NAME, Special { ino, open })
+        let id = id(list.ino);
+        let net = Net::clone(&net);
+        let open = Box::new(move || Opening::begin(&list, &net));
+        Entry::new(NAME, Special { id, open })
     });
     Ok(file.into_iter().collect())
 }
@@ -400,13 +419,46 @@ fn tell(event: WatchMask) {
 }
 
 /// One opening of the file.
-struct Opening(Arc<ClientList>);
+struct Opening(Arc<ClientList>, Net);
 
 impl Opening {
-    fn begin(list: &Arc<ClientList>) -> Arc<dyn FileOps> {
+    fn begin(list: &Arc<ClientList>, net: &Net) -> Arc<dyn FileOps> {
         list.talk.lock().openings += 1;
         list.tell_news();
-        Arc::new(Opening(list.clone()))
+        Arc::new(Opening(list.clone(), net.clone()))
+    }
+}
+
+/// What `file` is an opening of, if it is the file of a list.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opening>().map(|it| it as _)
+}
+
+/// An opening of the file of `net` as the last kernel had it. If the server was
+/// gone, so is this.
+pub fn go_on(net: &Net, is_over: bool) -> Arc<dyn FileOps> {
+    let server = net.nfsd.get().and_then(|nfsd| nfsd.server());
+    let list = server
+        .filter(|_| !is_over)
+        .map(|server| server.list.clone());
+    Opening::begin(&list.unwrap_or_else(ClientList::gone), net)
+}
+
+/// The next kernel asks anew whatever has no answer.
+impl Written for Opening {
+    fn why_not_left(&self) -> Option<&'static str> {
+        why_not_left(&self.1)
+    }
+
+    fn leave(&self) -> Result<Left> {
+        Ok(Left {
+            reading: Reading {
+                is_over: self.0.is_over(),
+                ..Reading::default()
+            },
+            net: self.1.try_hold(),
+            ..Left::default()
+        })
     }
 }
 

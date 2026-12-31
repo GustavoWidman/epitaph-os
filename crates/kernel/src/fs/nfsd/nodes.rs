@@ -3,12 +3,44 @@
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
+use core::any::Any;
+
 use abi::{Errno, Timespec};
 use vfs::{
-    Cred, Dev, DirEntry, FileOps, FileType, Inode, Metadata, OpenFile, PollEvents, Result, SetAttr,
+    notify::Identity, Cred, Dev, DirEntry, FileOps, FileType, Inode, Metadata, OpenFile,
+    PollEvents, Result, SetAttr,
 };
 
-use crate::fs::text::Text;
+use crate::fs::{
+    text::Text,
+    written::{Arriving, Left, Written},
+};
+
+/// Which file it is, however often it is made up.
+#[derive(Clone, Copy)]
+pub struct Id {
+    /// The address of what the file is about, which its directory has too.
+    of: u64,
+    /// Above 0, and each its own among those.
+    pub ino: u64,
+}
+
+impl Id {
+    pub fn new<T: ?Sized>(of: *const T, ino: u64) -> Id {
+        Id {
+            of: of.cast::<()>().addr() as u64,
+            ino,
+        }
+    }
+
+    pub fn with(self, ino: u64) -> Id {
+        Id { ino, ..self }
+    }
+
+    fn identity(self) -> Identity {
+        Identity(self.of, self.ino)
+    }
+}
 
 fn metadata(ino: u64, file_type: FileType, perm: u32) -> Metadata {
     let start = Timespec::default();
@@ -56,18 +88,14 @@ impl Entry {
 type List = dyn Fn() -> Result<Vec<Entry>> + Send + Sync;
 
 pub struct Directory {
-    ino: u64,
+    id: Id,
     list: Box<List>,
 }
 
 impl Directory {
-    /// The entries have numbers above 0, each its own.
-    pub fn new(
-        ino: u64,
-        list: impl Fn() -> Result<Vec<Entry>> + Send + Sync + 'static,
-    ) -> Directory {
+    pub fn new(id: Id, list: impl Fn() -> Result<Vec<Entry>> + Send + Sync + 'static) -> Directory {
         Directory {
-            ino,
+            id,
             list: Box::new(list),
         }
     }
@@ -75,7 +103,11 @@ impl Directory {
 
 impl Inode for Directory {
     fn metadata(&self) -> Metadata {
-        metadata(self.ino, FileType::Directory, 0o755)
+        metadata(self.id.ino, FileType::Directory, 0o755)
+    }
+
+    fn identity(&self) -> Identity {
+        self.id.identity()
     }
 
     fn setattr(&self, _: &SetAttr) -> Result<()> {
@@ -118,6 +150,11 @@ pub trait Content: Send + Sync + 'static {
         Err(Errno::EINVAL)
     }
 
+    /// Why the next kernel cannot go on with an opening of it, if it cannot.
+    fn why_not_left(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Takes what one write has, without the end of the line.
     fn take(&self, _line: &[u8]) -> Result<()> {
         Err(Errno::EINVAL)
@@ -126,15 +163,15 @@ pub trait Content: Send + Sync + 'static {
 
 /// A file with a text, or lines for something.
 pub struct Leaf {
-    ino: u64,
+    id: Id,
     perm: u32,
     content: Arc<dyn Content>,
 }
 
 impl Leaf {
-    pub fn new(ino: u64, perm: u32, content: impl Content) -> Leaf {
+    pub fn new(id: Id, perm: u32, content: impl Content) -> Leaf {
         Leaf {
-            ino,
+            id,
             perm,
             content: Arc::new(content),
         }
@@ -143,7 +180,11 @@ impl Leaf {
 
 impl Inode for Leaf {
     fn metadata(&self) -> Metadata {
-        metadata(self.ino, FileType::Regular, self.perm)
+        metadata(self.id.ino, FileType::Regular, self.perm)
+    }
+
+    fn identity(&self) -> Identity {
+        self.id.identity()
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
@@ -160,13 +201,17 @@ impl Inode for Leaf {
 
 /// A file in which each opening is something of its own.
 pub struct Special {
-    pub ino: u64,
+    pub id: Id,
     pub open: Box<dyn Fn() -> Arc<dyn FileOps> + Send + Sync>,
 }
 
 impl Inode for Special {
     fn metadata(&self) -> Metadata {
-        metadata(self.ino, FileType::Regular, 0o600)
+        metadata(self.id.ino, FileType::Regular, 0o600)
+    }
+
+    fn identity(&self) -> Identity {
+        self.id.identity()
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
@@ -181,6 +226,39 @@ impl Inode for Special {
 struct Opened {
     content: Arc<dyn Content>,
     text: Text,
+}
+
+/// What `file` is an opening of, if that is a file with a text.
+pub fn written(file: &OpenFile) -> Option<Arc<dyn Written>> {
+    file.ops_as::<Opened>().map(|it| it as _)
+}
+
+/// What the file at `inode` says, if it is one with a text.
+pub fn content(inode: &Arc<dyn Inode>) -> Option<Arc<dyn Content>> {
+    let inode: &(dyn Any + Send + Sync) = &**inode;
+    let leaf: Option<&Leaf> = inode.downcast_ref();
+    leaf.map(|leaf| leaf.content.clone())
+}
+
+/// An opening of a file that says this, as it was under the last kernel.
+pub fn go_on(content: Arc<dyn Content>, arriving: Arriving<'_>) -> Arc<dyn FileOps> {
+    Arc::new(Opened {
+        content,
+        text: Text::arrived(arriving.opener, arriving.left, arriving.unread),
+    })
+}
+
+impl Written for Opened {
+    fn why_not_left(&self) -> Option<&'static str> {
+        self.content.why_not_left()
+    }
+
+    fn leave(&self) -> Result<Left> {
+        Ok(Left {
+            reading: self.text.leave()?,
+            ..Left::default()
+        })
+    }
 }
 
 impl FileOps for Opened {
