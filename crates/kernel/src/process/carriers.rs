@@ -10,7 +10,7 @@ use vfs::FdTable;
 use super::{Mm, Process, Thread};
 use crate::{
     fs::nfs,
-    kexec::memory::{list_of, push},
+    kexec::memory::push,
     mm::user::{Backing, Vma},
     netdev::tun::{self, TunFile},
     sched,
@@ -64,11 +64,7 @@ impl Found {
 }
 
 fn carries(process: &Process) -> Result<bool, Errno> {
-    let threads = process.with_threads(|threads| {
-        let mut all = list_of(threads.len())?;
-        all.extend(threads.iter().cloned());
-        Ok::<_, Errno>(all)
-    })?;
+    let threads = process.tasks()?;
     let threads = || threads.iter().filter_map(|task| task.user());
     let mut found = Found::default();
     // Most threads share the table of the one before.
