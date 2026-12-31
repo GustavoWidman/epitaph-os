@@ -189,10 +189,14 @@ impl Shared {
         if freezing.is_frozen() {
             return Err(Errno::EBUSY);
         }
-        self.is_up()?;
+        let is_read_only = self.read_only.load(Ordering::Relaxed);
+        match is_read_only {
+            true => self.is_up()?,
+            false => self.takes_writes()?,
+        }
         freezing.outer.close();
         freezing.inner.close();
-        if !self.read_only.load(Ordering::Relaxed) {
+        if !is_read_only {
             if let Err(err) = self.write_all_in_place(without) {
                 freezing.end();
                 return Err(err);
@@ -218,9 +222,9 @@ impl Shared {
         self.with_memory(without, || {
             let _one = self.turn_to_commit();
             self.reap();
-            let mut fs = self.fs.write();
+            let fs = self.fs.write();
             match fs.writable() {
-                true => self.leave_clean(&mut fs),
+                true => self.leave_clean(fs),
                 false => Ok(()),
             }
         })
@@ -232,6 +236,8 @@ impl Shared {
             return Err(Errno::EINVAL);
         }
         self.freezing.end();
+        // It may have found damage meanwhile.
+        self.flusher.wake_all();
         Ok(())
     }
 }
