@@ -141,10 +141,20 @@ mod x86_64 {
 
     struct Machine {
         machine: OwnedFd,
-        cpu: OwnedFd,
+        cpu: Cpu,
         memory: Region,
         read_only: Region,
+    }
+
+    struct Cpu {
+        file: OwnedFd,
         run: Region,
+    }
+
+    impl AsRawFd for Cpu {
+        fn as_raw_fd(&self) -> i32 {
+            self.file.as_raw_fd()
+        }
     }
 
     impl Machine {
@@ -167,15 +177,11 @@ mod x86_64 {
                 };
                 must(set(&machine, KVM_SET_USER_MEMORY_REGION, &region), "a slot");
             }
-            let cpu = owned(ioctl(&machine, KVM_CREATE_VCPU, 0), "a CPU");
-            let size = must(ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0), "the size") as usize;
-            let run = Region::map(size / PAGE, 3, MAP_SHARED, cpu.as_raw_fd());
             let this = Machine {
+                cpu: Cpu::new(kvm, &machine, 0),
                 machine,
-                cpu,
                 memory,
                 read_only,
-                run: must(run, "mapping the state of a run"),
             };
             this.set_up(kvm, code);
             this
@@ -236,19 +242,7 @@ mod x86_64 {
             sregs.cr4 = 1 << 9 | 1 << 5;
             sregs.efer = 1 << 10 | 1 << 8;
             must(set(&self.cpu, KVM_SET_SREGS, &sregs), "special registers");
-            self.go_to(CODE, 0);
-        }
-
-        fn go_to(&self, rip: u64, rflags: u64) {
-            let regs = Regs {
-                rip,
-                rflags: rflags | 2,
-                rsp: STACK,
-                rbx: 0x20_0000,
-                rbp: 0x40_0000,
-                ..Regs::zeroed()
-            };
-            must(set(&self.cpu, KVM_SET_REGS, &regs), "registers");
+            self.cpu.go_to(CODE, 0);
         }
 
         fn write(&self, guest: u64, bytes: &[u8]) {
@@ -263,13 +257,37 @@ mod x86_64 {
             // SAFETY: as above.
             unsafe { from.cast::<[u8; N]>().read_volatile() }
         }
+    }
+
+    impl Cpu {
+        fn new(kvm: &File, machine: &OwnedFd, id: u64) -> Cpu {
+            let file = owned(ioctl(machine, KVM_CREATE_VCPU, id), "a CPU");
+            let size = must(ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0), "the size") as usize;
+            let run = Region::map(size / PAGE, 3, MAP_SHARED, file.as_raw_fd());
+            Cpu {
+                file,
+                run: must(run, "mapping the state of a run"),
+            }
+        }
+
+        fn go_to(&self, rip: u64, rflags: u64) {
+            let regs = Regs {
+                rip,
+                rflags: rflags | 2,
+                rsp: STACK,
+                rbx: 0x20_0000,
+                rbp: 0x40_0000,
+                ..Regs::zeroed()
+            };
+            must(set(self, KVM_SET_REGS, &regs), "registers");
+        }
 
         fn state(&self) -> *mut Run {
             self.run.at.cast()
         }
 
         fn go(&self) -> Result<u64, i32> {
-            ioctl(&self.cpu, KVM_RUN, 0)
+            ioctl(self, KVM_RUN, 0)
         }
 
         /// What the guest stops for next.
@@ -355,19 +373,19 @@ mod x86_64 {
         }
 
         fn regs(&self) -> Regs {
-            get(&self.cpu, KVM_GET_REGS)
+            get(self, KVM_GET_REGS)
         }
 
         /// Reads the state of the CPU and sets it again, but for a change. An
         /// owner does so on the way, before it runs the guest again.
         fn synchronize(&self, change: impl FnOnce(&mut Regs)) {
             let mut regs = self.regs();
-            let sregs: Sregs = get(&self.cpu, KVM_GET_SREGS);
-            let events: VcpuEvents = get(&self.cpu, KVM_GET_VCPU_EVENTS);
+            let sregs: Sregs = get(self, KVM_GET_SREGS);
+            let events: VcpuEvents = get(self, KVM_GET_VCPU_EVENTS);
             change(&mut regs);
-            must(set(&self.cpu, KVM_SET_REGS, &regs), "the registers again");
-            must(set(&self.cpu, KVM_SET_SREGS, &sregs), "the special ones");
-            must(set(&self.cpu, KVM_SET_VCPU_EVENTS, &events), "the events");
+            must(set(self, KVM_SET_REGS, &regs), "the registers again");
+            must(set(self, KVM_SET_SREGS, &sregs), "the special ones");
+            must(set(self, KVM_SET_VCPU_EVENTS, &events), "the events");
         }
     }
 
@@ -398,37 +416,39 @@ mod x86_64 {
                 "hlt",
             ),
         );
-        guest.wants(Stop::Out {
+        guest.cpu.wants(Stop::Out {
             port: 0x10,
             size: 2,
             value: 0x1234,
         });
-        guest.wants_value(
+        guest.cpu.wants_value(
             Stop::In {
                 port: 0x11,
                 size: 1,
             },
             0x5a,
         );
-        guest.wants(store(DEVICES + 8, 4, 0x125a));
-        guest.wants_value(load(DEVICES + 16, 8), 0x1122_3344_5566_7788);
+        guest.cpu.wants(store(DEVICES + 8, 4, 0x125a));
+        guest
+            .cpu
+            .wants_value(load(DEVICES + 16, 8), 0x1122_3344_5566_7788);
         // The guest has the answer although it goes no further.
-        guest.stop_at_once(true);
-        check("a run that is to stop at once", guest.go(), Err(EINTR));
+        guest.cpu.stop_at_once(true);
+        check("a run that is to stop at once", guest.cpu.go(), Err(EINTR));
         check(
             "what a device gave",
-            guest.regs().rcx,
+            guest.cpu.regs().rcx,
             0x1122_3344_5566_7788,
         );
-        guest.stop_at_once(false);
-        guest.wants(store(DEVICES, 1, 0x88));
-        guest.wants_value(load(DEVICES + 4, 4), 7);
-        guest.wants(store(DEVICES + 4, 4, 12));
-        guest.wants_value(load(DEVICES + 32, 8), 0x0101);
-        guest.wants_value(load(DEVICES + 40, 8), 0x0202);
-        guest.wants(store(DEVICES + 48, 8, 0x0101));
-        guest.wants(store(DEVICES + 56, 8, 0x0202));
-        guest.wants(HALTED);
+        guest.cpu.stop_at_once(false);
+        guest.cpu.wants(store(DEVICES, 1, 0x88));
+        guest.cpu.wants_value(load(DEVICES + 4, 4), 7);
+        guest.cpu.wants(store(DEVICES + 4, 4, 12));
+        guest.cpu.wants_value(load(DEVICES + 32, 8), 0x0101);
+        guest.cpu.wants_value(load(DEVICES + 40, 8), 0x0202);
+        guest.cpu.wants(store(DEVICES + 48, 8, 0x0101));
+        guest.cpu.wants(store(DEVICES + 56, 8, 0x0202));
+        guest.cpu.wants(HALTED);
     }
 
     /// The owner sets the registers while a device is asked. The device is asked
@@ -451,34 +471,34 @@ mod x86_64 {
             port: 0x11,
             size: 1,
         };
-        guest.wants_value(asks, 0x5a);
-        guest.synchronize(|regs| regs.rax = 0x7700);
-        guest.wants_value(load(DEVICES + 8, 4), 0x1234);
-        check("what a port gave", guest.regs().rax, 0x775a);
-        guest.synchronize(|_| {});
-        guest.synchronize(|regs| regs.rdx = 5);
-        guest.wants(store(DEVICES + 12, 4, 0x1234));
-        check("what the owner gave", guest.regs().rdx, 5);
-        guest.synchronize(|_| {});
-        guest.synchronize(|regs| regs.rdx = 6);
-        guest.wants_value(load(DEVICES + 16, 4), 4);
-        check("what it gave at a store", guest.regs().rdx, 6);
-        guest.synchronize(|_| {});
-        guest.wants(store(DEVICES + 16, 4, 7));
-        guest.synchronize(|_| {});
+        guest.cpu.wants_value(asks, 0x5a);
+        guest.cpu.synchronize(|regs| regs.rax = 0x7700);
+        guest.cpu.wants_value(load(DEVICES + 8, 4), 0x1234);
+        check("what a port gave", guest.cpu.regs().rax, 0x775a);
+        guest.cpu.synchronize(|_| {});
+        guest.cpu.synchronize(|regs| regs.rdx = 5);
+        guest.cpu.wants(store(DEVICES + 12, 4, 0x1234));
+        check("what the owner gave", guest.cpu.regs().rdx, 5);
+        guest.cpu.synchronize(|_| {});
+        guest.cpu.synchronize(|regs| regs.rdx = 6);
+        guest.cpu.wants_value(load(DEVICES + 16, 4), 4);
+        check("what it gave at a store", guest.cpu.regs().rdx, 6);
+        guest.cpu.synchronize(|_| {});
+        guest.cpu.wants(store(DEVICES + 16, 4, 7));
+        guest.cpu.synchronize(|_| {});
         for (at, value) in [(32, 0x0101), (40, 0x0202)] {
-            guest.wants_value(load(DEVICES + at, 8), value);
-            guest.synchronize(|_| {});
+            guest.cpu.wants_value(load(DEVICES + at, 8), value);
+            guest.cpu.synchronize(|_| {});
         }
         for (at, value) in [(48, 0x0101), (56, 0x0202)] {
-            guest.wants(store(DEVICES + at, 8, value));
-            guest.synchronize(|_| {});
+            guest.cpu.wants(store(DEVICES + at, 8, value));
+            guest.cpu.synchronize(|_| {});
         }
         // Behind the load, which has four bytes.
-        guest.wants_value(load(DEVICES + 24, 8), 1);
-        guest.synchronize(|regs| regs.rip += 4);
-        guest.wants(HALTED);
-        check("what nobody loaded", guest.regs().rcx, 0x1234);
+        guest.cpu.wants_value(load(DEVICES + 24, 8), 1);
+        guest.cpu.synchronize(|regs| regs.rip += 4);
+        guest.cpu.wants(HALTED);
+        check("what nobody loaded", guest.cpu.regs().rcx, 0x1234);
     }
 
     /// What goes through strings, over the end of memory, and to a page that
@@ -507,21 +527,21 @@ mod x86_64 {
         // SAFETY: it is in the region, and the guest does not run.
         unsafe { guest.read_only.at.cast::<u32>().add(1).write_volatile(77) };
         for value in b"abc".map(u32::from) {
-            guest.wants(Stop::Out {
+            guest.cpu.wants(Stop::Out {
                 port: 0x20,
                 size: 1,
                 value,
             });
         }
         let word = |text: [u8; 4]| u32::from_le_bytes(text).into();
-        guest.wants(store(DEVICES + 64, 4, word(*b"0123")));
-        guest.wants(store(DEVICES + 68, 4, word(*b"4567")));
-        guest.wants(store(END, 2, 0x4433));
+        guest.cpu.wants(store(DEVICES + 64, 4, word(*b"0123")));
+        guest.cpu.wants(store(DEVICES + 68, 4, word(*b"4567")));
+        guest.cpu.wants(store(END, 2, 0x4433));
         check("what got to memory", guest.read(END - 2), [0x11, 0x22]);
-        guest.wants(store(READ_ONLY + 4, 4, 0x4433_2211));
-        guest.wants(store(READ_ONLY + 4, 4, 78));
-        guest.wants(HALTED);
-        check("a load of what takes no stores", guest.regs().rcx, 77);
+        guest.cpu.wants(store(READ_ONLY + 4, 4, 0x4433_2211));
+        guest.cpu.wants(store(READ_ONLY + 4, 4, 78));
+        guest.cpu.wants(HALTED);
+        check("a load of what takes no stores", guest.cpu.regs().rcx, 77);
     }
 
     /// Writes of `CR0` and `CR4`, and what no CPU takes there.
@@ -540,28 +560,28 @@ mod x86_64 {
                 "mov cr4, rax",
             ),
         );
-        guest.wants(HALTED);
+        guest.cpu.wants(HALTED);
         let sregs: Sregs = get(&guest.cpu, KVM_GET_SREGS);
         let bits = (sregs.cr4 & 0x80, sregs.cr0 & 0x1_0000);
         check("what the guest turned on", bits, (0x80, 0x1_0000));
-        guest.wants(Stop::Out {
+        guest.cpu.wants(Stop::Out {
             port: 13,
             size: 1,
-            value: guest.regs().rax as u32 & 0xff,
+            value: guest.cpu.regs().rax as u32 & 0xff,
         });
     }
 
     /// What nobody can do in place of the CPU.
     fn unknown(kvm: &File) {
         let guest = Machine::new(kvm, code!("fld dword ptr [rbx]"));
-        match guest.next() {
+        match guest.cpu.next() {
             Stop::Unknown {
                 size: 15,
                 bytes: [0xd9, 0x03, ..],
             } => {}
             other => fail(format!("an unknown instruction gave {other:x?}")),
         }
-        check("where the guest is", guest.regs().rip, CODE);
+        check("where the guest is", guest.cpu.regs().rip, CODE);
     }
 
     /// Interrupts for the guest, and signals for its owner. The guest never
@@ -570,9 +590,9 @@ mod x86_64 {
         let guest = Machine::new(kvm, code!("2:", "pause", "jmp 2b"));
         let before = Usage::of(1);
         interrupt_after(Duration::from_millis(500));
-        check("a run until a signal", guest.go(), Err(EINTR));
+        check("a run until a signal", guest.cpu.go(), Err(EINTR));
         // SAFETY: the kernel no longer writes it.
-        let reason = unsafe { (*guest.state()).exit_reason };
+        let reason = unsafe { (*guest.cpu.state()).exit_reason };
         check("why it ended", reason, KVM_EXIT_INTR);
         let usage = Usage::of(1);
         let user = usage.user - before.user;
@@ -583,18 +603,18 @@ mod x86_64 {
         }
 
         // SAFETY: the kernel reads it with the next run.
-        unsafe { (*guest.state()).request_interrupt_window = 1 };
-        guest.go_to(CODE, FLAG_INTERRUPTS);
-        guest.wants(Stop::Other(KVM_EXIT_IRQ_WINDOW_OPEN));
+        unsafe { (*guest.cpu.state()).request_interrupt_window = 1 };
+        guest.cpu.go_to(CODE, FLAG_INTERRUPTS);
+        guest.cpu.wants(Stop::Other(KVM_EXIT_IRQ_WINDOW_OPEN));
         let send = || set(&guest.cpu, KVM_INTERRUPT, &0x40_u32);
         check("an interrupt", send(), Ok(0));
         check("one more on the way", send(), Err(EEXIST));
-        guest.wants(Stop::Out {
+        guest.cpu.wants(Stop::Out {
             port: 0x40,
             size: 1,
             value: 0,
         });
-        guest.wants(HALTED);
+        guest.cpu.wants(HALTED);
     }
 
     /// What a program gets that asks for what there is not.
