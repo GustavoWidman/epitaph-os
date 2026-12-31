@@ -15,6 +15,7 @@ pub mod cpuid;
 pub mod events;
 pub mod msr;
 pub mod slots;
+pub mod walk;
 
 /// A guest or its owner asked for what it may not have: `#GP` for the one,
 /// `EINVAL` for the other.
