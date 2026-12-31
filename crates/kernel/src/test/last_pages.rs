@@ -1043,6 +1043,7 @@ fn gets_files_beside(
         let page = held.pages.pop().ok_or("the last pages are too many")?;
         frame::free_frames(page, 0);
     }
+    memory::say_again();
     sched::wake(&lone.task);
     beside();
     let result = join.wait(1);

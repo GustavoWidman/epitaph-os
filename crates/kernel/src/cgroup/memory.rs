@@ -47,6 +47,7 @@ use cgroup::{
     },
     Id,
 };
+use klog::RateLimit;
 use refault::{Dropped, Look, Memory, Need};
 
 use super::with_tree;
@@ -2365,6 +2366,7 @@ fn end_one(short: Short, pages: u64) -> Room {
         .filter(|(standing, process)| *standing != Standing::Lost && may_end(process));
     let scored = candidates.filter_map(|one| Some((badness(&one.1, total)?, one)));
     let Some((_, (standing, victim))) = scored.max_by_key(|&(score, _)| score) else {
+        say_what_is_left(short, pages);
         panic_if_asked(short);
         short.count(Event::Out);
         return Room::Never;
@@ -2379,6 +2381,7 @@ fn end_one(short: Short, pages: u64) -> Room {
     if short.excess(pages) == 0 {
         return Room::Made;
     }
+    say_what_is_left(short, pages);
     panic_if_asked(short);
     short.count(Event::Out);
     let (path, whole) = with_tree(|tree| {
@@ -2433,6 +2436,42 @@ fn end_one(short: Short, pages: u64) -> Room {
             });
     }
     Room::Soon
+}
+
+/// How often [`say_what_is_left`] spoke.
+static SAID: SpinLock<RateLimit> = SpinLock::new(RateLimit::new());
+
+/// Has the next look that finds nothing say so, whatever was said before.
+#[cfg(feature = "ktest")]
+pub(crate) fn say_again() {
+    *SAID.lock() = RateLimit::new();
+}
+
+/// Tells the kernel's log why nothing could go for `short`, which is to take
+/// `pages` more: what it lacks and has of files, and what of all files has yet
+/// to be written. Once a second at most, and takes no memory for that.
+fn say_what_is_left(short: Short, pages: u64) {
+    const PERIOD: u64 = 1_000_000_000;
+    let now = time::now().as_nanos();
+    if !SAID.lock().admits(now, PERIOD, 1) {
+        return;
+    }
+    let of = match short {
+        Short::Group(_) => "a group",
+        Short::Machine => "the machine",
+    };
+    let kib = |pages: u64| pages * PAGE_SIZE as u64 / 1024;
+    log!(
+        Error,
+        "Epitaph memory: nothing of {of} can go, short:{}kB files:{}kB spared:{}kB, \
+         of all files changed:{}kB on-the-way:{}kB, flushers due:{}",
+        kib(short.excess(pages)),
+        kib(short.files()),
+        kib(short.spared()),
+        kib(caches::dirty_pages() as u64),
+        kib(caches::writeback_pages() as u64),
+        caches::flushers_due(),
+    );
 }
 
 /// Tells the kernel's log that `victim`, which has `mm`, ends for the memory
