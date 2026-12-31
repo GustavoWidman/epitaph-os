@@ -13,11 +13,13 @@ extern crate alloc;
 pub mod host;
 mod identify;
 mod name;
+mod query;
 mod queue;
 
 pub use host::HostMemory;
 pub use identify::{active_namespaces, controller, namespace, Controller, Namespace};
 pub use name::{Identity, Names};
+pub use query::Query;
 pub use queue::{Completion, Pair};
 
 /// The page the driver has the controller use, in every list and queue.
