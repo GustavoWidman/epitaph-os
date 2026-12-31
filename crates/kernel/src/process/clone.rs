@@ -21,6 +21,7 @@ use crate::{
     cgroup::memory,
     mm::{stack::KernelStack, VirtAddr},
     namespace::{self, PidNs},
+    perf,
     pidfd::{self, PidFd},
     sched::{self, Task},
     syscall::keys,
@@ -279,9 +280,11 @@ pub fn clone(frame: &mut TrapFrame, mut args: CloneArgs) -> Result<Pid, Errno> {
         resources,
         stack,
     };
+    let heritage = perf::heritage(thread, sibling)?;
     let Made { task, pidfd, vfork } = new_thread(frame, &args, thread, parts)?;
 
     // Nothing fails from here on, so nobody finds a child that never runs.
+    heritage.go_to(&task);
     FORKS.fetch_add(1, Ordering::Relaxed);
     if let Some(pidfd) = pidfd {
         pidfd.keep();

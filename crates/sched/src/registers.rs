@@ -56,6 +56,11 @@ impl Parked {
     pub fn leave(&self, cpu: usize) {
         self.0.store(cpu, Ordering::Relaxed);
     }
+
+    /// Whether the thread ran before, and last on another CPU than `cpu`.
+    pub fn is_elsewhere(&self, cpu: usize) -> bool {
+        ![cpu, NOWHERE].contains(&self.0.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for Held {

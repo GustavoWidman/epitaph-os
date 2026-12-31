@@ -266,6 +266,8 @@ impl Marks {
     /// There is a `place`, so that a task without one takes no lock to find
     /// out.
     pub const PLACED: u8 = 1 << 0;
+    /// Events of `perf_event_open` count what the task does.
+    pub const COUNTED: u8 = 1 << 1;
 }
 
 /// Whether a task had to [wait for long](super::STARVES) for a CPU: since it

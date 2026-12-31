@@ -51,6 +51,7 @@ pub(crate) use idle::Idle;
 pub(crate) use idle::{find_host_busy, gate, is_host_busy, quiet, unheard, EMPTY_HALTS, KICKS};
 pub use policy::{lend, round, set_scheduling, ROUND_MS, USUAL_ROUND_MS};
 pub use pressure::{io_wait, memory_stall};
+use task::Marks;
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
@@ -68,6 +69,7 @@ use crate::{
         tlb,
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
+    perf,
     process::{rest, Thread},
     profile, smp,
     sync::{self, IrqSpinLockGuard},
@@ -140,6 +142,8 @@ pub(crate) struct CpuSched {
     arrivals: u64,
     /// The switches from one task to another, the idle one included.
     switches: u64,
+    /// Events of `perf_event_open` count what every task does here.
+    is_counted: bool,
     /// When the next tick is due. It stays as it is from one task to the
     /// next, and goes out when it finds the CPU idle.
     tick: Option<Instant>,
@@ -174,6 +178,7 @@ impl CpuSched {
             waited: 0,
             arrivals: 0,
             switches: 0,
+            is_counted: false,
             tick: None,
             ticks: 0,
             runs_out: None,
@@ -1096,6 +1101,29 @@ fn change_cpus(task: &Task, wish: CpuSet, granted: CpuSet) -> bool {
     }
 }
 
+/// Has every switch from or to `task` go through [`perf::switch`], or no more.
+/// Returns the CPU that the task runs on: a switch there began before that, and
+/// the next one is told of.
+pub(crate) fn follow_task(task: &Task, follows: bool) -> Option<usize> {
+    loop {
+        let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+        let _sched = cpu.sched.lock();
+        // Another CPU may have taken it.
+        if task.cpu() != cpu.id {
+            continue;
+        }
+        task.set_mark(Marks::COUNTED, follows);
+        let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), task);
+        return runs.then_some(cpu.id);
+    }
+}
+
+/// [`follow_task`] for every switch on the CPU `cpu`, which is up.
+pub(crate) fn follow_cpu(cpu: usize, follows: bool) {
+    let cpu = percpu::get(cpu).expect("a CPU that is up");
+    cpu.sched.lock().is_counted = follows;
+}
+
 /// Has `task`, whose affinity changed under its `wake_lock`, leave a CPU that
 /// it may not run on. If it runs there, that is at its next switch, which the
 /// CPU is told to make before it goes back to user mode. A queued one may be
@@ -1244,6 +1272,9 @@ fn switch(yields: bool) {
         }
         sched.switches += 1;
     }
+    // Under the lock, as whoever changes one of them then looks what runs.
+    let is_counted =
+        sched.is_counted || prev.has_mark(Marks::COUNTED) || next.has_mark(Marks::COUNTED);
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
@@ -1276,6 +1307,9 @@ fn switch(yields: bool) {
         spin_loop();
     }
     next.on_cpu.store(true, Ordering::Relaxed);
+    if is_counted {
+        perf::switch(cpu, &prev, next);
+    }
     switch_user_state(&prev, next);
     // Nothing may stay on a stack that a dead task never comes back to.
     drop(prev);

@@ -20,7 +20,7 @@ use crate::{
     exec::Strings,
     kexec,
     mm::{self, user::MMAP_MIN, VirtAddr, PAGE_SIZE, USER_END},
-    power,
+    perf, power,
     process::{
         self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, persona, signal,
         trace::access::Exception, with_thread, CloneArgs, Event, Events, ExitStatus, Named, Pid,
@@ -768,6 +768,8 @@ const PR_GET_SECUREBITS: u32 = 27;
 const PR_SET_SECUREBITS: u32 = 28;
 const PR_SET_TIMERSLACK: u32 = 29;
 const PR_GET_TIMERSLACK: u32 = 30;
+const PR_TASK_PERF_EVENTS_DISABLE: u32 = 31;
+const PR_TASK_PERF_EVENTS_ENABLE: u32 = 32;
 const PR_SET_MM: u32 = 35;
 const PR_SET_CHILD_SUBREAPER: u32 = 36;
 const PR_GET_CHILD_SUBREAPER: u32 = 37;
@@ -839,6 +841,11 @@ pub fn prctl(frame: &mut TrapFrame, option: u32, [arg2, arg3, arg4, arg5]: [u64;
             Ok(0)
         }
         PR_GET_TIMERSLACK => Ok(thread.thread().timer_slack.get()),
+        PR_TASK_PERF_EVENTS_DISABLE | PR_TASK_PERF_EVENTS_ENABLE => {
+            let is_on = option == PR_TASK_PERF_EVENTS_ENABLE;
+            perf::set_opened_on(thread.thread(), is_on);
+            Ok(0)
+        }
         PR_SET_MM => set_mm(arg2, arg3),
         PR_SET_CHILD_SUBREAPER => {
             controls.subreaper.store(arg2 != 0, Ordering::Relaxed);

@@ -433,6 +433,9 @@ fn look_at_thread(thread: &Thread, lines: &mut Lines<'_>) {
         shown_time: _,
         places: _,
         parked: _,
+        // Each event has its file, which has a line. Of one that is closed there
+        // is nothing to keep.
+        perf: _,
         // What the thread is about to do or waits for. One that rests has
         // nothing of these, and neither has the one that asks for the next
         // kernel.

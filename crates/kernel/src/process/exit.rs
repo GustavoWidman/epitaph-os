@@ -20,7 +20,7 @@ use super::{
 use crate::{
     fatal, futex, log,
     mm::{user, VirtAddr},
-    sched,
+    perf, sched,
     terminal::job,
     uring,
 };
@@ -117,6 +117,8 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         trace::retire(current.task());
         let lingers = trace::end(thread, status);
+        // Whoever waits for the end reads what there was to count.
+        perf::exit(current.task(), thread);
         // The task can outlive the parent's wait. Give back its signal
         // charges before the last thread can make the process a zombie.
         drop(thread.with_signals(|signals| signals.pending.close()));
