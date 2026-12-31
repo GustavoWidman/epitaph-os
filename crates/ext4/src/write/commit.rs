@@ -51,6 +51,11 @@ pub struct Checkpoint {
 /// checkpoint's blocks and the journal superblock that empties the log.
 struct Ordered {
     blocks: Vec<BlockWrite>,
+    /// The superblock on its way to its place, if it says that the filesystem
+    /// is larger than the one there does. It goes between the others and the
+    /// seal: whoever finds it looks for the descriptors of all its groups
+    /// before the journal.
+    size: Option<BlockWrite>,
     /// Whether the blocks go to their places, not to the log.
     in_place: bool,
     seal: Option<BlockWrite>,
@@ -68,7 +73,7 @@ impl Ordered {
             false => device.write(&list)?,
         }
         device.flush()?;
-        if let Some((at, bytes)) = &self.seal {
+        for (at, bytes) in self.size.iter().chain(&self.seal) {
             device.write_durable(&[(*at, bytes)])?;
         }
         Ok(())
@@ -101,6 +106,21 @@ impl Checkpoint {
     pub fn write<D: BlockDevice>(&self, device: &D) -> Result<(), Error> {
         self.writes.write(device)
     }
+}
+
+/// Adds the writes of `blocks` to their places to `room`, without the block
+/// `last`, whose write it returns.
+fn in_place(
+    blocks: &BTreeMap<u64, Block>,
+    block_size: u64,
+    last: Option<u64>,
+    room: &mut Room,
+) -> Option<BlockWrite> {
+    let write = |(&block, bytes): (&u64, &Block)| (block * block_size, bytes.clone());
+    let is_last = |block: &u64| Some(*block) == last;
+    let others = blocks.iter().filter(|(block, _)| !is_last(block));
+    room.writes.extend(others.map(write));
+    blocks.iter().find(|(block, _)| is_last(block)).map(write)
 }
 
 impl State {
@@ -236,19 +256,20 @@ impl<S: BlockDevice> Filesystem<S> {
         );
 
         self.finish_transaction()?;
+        let (home, _) = self.superblock_place();
         let state = self.state()?;
         let now = (state.now.sec, state.now.nsec);
         let blocks = &state.txn.blocks;
-        let (sequence, writes, seal) = match &mut state.journal {
+        let (sequence, writes, size, seal) = match &mut state.journal {
             Some(journal) => {
                 let logged = journal.log(blocks, &revokes, now, room)?;
-                (Some(logged.sequence), logged.blocks, Some(logged.commit))
+                let sequence = Some(logged.sequence);
+                (sequence, logged.blocks, None, Some(logged.commit))
             }
             None => {
-                let writes = blocks.iter();
-                let writes = writes.map(|(&block, bytes)| (block * bs, bytes.clone()));
-                room.writes.extend(writes);
-                (None, room.writes, None)
+                let size = in_place(blocks, bs, state.grown.then_some(home), &mut room);
+                state.grown = false;
+                (None, room.writes, size, None)
             }
         };
         let blocks = core::mem::take(&mut state.txn.blocks);
@@ -263,6 +284,7 @@ impl<S: BlockDevice> Filesystem<S> {
             writes: Ordered {
                 in_place: sequence.is_none(),
                 blocks: writes,
+                size,
                 seal,
                 sent,
             },
@@ -329,6 +351,7 @@ impl<S: BlockDevice> Filesystem<S> {
     /// memory until [`Filesystem::finish_checkpoint`].
     pub fn prepare_checkpoint(&mut self) -> Result<Option<Checkpoint>, Error> {
         let bs = self.sb.block_size as u64;
+        let (home, _) = self.superblock_place();
         self.state()?;
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
         if state.in_flight.is_some() {
@@ -343,13 +366,16 @@ impl<S: BlockDevice> Filesystem<S> {
         let mut room = Room::new(&self.source, state.committed.len(), 1, bs as usize, 0)?;
         let sent = Cell::new(core::mem::take(&mut room.sent));
         let seal = journal.checkpointed(&mut room)?;
-        let blocks = state.committed.iter();
-        let blocks = blocks.map(|(&block, bytes)| (block * bs, bytes.clone()));
-        room.writes.extend(blocks);
+        // A growth that has not committed yet comes to its place with a later
+        // checkpoint, which this leaves to do the same.
+        let last = state.grown.then_some(home);
+        let size = in_place(&state.committed, bs, last, &mut room);
+        state.grown &= state.txn.blocks.contains_key(&home);
         state.in_flight = Some(InFlight::Checkpoint);
         Ok(Some(Checkpoint {
             writes: Ordered {
                 blocks: room.writes,
+                size,
                 in_place: true,
                 seal: Some(seal),
                 sent,

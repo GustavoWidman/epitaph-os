@@ -227,6 +227,8 @@ pub(crate) struct State {
     now: Time,
     /// The group the next directory search starts from.
     dir_rotor: u32,
+    /// The superblock in its place may be of a smaller filesystem.
+    grown: bool,
     /// A commit failed: the disk holds an unknown mix, so nothing more is
     /// written.
     failed: bool,
@@ -618,6 +620,7 @@ impl<S: BlockDevice> Filesystem<S> {
             generation: (now.sec as u32) ^ now.nsec.rotate_left(16),
             now,
             dir_rotor: 0,
+            grown: false,
             failed: false,
             clean: false,
             was_whole: false,
