@@ -172,8 +172,12 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     CurrentArch::serial().init(boot_info.rsdp_addr);
     // A failure of what follows needs the way to reset the machine.
     power::init(boot_info.rsdp_addr);
+    // It may have microcode for the CPU in front.
+    if let Err(err) = initrd::init(boot_info) {
+        fail(format_args!("cannot map the initramfs: {err:?}"));
+    }
     CurrentArch::init_kernel_address_space();
-    steps::end("firmware's tables read");
+    steps::end("firmware's tables read, initramfs mapped");
     if skipped != 0 {
         log!(
             Warning,
@@ -181,12 +185,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
             skipped / 1024,
         );
     }
-    if let Err(err) = initrd::init(boot_info) {
-        fail(format_args!("cannot map the initramfs: {err:?}"));
-    }
     display::init(boot_info);
     dmi::init(boot_info);
-    steps::end("initramfs and display mapped");
+    steps::end("display mapped");
 
     let stats = mm::stats();
     kprintln!(

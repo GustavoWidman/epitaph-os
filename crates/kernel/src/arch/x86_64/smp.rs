@@ -27,7 +27,7 @@ use core::{
 use super::{
     apic, clock,
     control::{read_cr0, read_cr4, write_cr0, write_cr4, CR4_FSGSBASE},
-    exception, gdt,
+    exception, gdt, microcode,
 };
 use crate::{
     arch::CpuStart,
@@ -168,6 +168,7 @@ extern "C" fn x86_64_ap_entry(arg: usize) -> ! {
         write_cr0(CR0.load(Ordering::Relaxed));
         write_cr4(CR4.load(Ordering::Relaxed));
     }
+    microcode::init_secondary();
     clock::take_adjustment();
     crate::smp::secondary_main(arg)
 }

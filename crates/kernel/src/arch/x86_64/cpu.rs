@@ -110,7 +110,12 @@ pub(super) fn inl(port: u16) -> u32 {
 pub(super) fn identity() -> errata::x86_64::Cpu {
     let first = __cpuid(0);
     let words = [first.ebx, first.ecx, first.edx];
-    errata::x86_64::Cpu::new(words, __cpuid(1).eax)
+    errata::x86_64::Cpu::new(words, signature())
+}
+
+/// EAX of CPUID leaf 1: the family, model and stepping.
+pub(super) fn signature() -> u32 {
+    __cpuid(1).eax
 }
 
 /// Whether `rep movsb` copies to programs faster than a loop does on this CPU:
@@ -127,15 +132,6 @@ pub(super) fn copies_faster_with_strings() -> bool {
     identity().vendor == errata::x86_64::Vendor::Intel
         && __cpuid(0).eax >= 7
         && __cpuid_count(7, 0).ebx & CPUID_ERMS != 0
-}
-
-/// The revision of the microcode of this CPU, which is Intel's.
-pub(super) fn microcode() -> u32 {
-    const IA32_BIOS_SIGN_ID: u32 = 0x8b;
-    write_msr(IA32_BIOS_SIGN_ID, 0);
-    // `cpuid` puts it into the register.
-    __cpuid(1);
-    (read_msr(IA32_BIOS_SIGN_ID) >> 32) as u32
 }
 
 /// ECX of CPUID leaf 1.

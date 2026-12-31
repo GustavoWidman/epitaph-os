@@ -103,4 +103,5 @@ zram = { path = "../zram" }
 spcr = { path = "../spcr" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+microcode = { path = "../microcode" }
 watchdog = { path = "../watchdog" }

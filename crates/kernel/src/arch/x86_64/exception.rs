@@ -16,7 +16,7 @@ use crate::profile::Interrupted;
 use super::{
     apic, control, debug, firmware, fpu, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
-    uaccess,
+    microcode, uaccess,
     user::TrapFrame,
 };
 
@@ -189,6 +189,9 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
     }
     if !frame.is_from_user() {
         if vector == PAGE_FAULT_VECTOR && uaccess::fixup(frame, read_cr2()) {
+            return;
+        }
+        if vector == GENERAL_PROTECTION_VECTOR && microcode::fixup(frame) {
             return;
         }
         let kind = Exceptions.classify(vector).as_str();

@@ -11,6 +11,9 @@ use ::uevent::Request;
 use abi::Errno;
 use cred::Capability;
 
+#[cfg(target_arch = "x86_64")]
+use crate::arch::microcode;
+
 use super::{
     block,
     file::{says, File, Files, Read, Table},
@@ -203,6 +206,17 @@ const TOPOLOGY: &[File<usize>] = &[
     File::text("thread_siblings_list", |cpu| Ok(format!("{cpu}\n"))),
 ];
 
+/// `microcode`, where Linux could load an update.
+#[cfg(target_arch = "x86_64")]
+const MICROCODE: &[File<usize>] = &[
+    File::text("processor_flags", |_| {
+        Ok(format!("{:#x}\n", microcode::platforms()))
+    }),
+    File::text("version", |&cpu| {
+        Ok(format!("{:#x}\n", microcode::revision_of(cpu)))
+    }),
+];
+
 const MEMORY: &[File<()>] = &[
     File::text("cpulist", |_| Ok(list(percpu::online()))),
     File::text("cpumap", |_| Ok(mask(percpu::online()))),
@@ -278,10 +292,18 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
             then(&rest.chain(more.iter().copied()).collect::<Vec<_>>())
         });
     }
-    let with = |files: &dyn Files, more: &dyn Files| {
-        then(&[&basic, &numbered, &driven, &power, files, more])
-    };
     let none = own(&[]);
+    #[cfg(target_arch = "x86_64")]
+    let microcode = match &device.what {
+        What::Processor(cpu) if microcode::has_files() => Some(of("microcode", MICROCODE, cpu)),
+        _ => None,
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let microcode: Option<Table<()>> = None;
+    let microcode: &dyn Files = microcode.as_ref().map_or(&none, |files| files);
+    let with = |files: &dyn Files, more: &dyn Files| {
+        then(&[&basic, &numbered, &driven, &power, microcode, files, more])
+    };
     match &device.what {
         What::AtaPortClass(number) => {
             const PORT: &[File<u32>] = &[File::text("port_no", |number| Ok(format!("{number}\n")))];

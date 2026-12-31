@@ -6,7 +6,7 @@ use core::{
 use super::{
     control::{read_cr4, write_cr4, CR4_PCIDE, CR4_PGE},
     cpu::{self, write_msr},
-    X86_64,
+    microcode, X86_64,
 };
 use crate::{
     arch::contract::paging::{Entries, Paging, Reach},
@@ -154,6 +154,7 @@ impl Paging for X86_64 {
 
     fn init_kernel_address_space() {
         set_memory_types();
+        microcode::init();
         let root = kernel_root();
         let entries = table(root);
         for entry in &entries[KERNEL_FIRST_SLOT..] {
@@ -238,13 +239,12 @@ impl Paging for X86_64 {
 }
 
 /// Whether `invlpg` may leave the translation of a kernel page while there are
-/// tags. The firmware's microcode is the one that runs, as the kernel loads
-/// none.
+/// tags.
 fn invlpg_leaves_some() -> bool {
     let Some(least) = cpu::identity().microcode_for_invlpg() else {
         return false;
     };
-    let is_old = cpu::microcode() < least;
+    let is_old = microcode::revision() < least;
     if is_old {
         crate::log!(
             Notice,
