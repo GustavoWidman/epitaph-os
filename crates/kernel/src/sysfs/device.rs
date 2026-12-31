@@ -337,6 +337,7 @@ pub fn with_files<R>(device: &Device, then: impl FnOnce(&[&dyn Files]) -> R) -> 
         }
         What::Memory => with(&of("", MEMORY, &()), &none),
         What::Machine => with(&dmi::Identity, &none),
+        What::Monitor(monitor) => with(monitor, &none),
         _ => with(&none, &none),
     }
 }

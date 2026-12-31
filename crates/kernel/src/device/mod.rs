@@ -17,8 +17,8 @@ use spin::Once;
 use vfs::Dev;
 
 use crate::{
-    block::BlockDevice, dev, dmi, kexec::memory::list_of, netdev::netlink::uevent, pci::Function,
-    percpu, sched, sync::IrqSpinLock, terminal::console, time,
+    block::BlockDevice, dev, dmi, hwmon::Monitor, kexec::memory::list_of, netdev::netlink::uevent,
+    pci::Function, percpu, sched, sync::IrqSpinLock, terminal::console, time,
 };
 
 #[cfg(feature = "ktest")]
@@ -99,6 +99,8 @@ pub enum What {
     Memory,
     /// The machine itself, as its firmware describes it.
     Machine,
+    /// The sensors of the device that it is on.
+    Monitor(Monitor),
 }
 
 /// What a device is found under besides its place: those that are reached
@@ -171,6 +173,7 @@ impl What {
             What::Processor(_) => Bus("cpu"),
             What::Memory => Bus("node"),
             What::Machine => Class("dmi"),
+            What::Monitor(_) => Class("hwmon"),
         })
     }
 }

@@ -7,7 +7,8 @@
 //! descriptor open for reading alone discards and zeroes nothing, and
 //! `BLKFLSBUF` takes a superuser. What the disk and its partition say of
 //! themselves is what sysfs says of them. An NVMe disk also passes on the
-//! commands with which `smartctl` reads what its controller says of itself.
+//! commands with which `smartctl` reads what its controller says of itself,
+//! and its temperature is in sysfs as well.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{self, File, OpenOptions};
@@ -229,6 +230,7 @@ fn nvme(partition: &str, disk: &str) {
         fail(format!("{node} has {kelvin} K and read {units} units"));
     }
     println!("{node}: serial {serial}, {kelvin} K, {units} units read");
+    with_sys(|| temperature(disk, i32::from(kelvin)));
 
     let status = ask(&whole, IDENTIFY, 0xffff_fff0, NAMESPACE, &mut page);
     if !matches!(status, Ok(NO_NAMESPACE)) {
@@ -249,6 +251,35 @@ fn nvme(partition: &str, disk: &str) {
         ));
     }
     refused(log.map(drop), EACCES, "the health log as a user");
+}
+
+/// Compares the files of the sensor of the controller that `disk` is on with
+/// `kelvin`, the temperature that its health log has, and with where QEMU's
+/// controller gets too hot.
+fn temperature(disk: &str, kelvin: i32) {
+    let controller = format!("/sys/block/{disk}/device");
+    let controller = must(fs::canonicalize(&controller), &controller);
+    let class = "/sys/class/hwmon";
+    let monitors = must(fs::read_dir(class), class).map(|entry| must(entry, class).path());
+    let is_its_own = |at: &std::path::PathBuf| {
+        fs::canonicalize(at.join("device")).is_ok_and(|device| device == controller)
+    };
+    let Some(monitor) = monitors.into_iter().find(is_its_own) else {
+        fail(format!("no sensors of {}", controller.display()));
+    };
+    let celsius = |kelvin: i32| (kelvin * 1000 - 273_150).to_string();
+    for (name, want) in [
+        ("name", "nvme".to_string()),
+        ("temp1_label", "Composite".to_string()),
+        ("temp1_input", celsius(kelvin)),
+        ("temp1_max", celsius(343)),
+        ("temp1_crit", celsius(373)),
+    ] {
+        let got = must(fs::read_to_string(monitor.join(name)), name);
+        if got != format!("{want}\n") {
+            fail(format!("{name} says {got:?}, not {want}"));
+        }
+    }
 }
 
 fn main() {

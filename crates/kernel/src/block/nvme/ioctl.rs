@@ -66,7 +66,7 @@ impl Namespace {
 impl Controller {
     /// How `query` ended, and the page it wrote to. A controller that does not
     /// answer is reset, since it might still write to the page.
-    fn answer(&self, query: &Query) -> Result<(Completion, Box<[u8; 4096]>), Errno> {
+    pub(super) fn answer(&self, query: &Query) -> Result<(Completion, Box<[u8; 4096]>), Errno> {
         let mut admin = self.admin.lock();
         let is_dead = || {
             let mut queues = self.queues().iter();
