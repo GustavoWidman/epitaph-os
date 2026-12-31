@@ -66,6 +66,7 @@ ram.workspace = true
 refault.workspace = true
 sched.workspace = true
 screen = { workspace = true, features = ["record"] }
+sorted.workspace = true
 spin = { version = "0.9", default-features = false, features = ["mutex", "once", "spin_mutex"] }
 ext4 = { path = "../ext4" }
 fat = { path = "../fat" }

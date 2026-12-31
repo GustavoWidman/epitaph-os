@@ -329,7 +329,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "bpf",
- "paged",
+ "sorted",
 ]
 
 [[package]]
@@ -1265,6 +1265,7 @@ dependencies = [
  "screen",
  "scsi",
  "smbios",
+ "sorted",
  "spcr",
  "spin",
  "swap",
@@ -1977,7 +1978,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "lock",
- "paged",
+ "sorted",
 ]
 
 [[package]]

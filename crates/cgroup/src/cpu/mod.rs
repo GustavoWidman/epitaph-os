@@ -3,6 +3,7 @@
 
 mod pool;
 mod queue;
+mod slots;
 #[cfg(test)]
 mod tests;
 mod timeline;
@@ -13,6 +14,7 @@ use abi::Errno;
 
 pub use self::pool::{Kept, Pool, SLICE};
 pub use self::queue::{Group, RunQueue, Share, Task, LOOKS_AT};
+pub use self::slots::{Room, Slot, Slots};
 pub use self::timeline::Standing;
 use super::{number::integer, Result};
 

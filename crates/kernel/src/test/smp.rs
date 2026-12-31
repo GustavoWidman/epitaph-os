@@ -12,6 +12,7 @@ use core::{
     time::Duration,
 };
 
+use ::sched::{Policy, Scheduling};
 use abi::{Errno, OpenFlags};
 use order::store_first;
 use spin::Once;
@@ -54,7 +55,7 @@ use crate::{
         self, pressure as source,
         stolen_time::plant,
         timer::{self, Expiry, TimerKey},
-        WaitQueue,
+        Group, Place, State, WaitQueue,
     },
     smp,
     sync::{get_or_make, relax, IrqSpinLock, Mutex, Own, SpinLock, SplitLock},
@@ -99,6 +100,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleepy_mutex_without_memory", sleepy_mutex_without_memory),
     ("monitor_without_memory", monitor_without_memory),
     ("sleep_without_memory", sleep_without_memory),
+    ("ready_without_memory", ready_without_memory),
     ("wait_queue_without_memory", wait_queue_without_memory),
     ("head_without_memory", head_without_memory),
     ("futexes_without_memory", futexes_without_memory),
@@ -768,6 +770,76 @@ fn sleep_without_memory() -> TestResult {
         result
     })?;
     join.wait(MANY_WAITERS + 1)
+}
+
+/// Nor does becoming ready, also for the first tasks of their groups on a CPU and
+/// for real-time ones of every priority.
+fn ready_without_memory() -> TestResult {
+    const TASKS: usize = 200;
+    let here = only(percpu::this().id);
+    let gates = Arc::new([(); 2].map(|()| (WaitQueue::new(), AtomicBool::new(false))));
+    let open = |(queue, is_open): &(WaitQueue, AtomicBool)| {
+        is_open.store(true, Ordering::Release);
+        queue.wake_all();
+    };
+    let woken = Arc::new(AtomicUsize::new(0));
+    let join = Join::new();
+    let mut tasks = Vec::new();
+    for _ in 0..TASKS {
+        let (gates, woken) = (gates.clone(), woken.clone());
+        tasks.push(join.spawn_on(here, move || {
+            let pass = |(queue, is_open): &(WaitQueue, AtomicBool)| {
+                queue.wait_until(|| is_open.load(Ordering::Acquire).then_some(()));
+            };
+            pass(&gates[0]);
+            woken.fetch_add(1, Ordering::AcqRel);
+            // With memory again it can end.
+            pass(&gates[1]);
+            sched::set_place(&sched::current(), None);
+            Ok(())
+        })?);
+    }
+    while tasks.iter().any(|task| task.state() != State::Blocked) {
+        sched::yield_now();
+    }
+    let mut groups: Vec<Arc<Group>> = Vec::new();
+    for (number, task) in tasks.iter().enumerate() {
+        let priority = (number % 99 + 1) as u8;
+        if number % 2 == 0 {
+            let changed = sched::set_scheduling(task, |was| {
+                let policy = Policy::Fifo;
+                Ok(Scheduling {
+                    policy,
+                    priority,
+                    ..was
+                })
+            });
+            changed.map_err(|_| "a task does not become a real-time one")?;
+        }
+        // Some are below others.
+        let above = groups.last().filter(|_| number % 8 != 0).cloned();
+        let group = Group::new(u64::MAX - 100 - number as u64, above);
+        let place = Place {
+            group: group.clone(),
+            weighed: Some(group.clone()),
+        };
+        sched::set_place(task, Some(place));
+        groups.push(group);
+    }
+    let (all, wakes) = (woken.clone(), gates.clone());
+    join.spawn_on(here, move || {
+        let result = without_memory(|_| {
+            open(&wakes[0]);
+            while all.load(Ordering::Acquire) < TASKS {
+                sched::yield_now();
+            }
+        });
+        open(&wakes[1]);
+        result
+    })?;
+    let result = join.wait(TASKS + 1);
+    groups.iter().rev().for_each(|group| group.retire());
+    result
 }
 
 /// Nor does it take memory to wait for others to change something.
