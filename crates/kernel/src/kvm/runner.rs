@@ -4,13 +4,19 @@
 use alloc::{format, sync::Arc, vec::Vec};
 use core::mem::offset_of;
 
-use ::kvm::{interface, msr, run::Registers, Refused};
+use ::kvm::{
+    apic::{self, Activity, Effect},
+    interface, msr,
+    run::Registers,
+    Refused,
+};
 use abi::{kvm::*, Pod};
 use vfs::{Errno, FileOps, OpenFile, PollEvents, Result};
 
 use super::{
     cpu::{Cpu, DebugRegisters, Exit},
     device,
+    local::Local,
     machine::Machine,
     stand_in::{self, Around, Asked, Bytes, Outcome, Standing},
 };
@@ -25,7 +31,7 @@ use crate::{
     },
     sched,
     sync::Mutex,
-    uaccess,
+    time, uaccess,
 };
 
 /// `struct kvm_run`, and a page for what ports get and give.
@@ -46,6 +52,8 @@ pub(crate) struct Runner {
     machine: Arc<Machine>,
     id: u8,
     pages: Arc<KernelPages>,
+    /// Its interrupt controller, if its owner does not have that.
+    local: Option<Arc<Local>>,
     /// Held while the guest runs.
     held: Mutex<Held>,
 }
@@ -55,6 +63,11 @@ struct Held {
     standing: Option<Standing>,
     /// What the owner was asked last and has not answered.
     asked: Option<Asked>,
+    /// Without a controller here, its owner knows which CPUs wait for another to
+    /// start them, and all that it runs do.
+    activity: Activity,
+    /// An interrupt that the guest is through with, for its owner to know.
+    ended: Option<u8>,
     /// The signals that wait while the guest runs, if not the usual ones.
     mask: Option<u64>,
 }
@@ -66,6 +79,8 @@ enum Reason {
     Exit(Exit),
     Ask(Asked),
     Unknown(Bytes),
+    /// The guest is through with an interrupt whose line may still be up.
+    Ended(u8),
 }
 
 /// The pages of `file`, to be mapped; `None` if it is another kind of file.
@@ -84,28 +99,43 @@ fn refused(_: Refused) -> Errno {
 impl Runner {
     pub fn new(machine: &Arc<Machine>, id: u8) -> Result<Runner> {
         let pages = KernelPages::new(PAGES).ok_or(Errno::ENOMEM)?;
+        let is_first = id == 0;
+        let local = machine.controllers.get();
+        let local = local.map(|_| Local::new(id, is_first));
         let runner = Runner {
             machine: machine.clone(),
             id,
             pages: Arc::new(pages),
             held: Mutex::new(Held {
-                cpu: Cpu::new(id == 0)?,
+                cpu: Cpu::new(is_first, local.clone())?,
+                activity: match &local {
+                    Some(_) if !is_first => Activity::Off,
+                    _ => Activity::Runs,
+                },
+                ended: None,
                 standing: None,
                 asked: None,
                 mask: None,
             }),
+            local,
         };
         runner.tell_state(&runner.held.lock().cpu);
         Ok(runner)
     }
 
+    pub fn local(&self) -> Option<&Arc<Local>> {
+        self.local.as_ref()
+    }
+
     /// Runs the guest until its owner has something to do.
     fn run(&self, held: &mut Held, mm: &Mm) -> Result<u64> {
         let given: Run = self.pages.read(0, 0);
-        held.cpu.set_cr8(match given.cr8 {
-            cr8 @ 0..16 => cr8,
-            _ => return Err(Errno::EINVAL),
-        });
+        if self.local.is_none() {
+            held.cpu.set_cr8(match given.cr8 {
+                cr8 @ 0..16 => cr8,
+                _ => return Err(Errno::EINVAL),
+            });
+        }
         if let Some(asked) = held.asked.take() {
             let answer = self.answer_of(asked, &given);
             match &mut held.standing {
@@ -145,17 +175,19 @@ impl Runner {
             memory: &self.machine.memory,
             mm,
         };
-        let Held { cpu, standing, .. } = held;
         let asks_for_open = given.request_interrupt_window != 0;
         // What the owner was asked for comes first, also if it wants no more.
-        let mut outcome = stand_in::go_on(cpu, around, standing);
+        let mut outcome = stand_in::go_on(&mut held.cpu, around, &mut held.standing);
         if given.immediate_exit != 0 && outcome == Ok(Outcome::Guest) {
             return Ok(Reason::Interrupted);
         }
         loop {
             let exit = match outcome {
                 Ok(Outcome::Guest) => {
-                    let exit = cpu.run(
+                    if let Some(reason) = self.settle(held, asks_for_open) {
+                        return Ok(reason);
+                    }
+                    let exit = held.cpu.run(
                         around.memory,
                         mm,
                         asks_for_open,
@@ -174,11 +206,20 @@ impl Runner {
                     exit
                 }
                 Ok(Outcome::Exit(exit)) => exit,
-                Ok(Outcome::Ask(asked)) => return Ok(Reason::Ask(asked)),
+                Ok(Outcome::Ask(asked)) => {
+                    let Some(answer) = self.ask_local(held, asked) else {
+                        return Ok(Reason::Ask(asked));
+                    };
+                    let standing = &mut held.standing;
+                    standing.as_mut().expect("it asks").answer(answer);
+                    outcome = stand_in::go_on(&mut held.cpu, around, standing);
+                    continue;
+                }
                 Ok(Outcome::Unknown(bytes)) => return Ok(Reason::Unknown(bytes)),
                 Err(Errno::EINTR) => return Ok(Reason::Interrupted),
                 Err(why) => return Err(why),
             };
+            let Held { cpu, standing, .. } = held;
             outcome = match exit {
                 Exit::Device { .. } => stand_in::begin(cpu, around, standing),
                 Exit::Port(port) if port.is_string => stand_in::begin(cpu, around, standing),
@@ -190,10 +231,127 @@ impl Runner {
                     }))
                 }
                 Exit::Instruction(code) => stand_in::control(cpu, around, code),
+                Exit::Halted if self.local.is_some() => {
+                    held.activity = Activity::Halted;
+                    Ok(Outcome::Guest)
+                }
                 Exit::Tables => return Ok(Reason::Unknown(Bytes::default())),
                 exit => return Ok(Reason::Exit(exit)),
             };
         }
+    }
+
+    /// Does what others sent the CPU, and waits as long as it runs nothing.
+    /// Returns why the call ends if it does instead.
+    fn settle(&self, held: &mut Held, asks_for_open: bool) -> Option<Reason> {
+        let local = self.local.as_ref()?;
+        if let Some(vector) = held.ended.take() {
+            return Some(Reason::Ended(vector));
+        }
+        loop {
+            self.follow(held);
+            let is_halted = held.activity == Activity::Halted;
+            if is_halted && asks_for_open && held.cpu.takes_interrupt() {
+                return Some(Reason::Exit(Exit::Open));
+            }
+            if is_halted && held.cpu.wakes() {
+                held.activity = Activity::Runs;
+            }
+            if held.activity == Activity::Runs {
+                return None;
+            }
+            let is_over = || {
+                // The lock is free again for what comes after.
+                let has_signals = local.lock().has_signals();
+                has_signals || is_halted && held.cpu.wakes()
+            };
+            if local.wait(is_over).is_err() {
+                return Some(Reason::Interrupted);
+            }
+        }
+    }
+
+    /// Does what others sent the CPU beside interrupts.
+    fn follow(&self, held: &mut Held) {
+        let Some(local) = &self.local else {
+            return;
+        };
+        let signals = local.lock().apic.take_signals();
+        let is_first = self.id == 0;
+        let start = held.activity.follow(&signals, is_first);
+        if start.is_reset {
+            (held.standing, held.asked) = (None, None);
+            local.change(|apic| apic.reset(is_first));
+            held.cpu.reset();
+        }
+        if let Some(page) = start.at {
+            held.cpu.start(page);
+        }
+        // One that waits for its start does not hear them.
+        if matches!(held.activity, Activity::Runs | Activity::Halted) {
+            (0..signals.nmis).for_each(|_| held.cpu.events_mut().nmi());
+        }
+    }
+
+    /// The answer of the CPU's own controller to what the guest wants of a
+    /// device, if it is that.
+    fn ask_local(&self, held: &mut Held, asked: Asked) -> Option<u64> {
+        let local = self.local.as_ref()?;
+        let Asked::Memory { guest, size, store } = asked else {
+            return None;
+        };
+        let offset = guest.checked_sub(held.cpu.local_base()?)?;
+        if offset >= apic::SIZE {
+            return None;
+        }
+        let Some(value) = store else {
+            let high = if size > 4 { local.load(offset + 4) } else { 0 };
+            return Some(u64::from(high) << 32 | u64::from(local.load(offset)));
+        };
+        // A CPU leaves open what it does with others.
+        if size != 4 {
+            return Some(0);
+        }
+        let effect = local.store(offset, value as u32);
+        held.cpu.follow_local();
+        let controllers = self.machine.controllers.get()?;
+        match effect {
+            Effect::Send(message) => {
+                controllers.send(&message, Some(local));
+            }
+            Effect::Ended(vector) if controllers.wants_end(vector) => held.ended = Some(vector),
+            _ => {}
+        }
+        Some(0)
+    }
+
+    /// Reads all registers of the controller, as `struct kvm_lapic_state` has
+    /// them: each at a multiple of 16 bytes.
+    fn read_local(&self, at: u64) -> Result<()> {
+        let local = self.local.as_ref().ok_or(Errno::EINVAL)?;
+        let mut page = [0u32; 4 * apic::REGISTERS];
+        for (at, register) in local.registers().into_iter().enumerate() {
+            page[4 * at] = register;
+        }
+        uaccess::write(at, &page)
+    }
+
+    fn set_local(&self, held: &mut Held, at: u64) -> Result<()> {
+        let local = self.local.as_ref().ok_or(Errno::EINVAL)?;
+        let page: [u32; 4 * apic::REGISTERS] = uaccess::read(at)?;
+        let registers = core::array::from_fn(|at| page[4 * at]);
+        local.change(|apic| apic.set_registers(&registers, time::since_boot()));
+        held.cpu.follow_local();
+        Ok(())
+    }
+
+    fn set_activity(&self, held: &mut Held, number: u32) -> Result<()> {
+        let activity = Activity::of(number).map_err(refused)?;
+        if self.local.is_none() && activity != Activity::Runs {
+            return Err(Errno::EINVAL);
+        }
+        held.activity = activity;
+        Ok(())
     }
 
     /// What the owner gave for what it was asked, or 0 if that is nothing.
@@ -269,6 +427,10 @@ impl Runner {
                 });
                 KVM_EXIT_INTERNAL_ERROR
             }
+            &Reason::Ended(vector) => {
+                self.tell_more(&vector);
+                KVM_EXIT_IOAPIC_EOI
+            }
         };
         self.pages.write(0, offset_of!(Run, exit_reason), number);
     }
@@ -286,6 +448,14 @@ impl Runner {
         page.write(0, offset_of!(Run, if_flag), is_open);
         page.write(0, offset_of!(Run, cr8), cpu.cr8());
         page.write(0, offset_of!(Run, apic_base), cpu.apic_base());
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if let Some(local) = &self.local {
+            local.stop();
+        }
     }
 }
 
@@ -452,14 +622,19 @@ impl FileOps for Runner {
             KVM_SET_SIGNAL_MASK => held.set_mask(arg)?,
             KVM_SET_CPUID2 => held.tell(arg)?,
             KVM_GET_CPUID2 => return held.told(arg),
-            KVM_GET_MP_STATE => uaccess::write(arg, &KVM_MP_STATE_RUNNABLE)?,
-            // The owner knows which CPUs wait for another to start them.
-            KVM_SET_MP_STATE if uaccess::read::<u32>(arg)? == KVM_MP_STATE_RUNNABLE => {}
+            KVM_GET_MP_STATE => {
+                self.follow(held);
+                uaccess::write(arg, &held.activity.number())?;
+            }
+            KVM_SET_MP_STATE => self.set_activity(held, uaccess::read(arg)?)?,
+            KVM_GET_LAPIC => self.read_local(arg)?,
+            KVM_SET_LAPIC => self.set_local(held, arg)?,
             KVM_X86_SETUP_MCE => {
                 let banks = uaccess::read(arg)?;
                 held.cpu.set_up_banks(banks).map_err(refused)?;
             }
             KVM_GET_VCPU_EVENTS => {
+                self.follow(held);
                 let waiting = held.cpu.events().waiting();
                 let events = interface::events_of(&waiting, held.cpu.has_shadow());
                 uaccess::write(arg, &events)?;

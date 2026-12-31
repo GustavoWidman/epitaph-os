@@ -80,7 +80,9 @@ impl EventFd {
         })
     }
 
-    fn take(&self) -> Option<u64> {
+    /// What a read gets. Whoever is not a reader leaves those that wait to
+    /// write asleep with it, and may call it as the file is announced.
+    pub fn take(&self) -> Option<u64> {
         let mut count = self.count.lock();
         let taken = match *count {
             0 => return None,

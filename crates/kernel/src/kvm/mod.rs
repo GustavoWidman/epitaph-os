@@ -2,8 +2,10 @@
 //! crate `kvm` has the rules, [`crate::mm::nested`] the memory, and
 //! [`crate::arch::x86_64::svm`] what a real CPU does.
 
+mod controllers;
 mod cpu;
 mod device;
+mod local;
 mod machine;
 mod runner;
 mod stand_in;

@@ -526,14 +526,16 @@ pub fn control(cpu: &mut Cpu, around: Around, code: u64) -> Result<Outcome, Errn
     let value = cpu.registers().general[usize::from(from)];
     let value = if is_long { value } else { value & 0xffff_ffff };
     let old = mode.control;
+    let rip = cpu.registers().rip.wrapping_add(length.into());
+    let rip = if is_long { rip } else { rip & 0xffff_ffff };
     let new = match number {
+        8 if value < 16 => return Ok(gone_on(cpu.write_cr8(value, rip))),
+        8 => Err(Refused),
         0 => old.write_cr0(write.new_cr0(old.cr0, value), is_long),
         _ => old
             .write_cr4(value, &cpu.told().allowed)
             .map(|cr4| Control { cr4, ..old }),
     };
-    let rip = cpu.registers().rip.wrapping_add(length.into());
-    let rip = if is_long { rip } else { rip & 0xffff_ffff };
     Ok(gone_on(match new {
         Ok(new) => cpu.write_control(&new, rip),
         Err(Refused) => cpu.raise(PROTECTION, Some(0)),
