@@ -20,7 +20,8 @@ use super::{
 /// (`NE`), and so is an x87 instruction while `TS` is set (`MP`), which it is
 /// not. With `AM` a program that sets `RFLAGS.AC` gets an exception for an
 /// access that is not aligned. The kernel never does.
-const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | CR0_AM | 1 << 31;
+const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | CR0_WP | CR0_AM | 1 << 31;
+pub(super) const CR0_WP: u64 = 1 << 16;
 const CR0_AM: u64 = 1 << 18;
 
 const CR4_PAE: u64 = 1 << 5;

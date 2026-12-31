@@ -44,6 +44,15 @@
     pop rax
 .endm
 
+// Clears what the kernel left in the buffers of the core, just before a program
+// goes on. Only the form with a memory operand does. It changes ZF. A CPU that
+// need not or cannot has the 7 bytes at \name replaced when the kernel starts.
+.macro clear_buffers name
+    .global \name
+\name:
+    verw word ptr [rip + x86_64_any_segment]
+.endm
+
 // One 16-byte stub per vector. Each pushes a zero error code where the
 // CPU pushes none, then its vector, and joins the common path.
 .text
@@ -62,6 +71,13 @@ x86_64_trap_stubs:
     jmp x86_64_trap_common
 .set trap_vector, trap_vector + 1
 .endr
+
+// Which segment `verw` looks at makes no difference, but one of data is fastest.
+.balign 64
+.global x86_64_any_segment
+x86_64_any_segment:
+    .word 0x10
+.balign 64
 
 x86_64_trap_common:
     sub rsp, 8
@@ -94,6 +110,7 @@ x86_64_trap_return:
     jz 2f
     swapgs
     add rsp, 24
+    clear_buffers x86_64_clear_before_iretq
 x86_64_iretq_to_user:
     iretq
 2:
@@ -163,6 +180,7 @@ x86_64_syscall_entry:
     mov r11, qword ptr [rsp + 40]
     mov rsp, qword ptr [rsp + 48]
     swapgs
+    clear_buffers x86_64_clear_before_sysretq
     sysretq
 
 // x86_64_enter_user(frame: *const TrapFrame) -> !
