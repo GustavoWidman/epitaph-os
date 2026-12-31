@@ -762,7 +762,8 @@ enum Without {
     /// It goes on with an error, as it makes memory itself, or comes again.
     Fails,
     /// [`Without::Fails`], for a reclaim. Who waits for memory runs one, and
-    /// may hold a file's writeback, so it does not wait for that either.
+    /// may hold a file's writeback, so it does not wait for that either, but
+    /// tells [`caches::may_go_soon`](super::caches::may_go_soon) of it.
     Reclaims,
 }
 
@@ -4191,6 +4192,7 @@ impl Node {
             Without::Waits | Without::Fails => Some(changes.writeback.lock()),
         };
         let Some(one) = one else {
+            super::caches::pass_over();
             return Ok(None);
         };
         let bs = self.shared.block_size;

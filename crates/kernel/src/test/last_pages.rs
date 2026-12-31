@@ -23,7 +23,7 @@ use super::{
     storage::{
         new_node, ram_device_with,
         rest::{holds, on_a_loop, Stack},
-        vfs_in_memory, RamDisk, Spare,
+        vfs_in_memory, Holding, RamDisk, Spare,
     },
     Test, TestResult,
 };
@@ -68,6 +68,7 @@ pub(super) const TESTS: &[Test] = &[
     ("start_does_not_wait_for_memory", start_does_not_wait),
     ("last_process_gives_up_on_memory", last_gives_up),
     ("reclaim_gets_files_of_loop_disks", gets_files_of_loop_disks),
+    ("reclaim_waits_for_other_writers", gets_files_others_write),
     ("writer_of_swap_rests", writer_rests),
     ("writer_of_swap_wakes_in_time", writer_wakes_in_time),
     // After the other, which would find the time over that this one waits.
@@ -981,15 +982,51 @@ fn gets_files_of_loop_disks() -> TestResult {
     result
 }
 
+/// Files that changed go for a process that is short of memory also while
+/// somebody else writes them back, once the disk has them.
+fn gets_files_others_write() -> TestResult {
+    let image = image_for_large();
+    let size = image.len() as u64;
+    let disk = Holding::before(image);
+    let fs = ext4fs::mount(disk.device(size), b"ram".to_vec(), false).map_err(|_| "no mount")?;
+    let (writer, writers) = (fs.clone(), Join::new());
+    gets_files_beside(
+        &*fs,
+        || {
+            disk.holds.store(true, Ordering::Relaxed);
+            writers.spawn(move || writer.sync().map_err(|_| "a filesystem failed"))?;
+            disk.wait(1);
+            Ok(())
+        },
+        || {
+            // Long enough for some looks of the process.
+            sched::sleep(Duration::from_millis(20));
+            disk.end();
+        },
+    )?;
+    writers.wait(1)
+}
+
 /// Whether a process that lacks a few pages gets those of a file on `fs` that
 /// has changed.
 fn gets_files_of(fs: &dyn FileSystem) -> TestResult {
+    gets_files_beside(fs, || Ok(()), || ())
+}
+
+/// [`gets_files_of`], with `before` once the file has changed and `beside` while
+/// the process looks for memory.
+fn gets_files_beside(
+    fs: &dyn FileSystem,
+    before: impl FnOnce() -> TestResult,
+    beside: impl FnOnce(),
+) -> TestResult {
     const SHORT: usize = 64;
     let file = fs.root().create(b"file", new_node(NodeKind::Regular));
     let file = file.map_err(|_| "no file")?;
     let data = vec![7; 4 * SHORT * PAGE_SIZE];
     let written = file.write_at(WriteAt::Offset(0), &data);
     written.map_err(|_| "a write failed")?;
+    before()?;
 
     let (gone, join) = (Arc::new(Gone::default()), Join::new());
     let ends = join.clone();
@@ -1007,6 +1044,7 @@ fn gets_files_of(fs: &dyn FileSystem) -> TestResult {
         frame::free_frames(page, 0);
     }
     sched::wake(&lone.task);
+    beside();
     let result = join.wait(1);
     drop(held);
     lone.end();

@@ -1726,12 +1726,13 @@ fn make_room(short: Short, pages: u64, busy: bool, servers: &mut Option<Instant>
 }
 
 /// Whether memory of `short` may come free because a server or a loop disk
-/// takes pages of files. Either may be slow for good, or wait for memory
-/// itself, so that counts only for a while: for a group up to `until`, which
-/// the first look sets, and for the machine as [`NEED`] says. What a loop disk
-/// took since [`caches::left_written`] returned `before` counts as well: the
-/// caller, whose round began at `began`, may have looked for pages too early to
-/// find it. For who would end a process next, and holds nothing.
+/// takes pages of files, or somebody else writes them back. Any may be slow for
+/// good, or wait for memory itself, so that counts only for a while: for a group
+/// up to `until`, which the first look sets, and for the machine as [`NEED`]
+/// says. What was left to others since [`caches::left_written`] returned
+/// `before` counts as well: the caller, whose round began at `began`, may have
+/// looked for pages too early to find it. For who would end a process next, and
+/// holds nothing.
 fn may_come_back(short: Short, until: &mut Option<Instant>, before: usize, began: u64) -> bool {
     /// How long a group waits. Linux waits as long for what is being written.
     const WITHIN: Duration = Duration::from_millis(100);

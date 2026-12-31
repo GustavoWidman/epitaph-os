@@ -12,8 +12,9 @@
 //! piece of one file each, so neither a writer that is held back nor another
 //! file waits long for one who asks without end.
 //!
-//! Nobody depends on it for memory: reclaim takes clean pages and never waits
-//! for it, and where it cannot start, writers write back themselves.
+//! Nobody depends on it for memory: reclaim takes clean pages, and gives a file
+//! that the thread is writing only a while before a process ends. Where the
+//! thread cannot start, writers write back themselves.
 
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
