@@ -117,6 +117,22 @@ impl Records {
         self.head_len > 0 || self.fragments > 0
     }
 
+    /// Hands out bytes after which another one is where this one is: those of the
+    /// record that has not ended, in as few fragments as there can be.
+    pub fn begun(&self, mut each: impl FnMut(&[u8])) {
+        if self.fragments > 0 {
+            let last = if self.is_last { LAST } else { 0 };
+            // Of the fragment under way, all goes in one with those before.
+            let head = match self.left {
+                Some(left) => (self.record.len + left) as u32 | last,
+                None => self.record.len as u32,
+            };
+            each(&head.to_be_bytes());
+            self.record.pieces.iter().for_each(|piece| each(piece));
+        }
+        each(&self.head[..self.head_len]);
+    }
+
     /// Takes bytes off the front of `piece`, up to the end of a record if there
     /// is one, which is returned. A record of more than `most` bytes is an
     /// error as soon as it says so.
