@@ -10,13 +10,13 @@ use zram::{Broken, Packed, Shard, Short, Spare, Stored, Stream, What};
 
 use super::super::{Op, Request, Segment, PAGE_SECTORS};
 use crate::{
-    mm::{contents, PAGE_SIZE},
+    mm::{contents, kept_page, PAGE_SIZE},
     percpu, sched,
     sync::{IrqSpinLock, Mutex, MutexGuard},
 };
 
 /// A frame of the store, whose bytes nobody else has.
-struct Frame(Page);
+pub struct Frame(Page);
 
 impl zram::Frame for Frame {
     fn read(&self, at: usize, out: &mut [u8]) {
@@ -32,19 +32,37 @@ impl zram::Frame for Frame {
 /// Frames for the next page. They are there before anything is locked, as it may
 /// take a while to find some.
 #[derive(Default)]
-struct Stock {
+pub struct Stock {
     spare: Spare<Frame>,
     /// For a page that does not become smaller.
     whole: Option<Frame>,
+    /// Whether they may be the last ones of the machine.
+    takes_last: bool,
 }
 
 impl Stock {
+    /// That of a page that swap writes, which gives a frame for those it takes.
+    pub fn for_swap() -> Self {
+        Self {
+            takes_last: true,
+            ..Self::default()
+        }
+    }
+
+    fn frame(&self) -> Result<Frame, Errno> {
+        let page = Page::uninit().or_else(|error| match self.takes_last {
+            true => kept_page(),
+            false => Err(error),
+        });
+        page.map(Frame)
+    }
+
     fn fill(&mut self) -> Result<(), Errno> {
         while self.spare.lacks() {
-            self.spare.give(Frame(Page::uninit()?));
+            self.spare.give(self.frame()?);
         }
         if self.whole.is_none() {
-            self.whole = Some(Frame(Page::uninit()?));
+            self.whole = Some(self.frame()?);
         }
         Ok(())
     }
@@ -101,7 +119,11 @@ struct Memory<'a> {
     done: usize,
 }
 
-impl Memory<'_> {
+impl<'a> Memory<'a> {
+    fn new(segments: &'a [Segment]) -> Self {
+        Self { segments, done: 0 }
+    }
+
     /// Calls `copy` with each piece of memory for the next page, where it starts
     /// in there and which bytes of the page it has.
     fn next_page(&mut self, mut copy: impl FnMut(&Segment, usize, core::ops::Range<usize>)) {
@@ -148,23 +170,15 @@ impl Store {
     /// most.
     pub fn serve(&self, request: &Request, limit: u64) -> Result<(), Errno> {
         let first = request.sector / PAGE_SECTORS;
-        let mut memory = Memory {
-            segments: &request.segments,
-            done: 0,
-        };
+        let mut memory = Memory::new(&request.segments);
         let mut stock = Stock::default();
         for page in first..first + request.sectors / PAGE_SECTORS {
             match request.op {
-                Op::Read => self.read(page, &mut memory).inspect_err(|_| {
-                    self.failed_reads.fetch_add(1, Ordering::Relaxed);
-                })?,
+                Op::Read => self.read(page, &mut memory)?,
                 Op::Write => {
-                    let written = self.write(page, &mut memory, &mut stock, limit);
-                    written.inspect_err(|_| {
-                        self.failed_writes.fetch_add(1, Ordering::Relaxed);
-                    })?;
+                    self.write(page, &mut memory, &mut stock, limit)?;
                 }
-                Op::Discard | Op::WriteZeroes => self.erase(page, &mut stock),
+                Op::Discard | Op::WriteZeroes => self.clear(page, &mut stock.spare),
                 Op::Flush => {}
             }
             // One page takes some microseconds, and there may be many.
@@ -173,7 +187,39 @@ impl Store {
         Ok(())
     }
 
+    /// Reads `page` to the one at `to`.
+    pub fn read_page(&self, page: u64, to: Segment) -> Result<(), Errno> {
+        self.read(page, &mut Memory::new(&[to]))
+    }
+
+    /// Writes the page at `from` to `page`, and returns how many more frames
+    /// the store has for that, which may be fewer than none.
+    pub fn write_page(
+        &self,
+        page: u64,
+        from: Segment,
+        stock: &mut Stock,
+        limit: u64,
+    ) -> Result<i64, Errno> {
+        self.write(page, &mut Memory::new(&[from]), stock, limit)
+    }
+
+    /// Has `page` be empty, and returns the frame that is of no use then, if
+    /// there is one.
+    pub fn forget(&self, page: u64) -> Option<Frame> {
+        let mut spare = Spare::new();
+        self.clear(page, &mut spare);
+        spare.take()
+    }
+
     fn read(&self, page: u64, memory: &mut Memory<'_>) -> Result<(), Errno> {
+        let read = self.read_to(page, memory);
+        read.inspect_err(|_| {
+            self.failed_reads.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn read_to(&self, page: u64, memory: &mut Memory<'_>) -> Result<(), Errno> {
         let mut stream = stream();
         let (part, page) = self.part(page);
         let got = part.lock().get(page, stream.packed());
@@ -189,14 +235,27 @@ impl Store {
         memory: &mut Memory<'_>,
         stock: &mut Stock,
         limit: u64,
-    ) -> Result<(), Errno> {
+    ) -> Result<i64, Errno> {
+        let written = self.write_from(page, memory, stock, limit);
+        written.inspect_err(|_| {
+            self.failed_writes.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn write_from(
+        &self,
+        page: u64,
+        memory: &mut Memory<'_>,
+        stock: &mut Stock,
+        limit: u64,
+    ) -> Result<i64, Errno> {
         loop {
             stock.fill()?;
             let mut rest = *memory;
             match self.put(page, &mut rest, stock, limit) {
-                Ok(()) => {
+                Ok(more) => {
                     *memory = rest;
-                    return Ok(());
+                    return Ok(more);
                 }
                 // It may take a reclaim to find some, which nobody should wait
                 // for with a lock. So the page starts again after it.
@@ -214,7 +273,7 @@ impl Store {
         memory: &mut Memory<'_>,
         stock: &mut Stock,
         limit: u64,
-    ) -> Result<(), Short> {
+    ) -> Result<i64, Short> {
         let mut stream = stream();
         let whole = stream.page();
         memory.next_page(|segment, at, bytes| segment.take(at, &mut whole[bytes]));
@@ -229,24 +288,26 @@ impl Store {
             }
         };
         let (part, page) = self.part(page);
-        self.change(part, |shard| {
+        let (put, more) = self.change(part, |shard| {
             let room = limit.saturating_sub(self.frames.load(Ordering::Relaxed));
             shard.put(page, what, room as usize, &mut stock.spare)
-        })
+        });
+        put.map(|()| more)
     }
 
-    fn erase(&self, page: u64, stock: &mut Stock) {
+    fn clear(&self, page: u64, spare: &mut Spare<Frame>) {
         let (part, page) = self.part(page);
-        self.change(part, |shard| shard.forget(page, &mut stock.spare));
+        self.change(part, |shard| shard.forget(page, spare));
         self.erased.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Has `change` change a part, and counts its frames again.
+    /// Has `change` change a part, and counts its frames again. Returns also how
+    /// many more there are.
     fn change<R>(
         &self,
         part: &IrqSpinLock<Shard<Frame>>,
         change: impl FnOnce(&mut Shard<Frame>) -> R,
-    ) -> R {
+    ) -> (R, i64) {
         let mut shard = part.lock();
         let before = shard.stored().frames;
         let result = change(&mut shard);
@@ -256,7 +317,7 @@ impl Store {
         let frames = self.frames.fetch_add(more, Ordering::Relaxed);
         self.most
             .fetch_max(frames.wrapping_add(more), Ordering::Relaxed);
-        result
+        (result, more as i64)
     }
 
     /// What there is, and the most frames there were.

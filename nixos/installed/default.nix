@@ -60,8 +60,8 @@ let
     environment.systemPackages = [ status (lib.hiPrio nextKernel) ];
     boot.kernelParams =
       lib.optional (!cfg.journal) "epitaph.journal-writer=0"
-      # The kernel takes no swap on a disk in memory, so the unit that
-      # zram-generator writes for one would fail.
+      # What is on a disk in memory does not get to the next kernel, so an
+      # update would need a reboot.
       ++ lib.optional config.services.zram-generator.enable "systemd.zram=0";
     system.systemBuilderCommands = ''
       ln -s ${programs config} "$out/epitaph-programs"

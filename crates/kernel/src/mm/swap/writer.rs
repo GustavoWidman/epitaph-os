@@ -13,7 +13,10 @@ use core::{
 use ::swap::AREAS as MOST_AREAS;
 use order::store_first;
 
-use super::{area, drop_clean, frame_of, record::is_held, swappiness, write_out, Pushed, TABLE};
+use super::{
+    area, drop_clean, frame_of, record::is_held, swappiness, write_out, write_to_memory, Pushed,
+    TABLE,
+};
 use crate::{
     arch::{CurrentArch, Platform},
     cgroup::memory::{self, Account, Choice, Looks},
@@ -139,6 +142,10 @@ impl Hand {
             let is_enough = out.len() as u64 >= pages - freed;
             if out.len() >= WRITE_AT_ONCE || scanned.full || is_enough {
                 freed += write(core::mem::take(&mut out), choice);
+                // More of the same would take long and free as little.
+                if has_spent() && choice.account().is_none() {
+                    break;
+                }
             }
             sched::reschedule_if_needed();
         }
@@ -219,10 +226,31 @@ pub fn may_take(account: Option<&Account>) -> bool {
 static SCARCE: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
 
+/// The slots of all areas, and those of them that a page of the machine may go
+/// to: none of an area that is spent.
+fn room() -> (u64, u64) {
+    let (mut total, mut free) = (0, 0);
+    super::for_each_area(|area| {
+        if area.is_taking() {
+            let (good, used) = area.size();
+            total += good;
+            free += if area.is_spent() { 0 } else { good - used };
+        }
+    });
+    (total, free)
+}
+
+/// Whether pages went to an area lately that freed next to nothing.
+fn has_spent() -> bool {
+    let mut has_spent = false;
+    super::for_each_area(|area| has_spent |= area.is_spent());
+    has_spent
+}
+
 /// Whether at most an eighth of swap is free.
 pub fn is_scarce() -> bool {
-    let swap = super::stats();
-    let is_scarce = swap.total > 0 && swap.free <= swap.total / 8;
+    let (total, free) = room();
+    let is_scarce = total > 0 && free <= total / 8;
     SCARCE.store(is_scarce, Ordering::Relaxed);
     is_scarce
 }
@@ -232,19 +260,19 @@ pub fn was_scarce() -> bool {
     SCARCE.load(Ordering::Relaxed)
 }
 
-/// Whether swap has no room for pages of the machine. Once it had none, a
-/// part of it must be free again: a program that reads a page back frees its
-/// slot, and to fill those one by one costs a look at much of the memory for
-/// each, while the machine does nothing else.
+/// Whether swap has no room for pages of the machine, or none where they would
+/// free memory. Once it had none, a part of it must be free again: a program
+/// that reads a page back frees its slot, and to fill those one by one costs a
+/// look at much of the memory for each, while the machine does nothing else.
 pub fn is_full() -> bool {
     /// The part of swap that has to be free, as a divisor.
     const AGAIN: u64 = 64;
-    let swap = super::stats();
+    let (total, free) = room();
     let is_full = match was_full() {
-        true => swap.free <= swap.total / AGAIN,
-        false => swap.free == 0,
+        true => free <= total / AGAIN,
+        false => free == 0,
     };
-    let is_full = is_full && swap.total > 0;
+    let is_full = is_full && total > 0;
     FULL.store(is_full, Ordering::Relaxed);
     is_full
 }
@@ -369,6 +397,9 @@ fn take(choice: &Choice, pages: u64, extent: Extent) -> u64 {
     }
     let hand = account.map_or(&HAND, |account| &account.owner.hand);
     if extent == Extent::Idle {
+        if account.is_none() && is_full() {
+            return freed;
+        }
         let left = pages - freed;
         let scans = left.saturating_mul(VISITS).div_ceil(SCAN);
         return freed + hand.go_on(choice, users.as_deref(), left, scans);
@@ -376,6 +407,10 @@ fn take(choice: &Choice, pages: u64, extent: Extent) -> u64 {
     if account.is_none() && is_full() && extent != Extent::Rest {
         HOPELESS.store(freed == 0 && !choice.may_deepen(), Ordering::Relaxed);
         return freed;
+    }
+    if extent == Extent::Rest {
+        // A process is about to end for what one more try may find.
+        super::for_each_area(|area| area.look_again());
     }
     freed += hand.go_on(choice, users.as_deref(), pages - freed, u64::MAX);
     if caller_is_killed() {
@@ -412,9 +447,10 @@ pub fn write(mut pushed: Vec<Pushed>, choice: &Choice) -> u64 {
 
 /// Frees up to `pages` frames that only the swap cache has and whose page
 /// is in swap or named by nothing, such as those read ahead that nobody
-/// used. Each area is looked at from where the last look stopped, for some
-/// slots for each page wanted, so that a cache of pages still mapped costs
-/// little; an area smaller than one look is looked at whole.
+/// used, or can go to an area in memory that declined it before. Each area is
+/// looked at from where the last look stopped, for some slots for each page
+/// wanted, so that a cache of pages still mapped costs little; an area smaller
+/// than one look is looked at whole.
 fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
     /// The slots one look at an area goes through with its lock held.
     const LOOK_AT: u32 = 4096;
@@ -433,6 +469,7 @@ fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
             .max(LOOK_AT.into())
             .min(len.into());
         let mut left = budget as u32;
+        let writes = area.is_in_memory() && !area.is_spent();
         while freed < pages && left > 0 && super::CACHED.load(Ordering::Relaxed) > 0 {
             let mut wanted = [0u32; 64];
             let mut count = 0;
@@ -443,7 +480,7 @@ fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
                 let cached = looked.filter(|(_, state)| {
                     state.frame().is_some_and(|pfn| {
                         let frame = frame_of(pfn);
-                        (state.is_clean() || state.is_unnamed())
+                        (state.is_clean() || state.is_unnamed() || writes && state.is_ready())
                             && frame::page_info(frame).refcount() == 1
                             && choice.takes(frame)
                     })
@@ -460,7 +497,11 @@ fn shrink_cache(choice: &Choice, pages: u64) -> u64 {
             left = left.saturating_sub(next - from);
             from = if next >= len { 0 } else { next };
             let wanted = wanted[..count].iter().copied();
-            freed += drop_clean(area, wanted, choice, Looks::SCANNED.and(Looks::TAKEN));
+            let looks = Looks::SCANNED.and(Looks::TAKEN);
+            freed += match writes {
+                true => write_to_memory(area, wanted.map(|slot| (slot, None)), choice, looks),
+                false => drop_clean(area, wanted, choice, looks),
+            };
         }
         cursor.store(from, Ordering::Relaxed);
     });

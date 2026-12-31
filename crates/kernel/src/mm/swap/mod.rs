@@ -7,9 +7,15 @@
 //! the frame. A frame in the cache is mapped read-only wherever it is
 //! mapped, so it stays what its slot holds once that is written.
 //!
+//! An area that is a disk in memory gets each page at once, by whoever writes
+//! it, and gives it back so. A page has no place there but while it is in swap
+//! alone, or memory would hold it twice. The area may decline a page, which then
+//! stays in the cache until another reclaim tries it again.
+//!
 //! Locks, outermost first: an address space, a held last-level table, the
-//! table of areas, one area's slots, the frame lists. No I/O happens under
-//! any of them, and nothing frees a frame under an area's lock.
+//! table of areas, one area's slots, a part of a disk in memory, the frame
+//! lists. No I/O happens under any of them, and nothing frees a frame under an
+//! area's lock.
 
 mod area;
 pub mod record;
@@ -32,9 +38,10 @@ use super::{
     PhysAddr, PAGE_SIZE,
 };
 use crate::{
+    block::zram,
     cgroup::memory::{self, Choice, Looks, Waited},
     mm::user::Fault,
-    sched::WaitQueue,
+    sched::{reschedule_if_needed, WaitQueue},
     sync::IrqSpinLock,
 };
 pub(crate) use writer::deliver;
@@ -158,6 +165,8 @@ fn uncache(frame: PhysAddr) {
 struct Gone {
     owner: Option<u32>,
     frame: Option<PhysAddr>,
+    /// What a disk in memory had the page in, if nothing else is there.
+    kept: Option<zram::Frame>,
 }
 
 impl Gone {
@@ -168,6 +177,14 @@ impl Gone {
         if let Some(frame) = self.frame {
             frame::put_frames(frame);
         }
+        drop(self.kept);
+    }
+
+    /// Finishes each of `gone` where it is, as a copy of them all would take a
+    /// good part of the stack.
+    fn finish_all(gone: &mut [Option<Gone>]) {
+        let some = gone.iter_mut().filter_map(Option::take);
+        some.for_each(Gone::finish);
     }
 }
 
@@ -307,8 +324,9 @@ pub enum Found {
 
 /// The page in swap at `entry`, for a fault that holds the table that names
 /// it and puts the frame in its place: the entry no longer counts. With
-/// `write`, or when more than half of the area is used, the page is the
-/// caller's alone if nothing else has it, and leaves the swap cache.
+/// `write`, when more than half of the area is used, or when the area is in
+/// memory itself, the page is the caller's alone if nothing else has it, and
+/// leaves the swap cache.
 pub fn take(entry: Entry, write: bool) -> Found {
     let Some(area) = area(entry.area()) else {
         return Found::Lost;
@@ -333,15 +351,16 @@ pub fn take(entry: Entry, write: bool) -> Found {
     // up, as one that is to be written does: Linux does the same. Alone,
     // only the swap cache and the caller have the frame, and the cache's
     // reference goes in the same step as that is seen.
-    let release = write || slots.used() * 2 > slots.good();
+    let release = write || area.is_in_memory() || slots.used() * 2 > slots.good();
     let alone = release && state.is_unnamed() && info.put_if(2);
     if !alone {
         return Found::Page(frame, false);
     }
     let owner = slots.forget(slot);
     uncache(frame);
+    let gone = area.gone(slot, owner, None);
     drop(slots);
-    Gone { owner, frame: None }.finish();
+    gone.finish();
     Found::Page(frame, true)
 }
 
@@ -380,8 +399,9 @@ pub fn claim(frame: PhysAddr) -> Claim {
     }
     let owner = slots.forget(entry.slot());
     uncache(frame);
+    let gone = area.gone(entry.slot(), owner, None);
     drop(slots);
-    Gone { owner, frame: None }.finish();
+    gone.finish();
     Claim::Alone
 }
 
@@ -402,16 +422,17 @@ pub fn free(entry: Entry) {
     if slots.get(slot).count() == 0 {
         return;
     }
-    let (state, owner) = slots.remove(slot);
-    let mut gone = Gone { owner, frame: None };
+    let (state, mut owner) = slots.remove(slot);
+    let mut dropped = None;
     if let Some(pfn) = state.frame().filter(|_| state.is_unnamed()) {
         let frame = frame_of(pfn);
         if frame::page_info(frame).refcount() == 1 {
-            gone.owner = slots.forget(slot);
+            owner = slots.forget(slot);
             uncache(frame);
-            gone.frame = Some(frame);
+            dropped = Some(frame);
         }
     }
+    let gone = area.gone(slot, owner, dropped);
     drop(slots);
     gone.finish();
 }
@@ -435,12 +456,9 @@ pub fn unmapped(frame: PhysAddr) {
     }
     let owner = slots.forget(entry.slot());
     uncache(frame);
+    let gone = area.gone(entry.slot(), owner, Some(frame));
     drop(slots);
-    Gone {
-        owner,
-        frame: Some(frame),
-    }
-    .finish();
+    gone.finish();
 }
 
 /// How many entries name the page in swap at `entry`, for `SwapPss`.
@@ -462,7 +480,8 @@ const MOST_READ: usize = 1 << MOST_CLUSTER;
 /// Reads the page in swap at `entry` into the swap cache, and as many
 /// after it as `/proc/sys/vm/page-cluster` says, of those that are named
 /// and not in memory, while the machine is not short of memory: what is
-/// read ahead and not used is the first to go again. Waits for memory for
+/// read ahead and not used is the first to go again. An area in memory has none
+/// after it, as each takes as long as it would later. Waits for memory for
 /// the page itself. The caller holds no lock of an address space, but may
 /// hold others, as a copy to or from user memory faults under them.
 pub fn read(entry: Entry) -> Result<(), Fault> {
@@ -485,7 +504,10 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
     };
     let mut spare = [PhysAddr::new(0); MOST_READ];
     let mut spares = 0;
-    let cluster = 1usize << (CLUSTER.load(Ordering::Relaxed) as usize).min(MOST_CLUSTER);
+    let cluster = match area.is_in_memory() {
+        true => 1,
+        false => 1usize << (CLUSTER.load(Ordering::Relaxed) as usize).min(MOST_CLUSTER),
+    };
     let enough = frame::kept() + MOST_READ;
     while spares + 1 < cluster && frame::free_pages() > enough {
         let Some(frame) = frame::alloc_frame(Purpose::Program) else {
@@ -547,14 +569,11 @@ pub fn read(entry: Entry) -> Result<(), Fault> {
                 uncache(frame_of(pfn));
             }
             if failed.is_some() || owner.is_some() {
-                gone[at] = Some(Gone {
-                    owner,
-                    frame: failed.map(|_| frame),
-                });
+                gone[at] = Some(area.gone(slot, owner, failed.map(|_| frame)));
             }
         }
     }
-    gone.into_iter().flatten().for_each(Gone::finish);
+    Gone::finish_all(&mut gone);
     IO.wake_all();
     let come = (0..count).filter(|&at| read_well(at));
     PAGES_IN.fetch_add(come.clone().count() as u64, Ordering::Relaxed);
@@ -578,6 +597,11 @@ const WRITE_AT_ONCE: usize = 64;
 /// waits for the writes, and frees the frames that only the swap cache has
 /// of all of them. Returns how many it freed.
 fn write_out(area: &Area, pushed: &[Pushed], choice: &Choice) -> u64 {
+    if area.is_in_memory() {
+        let pages = pushed.iter();
+        let pages = pages.map(|pushed| (pushed.entry.slot(), Some(pushed.frame)));
+        return write_to_memory(area, pages, choice, Looks::TAKEN);
+    }
     for some in pushed.chunks(WRITE_AT_ONCE) {
         let mut writing = [(0u32, PhysAddr::new(0)); WRITE_AT_ONCE];
         let mut count = 0;
@@ -610,6 +634,50 @@ fn write_out(area: &Area, pushed: &[Pushed], choice: &Choice) -> u64 {
     drop_clean(area, slots, choice, Looks::TAKEN)
 }
 
+/// Writes `pages` to an area in memory, one after the other, and frees the frame
+/// of each before the next, so that it takes hardly any memory at a time. Each is
+/// a slot with the frame that it may be written from, or any that it has. Returns
+/// how many frames are free of it, which for the whole machine are fewer by those
+/// that the area took.
+///
+/// A page that a program still maps, as a parent and its child may share one,
+/// stays unwritten: memory would hold it twice. It goes with the last of them,
+/// or when a reclaim comes across it in the cache. Once the area declines a page
+/// it gets no other.
+fn write_to_memory(
+    area: &Area,
+    pages: impl Iterator<Item = (u32, Option<PhysAddr>)>,
+    choice: &Choice,
+    looks: Looks,
+) -> u64 {
+    let mut stock = zram::Stock::for_swap();
+    let (mut freed, mut taken) = (0, 0);
+    let mut takes_more = true;
+    for (slot, frame) in pages {
+        let start = || {
+            let mut slots = area.slots.lock();
+            let frame = frame.or(slots.get(slot).frame().map(frame_of))?;
+            if frame::page_info(frame).refcount() != 1 {
+                return None;
+            }
+            let starts = slots.start_write(slot, frame.pfn() as u32);
+            starts.then_some(frame)
+        };
+        if let Some(frame) = takes_more.then(start).flatten() {
+            match area.write_one(slot, frame, &mut stock) {
+                Some(more) => taken += more,
+                None => takes_more = false,
+            }
+        }
+        freed += drop_clean(area, core::iter::once(slot), choice, looks) as i64;
+        reschedule_if_needed();
+    }
+    if choice.account().is_none() {
+        freed -= taken;
+    }
+    freed.max(0) as u64
+}
+
 /// Frees the frames of `slots` that only the swap cache has, of pages that
 /// are in swap or that nothing names any longer, and returns how many. Each
 /// counts as `looks` for `choice`.
@@ -633,13 +701,10 @@ fn drop_clean(
         }
         let owner = slots.forget(slot);
         uncache(frame);
+        let gone = area.gone(slot, owner, Some(frame));
         drop(slots);
         choice.count(frame, looks);
-        Gone {
-            owner,
-            frame: Some(frame),
-        }
-        .finish();
+        gone.finish();
         freed += 1;
     }
     freed

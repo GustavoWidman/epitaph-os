@@ -143,7 +143,8 @@ impl<F> Spare<F> {
         Ok(())
     }
 
-    pub(crate) fn take(&mut self) -> Option<F> {
+    /// Takes one of them out again.
+    pub fn take(&mut self) -> Option<F> {
         self.frames.iter_mut().find_map(Option::take)
     }
 }
