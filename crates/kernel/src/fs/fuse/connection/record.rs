@@ -14,8 +14,10 @@ use handover::parts::{FuseConnection, FuseLife, FuseSession};
 
 use super::{worker, Connection, Node, Rules};
 use crate::{
+    block::BlockFile,
     kexec::{memory::bytes_of, programs::refused},
     namespace::PidNs,
+    sync::Mutex,
 };
 
 impl Connection {
@@ -62,13 +64,15 @@ impl Connection {
     }
 
     /// The connection that the last kernel `left`, whose server reads through
-    /// `devices`. Nobody may wait for that before [`Connection::begin`].
+    /// `devices` and whose filesystem may be on a `disk`. Nobody may wait for
+    /// that server before [`Connection::begin`].
     pub fn arrived(
         left: &FuseConnection,
         rules: Rules,
         owner: UserNs,
         pids: PidNs,
         devices: impl Iterator<Item = u32>,
+        disk: Option<BlockFile>,
     ) -> Arc<Connection> {
         // Without `..`, as whoever adds a field has to see to it here.
         let FuseConnection {
@@ -100,7 +104,10 @@ impl Connection {
             interrupting: *is_interruptible,
         };
         let queue = Queue::go_on(&at_rest, devices);
-        let connection = Connection::with_queue(rules, owner, pids, queue, *key);
+        let connection = Connection {
+            disk: Mutex::new(disk),
+            ..Connection::with_queue(rules, owner, pids, queue, *key)
+        };
         if let Some(session) = session {
             connection.session.call_once(|| session);
         }

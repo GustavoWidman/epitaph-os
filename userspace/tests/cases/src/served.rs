@@ -344,6 +344,10 @@ impl Tree {
         if is(Opcode::Init) {
             return Ok(self.init());
         }
+        // It is about no file.
+        if is(Opcode::Destroy) {
+            return nothing;
+        }
         if is(Opcode::Forget) {
             self.forget(id, call.head::<ForgetIn>().nlookup);
             return Ok(Answer::None);
@@ -399,7 +403,6 @@ impl Tree {
             Opcode::Flush,
             Opcode::Fsync,
             Opcode::Fsyncdir,
-            Opcode::Destroy,
             Opcode::Syncfs,
         ];
         match is_empty.into_iter().any(is) {
@@ -718,18 +721,32 @@ pub fn open_device() -> File {
 
 /// Mounts the filesystem of the server that has `device` on `on`.
 pub fn mount(device: &File, on: &str, setup: &Setup) -> Result<u64, i32> {
+    let options = options(device, setup);
+    mount_with(on, "fuse.served", setup.mount_flags, &options)
+}
+
+/// The same of one on the block device `disk`.
+pub fn mount_disk(device: &File, disk: &str, on: &str, setup: &Setup) -> Result<u64, i32> {
+    let options = options(device, setup);
+    mount_from(disk, on, "fuseblk.served", setup.mount_flags, &options)
+}
+
+fn options(device: &File, setup: &Setup) -> String {
     let (user, group) = setup.owner;
-    let options = format!(
+    format!(
         "fd={},rootmode=40000,user_id={user},group_id={group}{}{}",
         device.as_raw_fd(),
         if setup.options.is_empty() { "" } else { "," },
         setup.options,
-    );
-    mount_with(on, "fuse.served", setup.mount_flags, &options)
+    )
 }
 
 pub fn mount_with(on: &str, kind: &str, flags: u64, options: &str) -> Result<u64, i32> {
-    let (name, on, kind, options) = (text("served"), text(on), text(kind), text(options));
+    mount_from("served", on, kind, flags, options)
+}
+
+fn mount_from(source: &str, on: &str, kind: &str, flags: u64, options: &str) -> Result<u64, i32> {
+    let (name, on, kind, options) = (text(source), text(on), text(kind), text(options));
     let args = [at(&name), at(&on), at(&kind), flags, at(&options)];
     call(Sys::mount, args)
 }

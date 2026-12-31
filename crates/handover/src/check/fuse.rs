@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use super::{
+    disks::has_disk,
     each, exists, find, list_of,
     mounts::{filesystem_of, inode_at},
     namespaces,
@@ -17,7 +18,7 @@ use crate::{
     parts::{
         File, FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseLockFile,
         FuseLockOwners, FuseLockTable, FuseOpen, FuseOpens, FuseSession, KernelFilesystem, Kind,
-        NamedFile, OverlayFiles, To, Watches, FUSE,
+        NamedFile, OverlayFiles, To, Watches, FUSE, FUSE_ON_DISK,
     },
     section::Section,
     Error, Record, Why,
@@ -60,7 +61,11 @@ pub fn check(record: &Record) -> Result<(), Error> {
 }
 
 pub fn is_fuse(at: &KernelFilesystem) -> bool {
-    at.kind.0 == FUSE
+    at.kind.0 == FUSE || is_on_disk(at)
+}
+
+fn is_on_disk(at: &KernelFilesystem) -> bool {
+    at.kind.0 == FUSE_ON_DISK
 }
 
 /// What all connections have, each behind the number of that.
@@ -169,6 +174,9 @@ impl<'a> All<'a> {
         let at = find(filesystems, |at| at.number, own.filesystem);
         if own.filesystem != 0 && !at.is_some_and(is_fuse) {
             return Err("no such filesystem");
+        }
+        if at.is_some_and(|at| is_on_disk(at) && !has_disk(self.record, at.device)) {
+            return Err("a filesystem on no such disk");
         }
         let is_right = |kind: &Kind| matches!(kind, Kind::Numbers(_));
         namespaces::exists(self.record, own.users)?;

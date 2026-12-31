@@ -91,7 +91,8 @@ impl Users {
 pub struct BlockFile {
     pub device: Arc<BlockDevice>,
     pub(super) exclusive: bool,
-    /// It came from an `open`, and no part of the kernel made it for itself.
+    /// A program opened it or serves a filesystem on it, and no part of the
+    /// kernel has it for itself.
     is_of_program: bool,
     /// The last of the disk's lost writes that `fsync` told of.
     told: Told,
@@ -179,8 +180,8 @@ impl BlockFile {
         })
     }
 
-    /// [`BlockFile::open`] for a program. The next kernel looks for the disk as
-    /// long as that has it open.
+    /// [`BlockFile::open`] for a program, or for a filesystem that one serves. The
+    /// next kernel looks for the disk as long as that has it open.
     pub fn open_for_program(device: Arc<BlockDevice>, exclusive: bool) -> Result<Self, Errno> {
         let mut open = Self::open(device, exclusive)?;
         open.is_of_program = true;
@@ -195,17 +196,22 @@ impl BlockFile {
         self.exclusive
     }
 
+    /// Whether the device is there no more, or another one has its number.
+    pub fn is_gone(&self) -> bool {
+        let now = super::device(self.device.dev);
+        !now.is_some_and(|now| Arc::ptr_eq(&now, &self.device))
+    }
+
     /// Why the next kernel cannot open the device again for whoever has this, if
     /// it cannot.
     pub fn why_not_left(&self) -> Option<&'static str> {
-        let own = &self.device;
-        if !super::device(own.dev).is_some_and(|now| Arc::ptr_eq(&now, own)) {
+        if self.is_gone() {
             return Some("a disk that is gone");
         }
         if self.exclusive && loop_device::record::is_on(self) {
             return Some("a disk that a loop disk keeps others from as well");
         }
-        let error = own.lost.unheard(&self.told);
+        let error = self.device.lost.unheard(&self.told);
         error.map(|_| "a disk that lost data of which no `fsync` has told yet")
     }
 

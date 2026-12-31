@@ -6,7 +6,8 @@
 //! has its result under the next one: a socket that gets its name there,
 //! linked requests of `io_uring`, a script whose interpreter is there, and
 //! programs whose core dumps go there. An overlay has files of a server below,
-//! and a program runs from another. A server that keeps locks itself knows
+//! and a program runs from another. One server has its files on a disk, which it
+//! has open and nobody else gets for itself. A server that keeps locks itself knows
 //! who has them under every kernel, and others wait for them meanwhile. In the
 //! end each server has every file forgotten that the kernel looked up.
 //!
@@ -18,7 +19,7 @@ use std::ffi::{c_int, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process;
@@ -45,7 +46,9 @@ use disk::layers::{self, Below};
 use disk::next::{self, say, Next};
 use disk::stay::{self, compare, make, mount, unmount, Child, BIND, NODEV, NOEXEC, NOSUID, WAIT};
 use fuse::proto::Wire;
-use fuse::proto::{flags, fopen, Opcode, PollIn, PollOut, PollWakeup, POLL_SCHEDULE_NOTIFY, ROOT};
+use fuse::proto::{
+    flags, fopen, Opcode, PollIn, PollOut, PollWakeup, WriteIn, POLL_SCHEDULE_NOTIFY, ROOT,
+};
 
 /// How many kernels they go on under.
 const KERNELS: u32 = 4;
@@ -66,6 +69,11 @@ const SLOW: &str = "/tmp/slow";
 const POLLED: &str = "/tmp/polled";
 /// One that keeps the locks itself.
 const LOCKS: &str = "/tmp/locks";
+/// One on a disk, which gets what is written to its file as well.
+const ON_DISK: &str = "/tmp/on_disk";
+/// That disk, and the file that it is on.
+const DISK: &str = "/dev/loop0";
+const IMAGE: &str = "/tmp/image";
 const LATER: &str = "/tmp/later";
 const OVER: &str = "/tmp/over";
 /// Where a part of a filesystem is mounted once more.
@@ -114,6 +122,7 @@ fn main() -> ! {
     make(AGAIN);
     mount(&format!("{CACHED}/many"), AGAIN, "", BIND, "");
     let polled = Child::new("that serves through another device", serves_polled);
+    let of_disk = Child::new("that serves files on a disk", serves_disk);
     let locked = kept_locks::spawn(LOCKS, files_to_lock, |_| ());
     let mut others = Vec::new();
     let children = [
@@ -123,6 +132,7 @@ fn main() -> ! {
         Child::new("that is half through a directory", lists),
         Child::new("that watches a file", watches),
         Child::new("that waits for a file to be ready", polls),
+        Child::new("that writes to a disk of a server", writes_to_disk),
         Child::new("that has locks", locks),
         Child::new("that others wait for", lets_wait),
         Child::running(
@@ -156,6 +166,7 @@ fn main() -> ! {
         next::look_at_count(number);
         children.iter().for_each(Child::look);
         polled.look();
+        of_disk.look();
         loops.go_on();
         compare(&seen, &look());
         let read = (&over).read(&mut [0; 1 << 14]);
@@ -168,12 +179,13 @@ fn main() -> ! {
     }
     loops.end(&servers);
     children.into_iter().for_each(Child::end);
-    for on in [AGAIN, PLAIN, CACHED, SLOW, POLLED, LOCKS, LATER] {
+    for on in [AGAIN, PLAIN, CACHED, SLOW, POLLED, ON_DISK, LOCKS, LATER] {
         if let Some(server) = servers.iter().find(|server| server.on == on) {
             server.has_forgotten();
         }
         must(unmount(on, 0), on);
     }
+    expect(open_alone(), Ok(()), "the disk of no filesystem");
     drop(later);
     others.push(locked);
     others.extend(servers.map(|server| server.pid));
@@ -181,6 +193,7 @@ fn main() -> ! {
         expect(sys::exit_code(sys::wait(server)), Some(0), "a server");
     }
     polled.end();
+    of_disk.end();
     say(&format!(
         "files of programs went on under {KERNELS} kernels"
     ));
@@ -717,6 +730,81 @@ fn serves_polled() -> impl FnMut() {
         // The server is there as long as this has it.
         let _ = &server;
     }
+}
+
+/// Serves a filesystem on a disk, and writes there whatever it gets for its file,
+/// at the same place.
+fn serves_disk() -> impl FnMut() {
+    const LOOP_SET_FD: u64 = 0x4c00;
+    let writable = |path: &str| {
+        let open = OpenOptions::new().read(true).write(true).open(path);
+        must(open, path)
+    };
+    must(fs::write(IMAGE, vec![0; 1 << 20]), IMAGE);
+    let (image, disk) = (writable(IMAGE), writable(DISK));
+    let args = [
+        disk.as_raw_fd() as u64,
+        LOOP_SET_FD,
+        image.as_raw_fd() as u64,
+    ];
+    must(call(Sys::ioctl, args), "LOOP_SET_FD");
+    make(ON_DISK);
+    let (device, setup) = (open_device(), || Setup {
+        options: "blksize=1024".into(),
+        ..with(0)
+    });
+    let mounted = served::mount_disk(&device, DISK, ON_DISK, &setup());
+    must(mounted, "a mount of a disk");
+    let server = Server::serve(device, ON_DISK, setup(), served::honest());
+    one_file(&mut server.tree());
+    let below = must(disk.try_clone(), "dup");
+    server.set_hook(Box::new(move |call, _| {
+        if call.is(Opcode::Write) {
+            let how: WriteIn = call.head();
+            let bytes = &call.body[call.body.len() - how.size as usize..];
+            must(below.write_all_at(bytes, how.offset), "a write to the disk");
+        }
+        None
+    }));
+    move || {
+        must(disk.sync_all(), "fsync of the disk");
+        // The server is there as long as this has it.
+        let _ = &server;
+    }
+}
+
+/// Writes to the file of the server that is on a disk, which nobody can have for
+/// itself meanwhile.
+fn writes_to_disk() -> impl FnMut() {
+    const LEN: usize = 512;
+    let path = format!("{ON_DISK}/file");
+    let file = OpenOptions::new().read(true).write(true).open(&path);
+    let file = must(file, &path);
+    let disk = must(File::open(DISK), DISK);
+    let mut turn = 0;
+    move || {
+        for before in 0..turn {
+            let mut is = [0; LEN];
+            must(disk.read_exact_at(&mut is, (before * LEN) as u64), DISK);
+            same("what is on a disk", &is, &[before as u8 + 1; LEN]);
+        }
+        let bytes = [turn as u8 + 1; LEN];
+        must(file.write_all_at(&bytes, (turn * LEN) as u64), &path);
+        turn += 1;
+        let on = must(file.metadata(), "fstat").dev();
+        let own = must(disk.metadata(), "fstat").rdev();
+        expect(on, own, "the device of a file on a disk");
+        expect(open_alone(), Err(EBUSY), "who else has the disk");
+    }
+}
+
+/// Opens the disk with a claim that no other one may have, and closes it.
+fn open_alone() -> Result<(), i32> {
+    const O_EXCL: i32 = 0o200;
+    let mut options = OpenOptions::new();
+    let open = options.read(true).custom_flags(O_EXCL).open(DISK);
+    open.map(drop)
+        .map_err(|why| why.raw_os_error().unwrap_or_default())
 }
 
 /// Waits with `epoll` for a file that its server says is ready, while a thread

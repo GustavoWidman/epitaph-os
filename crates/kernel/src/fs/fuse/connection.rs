@@ -279,6 +279,11 @@ impl Connection {
         }
     }
 
+    /// Whether the disk that the filesystem is on is there no more.
+    pub fn lost_its_disk(&self) -> bool {
+        self.disk.lock().as_ref().is_some_and(BlockFile::is_gone)
+    }
+
     pub fn readers(&self) -> &Arc<Head> {
         &self.readers
     }

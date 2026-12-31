@@ -17,7 +17,7 @@ use cred::record::{Arrived as ArrivedUsers, Leaving as UserNamespaces};
 use handover::{
     parts::{
         FuseConnection, FuseDevice, FuseFile, FuseFiles, FuseLife, FuseLockFile, FuseLockOwners,
-        FuseLockTable, FuseOpen, FuseOpens, KernelFilesystem, INITIAL,
+        FuseLockTable, FuseOpen, FuseOpens, KernelFilesystem, FUSE_ON_DISK, INITIAL,
     },
     sort_by_key, Record, Why,
 };
@@ -32,6 +32,7 @@ use super::{
     worker, FuseFs, Shared, CONNECTIONS,
 };
 use crate::{
+    block::{self, BlockFile},
     kexec::{
         memory::{gather, list_of, push},
         programs::refused,
@@ -498,17 +499,18 @@ fn served(
     }
     worker::start().map_err(|_| Why::NoMemory)?;
     let owner = users.get(left.users)?;
+    let is_block = part.is_some_and(is_on_disk);
     let rules = match part {
         Some(part) => {
             let no_options = |_| Why::Value("options that are not known");
-            let mut options = Options::parse(&part.options.0, false).map_err(no_options)?;
+            let mut options = Options::parse(&part.options.0, is_block).map_err(no_options)?;
             if let Some(subtype) = &left.subtype {
                 let subtype = str::from_utf8(&subtype.0);
                 let subtype = subtype.map_err(|_| Why::Value("a type that is no text"))?;
-                let set = options.set("subtype", Some(subtype), false);
+                let set = options.set("subtype", Some(subtype), is_block);
                 set.map_err(no_options)?;
             }
-            super::rules_of(options, &owner, false).map_err(no_options)?
+            super::rules_of(options, &owner, is_block).map_err(no_options)?
         }
         // Nobody asks it for anything any more.
         None => Rules {
@@ -519,7 +521,8 @@ fn served(
         },
     };
     let devices = devices_of(record, left.number).map(|own| own.number);
-    let connection = Connection::arrived(left, rules, owner, pids(left.pids)?, devices);
+    let disk = part.filter(|_| is_block).map(disk_of).transpose()?;
+    let connection = Connection::arrived(left, rules, owner, pids(left.pids)?, devices, disk);
     let own = record.fuse_files.iter();
     let own = own.filter(|own| own.connection == left.number);
     let count = own.clone().map(|own| own.files.len()).sum();
@@ -542,6 +545,18 @@ fn served(
     })
 }
 
+fn is_on_disk(part: &KernelFilesystem) -> bool {
+    part.kind.0 == FUSE_ON_DISK
+}
+
+/// The disk of the filesystem `part`, which nobody else has a claim on.
+fn disk_of(part: &KernelFilesystem) -> Made<BlockFile> {
+    let disk = block::device(Dev::decode(part.device));
+    let disk = disk.ok_or(Why::Value("a filesystem of a disk that is gone"))?;
+    let claim = BlockFile::open_for_program(disk, true);
+    claim.map_err(|_| Why::Value("a filesystem of a disk that others have"))
+}
+
 /// What the mounts of the filesystem `part` share, of which there are none yet.
 fn shared(
     record: &Record,
@@ -555,7 +570,7 @@ fn shared(
         connection: connection.clone(),
         root: file(files, FuseFile::ROOT)?.clone(),
         dev: Dev::decode(part.device),
-        is_block: false,
+        is_block: is_on_disk(part),
         names: NameLock::new(),
         mounts: AtomicUsize::new(0),
         read_only: AtomicBool::new(mounted.is_some_and(|own| own.is_read_only)),

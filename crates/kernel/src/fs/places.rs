@@ -127,10 +127,12 @@ fn way_of(filesystem: &Arc<dyn FileSystem>) -> Result<Way, &'static str> {
         Err(any) => any,
     };
     let any = match any.downcast::<FuseFs>() {
-        Ok(served) if served.is_on_disk() => {
-            return Err("a filesystem of a disk that a program serves");
+        Ok(served) => {
+            return match served.why_not_left() {
+                Some(why) => Err(why),
+                None => Ok(Way::Program(served)),
+            };
         }
-        Ok(served) => return Ok(Way::Program(served)),
         Err(any) => any,
     };
     if let Some(huge) = any.downcast_ref::<Huge>() {
@@ -969,7 +971,7 @@ pub fn check(left: &KernelFilesystem) -> Result<(), Why> {
         // Its layers have a part of their own.
         kind if kind.as_bytes() == OVERLAY => Ok(()),
         "autofs" => ::autofs::options::Shown::parse(options).map(drop),
-        "fuse" => fuse::check_options(options, false),
+        kind @ ("fuse" | "fuseblk") => fuse::check_options(options, kind == "fuseblk"),
         kind @ ("proc"
         | "devpts"
         | cgroup::files::NAME
@@ -1044,7 +1046,7 @@ fn make(
             let net = arrived.net(left.net)?;
             Ok(arrived.served.make(part, record, mounter, net)? as _)
         }
-        "fuse" => {
+        "fuse" | "fuseblk" => {
             let served = arrived.of_programs.filesystem(*number);
             Ok(served.ok_or(Why::Value("a filesystem of FUSE without its connection"))?)
         }

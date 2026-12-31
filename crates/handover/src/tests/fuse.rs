@@ -343,6 +343,16 @@ fn a_filesystem_has_its_connection() {
         record.fuse_connections[0].session = None;
     });
     assert_eq!(refused, "fits");
+    // On a disk that a driver finds, and on one that the kernel makes.
+    let on_found = after(|record| {
+        let device = record.lower_disks[0].part.device;
+        on_disk(record, device);
+    });
+    let on_made = after(|record| {
+        let device = record.loop_disks[0].device;
+        on_disk(record, device);
+    });
+    assert_eq!([on_found, on_made], ["fits"; 2]);
     let without = after(|record| record.fuse_connections.clear());
     assert_eq!(
         without,
@@ -368,6 +378,9 @@ fn a_filesystem_has_its_connection() {
             ("no such filesystem", |record| {
                 // It is one of NFS.
                 record.fuse_connections[1].filesystem = 40;
+            }),
+            ("a filesystem on no such disk", |record| {
+                on_disk(record, 0x31);
             }),
             ("no such user namespace", |record| {
                 record.fuse_connections[0].users = 77;
@@ -399,6 +412,13 @@ fn a_filesystem_has_its_connection() {
             }),
         ],
     );
+}
+
+/// Has the filesystem be on the disk `device`.
+fn on_disk(record: &mut Record, device: u64) {
+    let mut all = record.kernel_filesystems.iter_mut();
+    let own = all.find(|own| own.number == FILESYSTEM).unwrap();
+    (own.kind, own.device) = (Bytes(b"fuseblk".to_vec()), device);
 }
 
 fn files(record: &mut Record) -> &mut Vec<FuseFile> {
