@@ -8,12 +8,19 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
+use abi::Errno;
+use handover::{
+    parts::{PciFunction, PciRegion},
+    sort_by_key,
+};
 use spin::Once;
 
 use crate::{
     acpi::{self, EcamWindow},
     arch::{CurrentArch, Platform},
+    device::{self, What},
     irq::{self, Handler, LineHandler, Msi},
+    kexec::memory::{list_of, push},
     log,
     mm::{paging::map_mmio, PhysAddr},
     mmio::{self, Registers},
@@ -89,6 +96,20 @@ pub struct Address {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
+}
+
+impl Address {
+    /// All of it in one number, in the same order.
+    fn number(self) -> u32 {
+        let Self {
+            segment,
+            bus,
+            device,
+            function,
+        } = self;
+        let on_bus = u32::from(device) << 3 | u32::from(function);
+        u32::from(segment) << 16 | u32::from(bus) << 8 | on_bus
+    }
 }
 
 impl core::fmt::Display for Address {
@@ -292,14 +313,19 @@ impl Function {
         self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION == HEADER_BRIDGE
     }
 
-    /// Finds out where its BARs are and how much each covers, which takes it
-    /// off its addresses for the moment: no driver may have it yet.
-    fn find_regions(&mut self) {
+    /// Finds out where its BARs are and how much each covers. The last kernel
+    /// may have `left` that. If not, this takes the function off its addresses for
+    /// the moment: no driver may have it yet.
+    fn find_regions(&mut self, left: &[PciFunction]) {
         let count = match self.read8(HEADER_TYPE) & !HEADER_MULTIFUNCTION {
             0 => BARS,
             HEADER_BRIDGE => BARS_OF_BRIDGE,
             _ => return,
         };
+        if let Some(regions) = self.regions_as_left(left, count) {
+            self.regions = regions;
+            return;
+        }
         let command = self.read16(COMMAND);
         self.write16(COMMAND, command & !(COMMAND_IO | COMMAND_MEMORY));
         // What is in a register, and which of its bits can be set.
@@ -338,6 +364,63 @@ impl Function {
         }
         self.write16(COMMAND, command);
         self.regions = regions;
+    }
+
+    /// The regions of the first `count` BARs if they are where the last kernel
+    /// had them, and are of the same function.
+    fn regions_as_left(&self, left: &[PciFunction], count: usize) -> Option<[Region; BARS]> {
+        let at = left.binary_search_by_key(&self.address.number(), |own| own.address);
+        let own = &left[at.ok()?];
+        if own.model != self.model() {
+            return None;
+        }
+        let mut regions = [Region::default(); BARS];
+        let mut index = 0;
+        while index < count {
+            let at = index as u32;
+            let value = self.read32(BAR0 + index as u16 * 4);
+            let kind = value & if value & 1 != 0 { 0b11 } else { 0b1111 };
+            let mut start = u64::from(value & !kind);
+            if kind & 0b111 == 0b100 && index + 1 < count {
+                index += 1;
+                start |= u64::from(self.read32(BAR0 + index as u16 * 4)) << 32;
+            }
+            if start != 0 {
+                let len = own.len_of(at, start, kind)?;
+                regions[at as usize] = Region { start, len, kind };
+            }
+            index += 1;
+        }
+        Some(regions)
+    }
+
+    /// How long the regions are that the last kernel `left`, for tests.
+    #[cfg(feature = "ktest")]
+    pub fn lens_as_left(&self, left: &[PciFunction]) -> Option<[u64; BARS]> {
+        let regions = self.regions_as_left(left, BARS)?;
+        Some(regions.map(|region| region.len))
+    }
+
+    /// What the next kernel needs to have its regions at once.
+    fn left(&self) -> Result<PciFunction, Errno> {
+        let mut regions = list_of(BARS)?;
+        let own = self.regions.iter().zip(0..);
+        let own = own.filter(|(region, _)| region.len != 0);
+        regions.extend(own.map(|(region, register)| PciRegion {
+            register,
+            start: region.start,
+            len: region.len,
+            kind: region.kind,
+        }));
+        Ok(PciFunction {
+            address: self.address.number(),
+            model: self.model(),
+            regions,
+        })
+    }
+
+    fn model(&self) -> u32 {
+        u32::from(self.device) << 16 | u32::from(self.vendor)
     }
 
     /// The entries of the MSI-X table; 0 without one.
@@ -488,8 +571,9 @@ impl Function {
 
 /// Every function on every bus the MCFG covers, found by walking down from
 /// each window's first bus through bridges: a bridge comes before those
-/// behind it. Before any driver has one.
-pub fn functions() -> Vec<Function> {
+/// behind it. Before any driver has one. `left` is what the last kernel found, in
+/// the order of the addresses.
+pub fn functions(left: &[PciFunction]) -> Vec<Function> {
     let mut found = Vec::new();
     for window in WINDOWS.get().into_iter().flatten() {
         let mut buses = alloc::vec![(window.first_bus, None, 0u8)];
@@ -515,7 +599,7 @@ pub fn functions() -> Vec<Function> {
                     found_function.bridge = bridge;
                     found_function.places = places.wrapping_add(device);
                     found_function.quiet_pin();
-                    found_function.find_regions();
+                    found_function.find_regions(left);
                     let header = found_function.read8(HEADER_TYPE);
                     if found_function.is_bridge() {
                         let secondary = found_function.read8(SECONDARY_BUS);
@@ -538,6 +622,19 @@ pub fn functions() -> Vec<Function> {
         }
     }
     found
+}
+
+/// What the next kernel gets of the functions that are there, in the order of
+/// their addresses.
+pub(crate) fn recorded() -> Result<Vec<PciFunction>, Errno> {
+    let mut all = Vec::new();
+    for device in device::all().iter() {
+        if let What::Pci(function) = &device.what {
+            push(&mut all, function.left()?)?;
+        }
+    }
+    sort_by_key(&mut all, |own| own.address);
+    Ok(all)
 }
 
 /// The configuration space of a function that is not there, for tests: it

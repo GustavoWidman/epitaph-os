@@ -284,7 +284,7 @@ fn finish_boot(_left: Option<Box<Record>>) {
     time::wall::go_on();
     console::port::start_queue();
     checksum_with_instructions();
-    device::probe();
+    device::probe(&[]);
     netdev::backlog::start();
     netdev::bridge::start();
     psi::start();
@@ -304,7 +304,7 @@ fn finish_boot(left: Option<Box<Record>>) {
         expect_what_was_left(record);
     }
     steps::end("network ready for cards");
-    device::probe();
+    device::probe(left.as_ref().map_or(&[], |record| &record.pci_functions));
     steps::end("drivers started");
     netdev::backlog::start();
     netdev::bridge::start();

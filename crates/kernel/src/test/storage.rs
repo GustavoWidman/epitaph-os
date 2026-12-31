@@ -19,6 +19,7 @@ use core::{
 
 use abi::{Errno, FallocFlags};
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
+use handover::parts::{PciFunction, PciRegion};
 use vfs::{
     ahead::Nearby, tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileOps, FileSystem, FileType,
     FsContext, Host, Inode, Page, Path, Vfs, PAGE_SIZE,
@@ -57,6 +58,7 @@ pub(super) const TESTS: &[Test] = &[
     ("known_checksums", known_checksums),
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("unplugged_virtio", unplugged_virtio),
+    ("pci_regions_as_left", pci_regions_as_left),
     ("disk_links", disk_links),
     ("a_swap_area_goes_on", a_swap_area_goes_on),
     ("nodes_made_by_a_driver", nodes_made_by_a_driver),
@@ -234,6 +236,44 @@ fn unplugged_virtio() -> TestResult {
     let result = transport.negotiate(virtio_pci::F_VERSION_1);
     check(result.is_err(), "a device that is gone was reset")?;
     check(!transport.function.is_bus_master(), "it reaches memory")
+}
+
+/// The next kernel takes how long regions are from the record, but asks again if
+/// another function is there or it answers elsewhere.
+fn pci_regions_as_left() -> TestResult {
+    const ANSWERS_AT: usize = 0x10;
+    let config = &*Box::leak(Box::new(Shared::new(PAGE_SIZE)?));
+    let function = Function::simulated(config);
+    let registers = [0xfebd_5000_u32, 0xc001, 0xc00c, 0x70, 0, 0];
+    for (at, register) in registers.into_iter().enumerate() {
+        config.store(ANSWERS_AT + at * 4, register);
+    }
+    let region = |register, start, len, kind| PciRegion {
+        register,
+        start,
+        len,
+        kind,
+    };
+    let mut left = [PciFunction {
+        address: 0xff,
+        model: 0xffff,
+        regions: vec![
+            region(0, 0xfebd_5000, 0x1000, 0),
+            region(1, 0xc000, 0x40, 1),
+            region(2, 0x70_0000_c000, 0x4000, 0b1100),
+        ],
+    }];
+    let lens = function.lens_as_left(&left);
+    check(
+        lens == Some([0x1000, 0x40, 0x4000, 0, 0, 0]),
+        "not as they were left",
+    )?;
+    check(function.lens_as_left(&[]).is_none(), "one nobody left")?;
+    config.store(ANSWERS_AT + 12, 0x71_u32);
+    check(function.lens_as_left(&left).is_none(), "one that moved")?;
+    config.store(ANSWERS_AT + 12, 0x70_u32);
+    left[0].model = 0x1_ffff;
+    check(function.lens_as_left(&left).is_none(), "another function")
 }
 
 /// The kernel's build of CRC-32C, which differs from that of a program, on
