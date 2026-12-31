@@ -30,7 +30,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{mem, net::SocketAddr};
+use core::{
+    mem,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ::nfsd::limits::{bit, Limits, MINORS};
 use abi::Errno;
@@ -104,6 +108,22 @@ pub fn in_the_way() -> Option<&'static str> {
         Err(_) => true,
     };
     is_any.then_some("the NFS server serves clients")
+}
+
+/// Whether any server ever ran.
+static HAS_SERVED: AtomicBool = AtomicBool::new(false);
+
+pub fn has_served() -> bool {
+    HAS_SERVED.load(Ordering::Relaxed)
+}
+
+/// Whether the owner of a lock with this number at a client of the server at
+/// `address` is gone, so that a program can have the lock.
+pub fn makes_way(address: usize, number: u64) -> bool {
+    let servers = namespace::net::all().into_iter().flatten();
+    let mut servers = servers.filter_map(|net| net.nfsd.get()?.server());
+    let server = servers.find(|server| server.is_at(address));
+    server.is_some_and(|server| server.makes_way(number))
 }
 
 impl Settings {
@@ -207,6 +227,7 @@ impl Nfsd {
         let listeners = settings.listeners.clone();
         let server = Server::new(self.clone(), net.clone(), name, limits, listeners);
         settings.server = Some(server.clone());
+        HAS_SERVED.store(true, Ordering::Relaxed);
         Ok(Some(server))
     }
 

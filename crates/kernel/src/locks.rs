@@ -22,9 +22,13 @@
 //! have who use the file elsewhere. Such a lock is free here first, then the
 //! server gives it, and then it is here as any other.
 //!
+//! Those that the clients of an NFS server have of a file here are among those of
+//! `fcntl`.
+//!
 //! A file has an entry here while something holds or awaits a lock on it.
 //! Whoever does keeps the file open, so its inode's address names it.
 
+pub mod clients;
 pub mod leases;
 pub mod record;
 
@@ -46,6 +50,7 @@ use crate::{
     procfs::Piece,
     sched::{self, WaitQueue},
     sync::SpinLock,
+    time::Instant,
     walk::MOST,
 };
 
@@ -191,8 +196,11 @@ enum Space {
 #[derive(Clone, Copy)]
 struct Owner {
     /// The address of the open file description or the descriptor table.
-    /// Either gives up its locks before it goes away.
+    /// Either gives up its locks before it goes away. That of an NFS server for
+    /// the locks of its clients.
     address: usize,
+    /// Which of the owners at the clients of a server, or 0.
+    number: u64,
     /// The process that took the lock, or -1 for a description's.
     pid: i32,
     /// The process that took a description's lock with `flock`, or -1. The
@@ -202,7 +210,7 @@ struct Owner {
 
 impl PartialEq for Owner {
     fn eq(&self, other: &Self) -> bool {
-        self.address == other.address
+        self.place() == other.place()
     }
 }
 
@@ -216,14 +224,20 @@ impl PartialOrd for Owner {
 
 impl Ord for Owner {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.address.cmp(&other.address)
+        self.place().cmp(&other.place())
     }
 }
 
 impl Owner {
+    /// What tells it from others.
+    fn place(&self) -> (usize, u64) {
+        (self.address, self.number)
+    }
+
     fn description(file: &OpenFile) -> Self {
         Self {
             address: (&raw const *file).addr(),
+            number: 0,
             pid: -1,
             taker: -1,
         }
@@ -232,6 +246,7 @@ impl Owner {
     fn table(table: &FdTable, pid: i32) -> Self {
         Self {
             address: (&raw const *table).addr(),
+            number: 0,
             pid,
             taker: -1,
         }
@@ -349,15 +364,41 @@ impl Entry {
         if let Some(server) = server {
             return self.lock_shared(space, lock, waiting, server);
         }
-        if self.locks().state.lock().table(space).take(lock).is_ok() {
-            return Ok(());
+        loop {
+            match self.take(space, lock) {
+                Ok(()) => return Ok(()),
+                Err(other) if other.makes_way() => {}
+                Err(_) => break,
+            }
         }
-        let thread = waiting.ok_or(Errno::EAGAIN)?;
+        self.wait_and_take(space, lock, waiting.ok_or(Errno::EAGAIN)?)
+    }
+
+    fn take(&self, space: Space, lock: Lock<Owner>) -> Result<(), Owner> {
+        self.locks().state.lock().table(space).take(lock)
+    }
+
+    /// Has `thread`, the caller, take `lock` when nothing is in its way any more.
+    fn wait_and_take(&self, space: Space, lock: Lock<Owner>, thread: i32) -> Result<(), Errno> {
         let waiter = Waiter::for_lock(&lock, thread);
-        let outcome = self.wait(space, &lock, &waiter, |table| {
-            // Whoever it is in the way of waits for it already.
-            table.take(lock).map(|()| _ = table.leave(&waiter))
-        });
+        let outcome = loop {
+            let until = clients::next_look();
+            let taken = self.wait(space, &lock, &waiter, until, |table| {
+                // Whoever it is in the way of waits for it already.
+                table.take(lock).map(|()| _ = table.leave(&waiter))
+            });
+            if taken != Ok(false) {
+                break taken.map(drop);
+            }
+            let other = {
+                let mut state = self.locks().state.lock();
+                state.table(space).held.conflict(&lock)
+            };
+            // If its owner is gone, this lets go of it and calls the next one.
+            if let Some(other) = other {
+                other.owner.makes_way();
+            }
+        };
         self.leave(space, &waiter, outcome.is_ok());
         outcome
     }
@@ -384,9 +425,9 @@ impl Entry {
         let waiter = Waiter::for_lock(&lock, thread);
         let mut pause = Duration::ZERO;
         let outcome = loop {
-            let waited = self.wait(space, &lock, &waiter, is_free);
+            let waited = self.wait(space, &lock, &waiter, None, is_free);
             let outcome = waited
-                .and_then(|()| server.share_lock(&shared.request(), Some(&mut pause), &shared));
+                .and_then(|_| server.share_lock(&shared.request(), Some(&mut pause), &shared));
             if waited.is_err() || outcome != Err(Errno::EAGAIN) {
                 break outcome;
             }
@@ -395,14 +436,16 @@ impl Entry {
         outcome
     }
 
-    /// Waits until `take` finds nothing in the way of `lock`.
+    /// Waits until `take` finds nothing in the way of `lock`, or `until` then:
+    /// returns whether it did.
     fn wait(
         &self,
         space: Space,
         lock: &Lock<Owner>,
         waiter: &Arc<Waiter>,
+        until: Option<Instant>,
         take: impl Fn(&mut Table) -> Result<(), Owner>,
-    ) -> Result<(), Errno> {
+    ) -> Result<bool, Errno> {
         let attempt = || {
             let mut state = self.locks().state.lock();
             let table = state.table(space);
@@ -412,7 +455,10 @@ impl Entry {
                 Err(_) => Some(Err(Errno::EDEADLK)),
             }
         };
-        signal::wait(&waiter.called, None, Restart::Sys, attempt)?.expect("no deadline")
+        match signal::wait(&waiter.called, until, Restart::Sys, attempt)? {
+            Some(taken) => taken.map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// `waiter` waits no more. Unless it `has` its lock, others are to try who
@@ -562,6 +608,7 @@ pub fn first_held(file: u64, asked: &LockRequest, from: u64) -> Option<(LockKind
     let entry = Entry::by_key(file as usize)?;
     let owner = Owner {
         address: asked.owner as usize,
+        number: 0,
         pid: 0,
         taker: -1,
     };
@@ -765,6 +812,7 @@ pub fn fcntl(
             Some(elsewhere) => elsewhere.lock_conflict(&request)?.map(|held| Lock {
                 owner: Owner {
                     address: 0,
+                    number: 0,
                     pid: if of_description { -1 } else { held.owner },
                     taker: -1,
                 },
@@ -900,6 +948,7 @@ fn description_released(file: &OpenFile) {
 pub fn descriptor_closed(table: &FdTable, file: &OpenFile) {
     let owner = Owner {
         address: (&raw const *table).addr(),
+        number: 0,
         pid: 0,
         taker: -1,
     };
@@ -943,10 +992,10 @@ fn list(entry: &Entry, piece: &mut Piece) {
                 break;
             }
             let last = (last.at == at && last.within == kind).then(|| {
-                let [address, first] = last.key;
-                let address = address as usize;
+                let [owner, first] = last.key;
                 let owner = Owner {
-                    address,
+                    address: (owner >> 64) as usize,
+                    number: owner as u64,
                     pid: 0,
                     taker: -1,
                 };
@@ -963,7 +1012,7 @@ fn list(entry: &Entry, piece: &mut Piece) {
                 let place = Place {
                     at,
                     within: kind,
-                    key: [held.owner.address as u128, held.span.first.into()],
+                    key: [owner_key(held.owner), held.span.first.into()],
                     ..Place::default()
                 };
                 if !piece.passes(place) {
@@ -973,6 +1022,11 @@ fn list(entry: &Entry, piece: &mut Piece) {
             }
         }
     }
+}
+
+/// Owners in their order.
+fn owner_key(owner: Owner) -> u128 {
+    (owner.address as u128) << 64 | u128::from(owner.number)
 }
 
 /// Writes one of them, unless its owner is of no process that the reader sees.
@@ -986,6 +1040,7 @@ fn show(file: &FileLocks, space: Space, held: &Lock<Owner>, piece: &mut Piece) {
     }
     let class = match (space, held.owner.pid) {
         (Space::Whole, _) => "FLOCK ",
+        (Space::Records, _) if held.owner.number != 0 => "POSIX ",
         (Space::Records, -1) => "OFDLCK",
         (Space::Records, _) => "POSIX ",
     };

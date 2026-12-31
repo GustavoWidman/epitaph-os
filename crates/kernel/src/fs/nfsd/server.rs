@@ -15,6 +15,8 @@ use core::{
 
 use abi::Errno;
 use nfs::{
+    locks::Span,
+    ops::Range,
     record::Record,
     rpc::{denied, Refusal},
 };
@@ -24,7 +26,7 @@ use nfsd::{
     connections::{Admission, ConnectionId, Connections},
     limits::Limits,
     serve::{let_go, serve, write_list, Home, List, Served},
-    state::{Peer, Random, State},
+    state::{Gone, Held, Peer, Random, State},
 };
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
 
@@ -35,7 +37,14 @@ use super::{
     traffic::{Bell, Load, Traffic},
     Nfsd,
 };
-use crate::{inet::tcp::TcpSocket, namespace::NetNs, random, sched, sync::Mutex, time};
+use crate::{
+    inet::tcp::TcpSocket,
+    locks::clients::{self, Found, Remote},
+    namespace::NetNs,
+    random, sched,
+    sync::Mutex,
+    time,
+};
 
 /// Connections that wait to be accepted, as on Linux.
 pub const BACKLOG: usize = 64;
@@ -61,7 +70,9 @@ impl Home for Server {
         work(&mut self.state.lock())
     }
 
-    fn unlock_all(&self, _: &Arc<OpenFile>, _: u64) {}
+    fn unlock_all(&self, file: &Arc<OpenFile>, owner: u64) {
+        clients::unlock(file, self.remote(owner), vfs::Span::FILE);
+    }
 
     fn update_list(&self) {
         write_list(self, &Nobody);
@@ -156,6 +167,49 @@ impl Server {
         })
     }
 
+    /// Somebody at a client, for those who have locks on files here.
+    pub fn remote(&self, number: u64) -> Remote {
+        Remote {
+            server: (&raw const *self).addr(),
+            number,
+        }
+    }
+
+    /// A lock that is in the way. That of a client of another server is as good
+    /// as one of a program here.
+    pub fn held(&self, found: &Found) -> Held {
+        let vfs::Span { first, last } = found.span;
+        let own = found.owner.filter(|owner| self.is_at(owner.server));
+        Held {
+            span: Span {
+                range: Range {
+                    start: first,
+                    len: match last {
+                        vfs::LAST_BYTE => Range::TO_END,
+                        last => last - first + 1,
+                    },
+                },
+                is_write: found.kind == vfs::LockKind::Exclusive,
+            },
+            owner: own.map(|owner| owner.number),
+        }
+    }
+
+    /// Whether it is the one at this address.
+    pub fn is_at(&self, address: usize) -> bool {
+        (&raw const *self).addr() == address
+    }
+
+    /// A program wants what the owner with this number has locked. Returns
+    /// whether its client was gone and that is free.
+    pub fn makes_way(&self, number: u64) -> bool {
+        let goes = self.with_state(|state| state.makes_way(now(), number));
+        if goes {
+            let_go(self);
+        }
+        goes
+    }
+
     /// Starts its threads, `workers` besides the keeper. After an error it
     /// ends.
     pub fn begin(self: &Arc<Self>, workers: usize) -> Result<()> {
@@ -220,10 +274,29 @@ impl Server {
         all.iter().flatten().for_each(|one| one.close());
         while self.row.pop().is_some() {}
         // Files and ports are free before anybody hears that it is over.
-        let state = State::new(self.limits, 1, random());
-        drop(core::mem::replace(&mut *self.state.lock(), state));
+        self.drop_all();
         drop(core::mem::take(&mut *self.listeners.lock()));
         self.nfsd.ended();
+    }
+
+    /// Has all clients go. They stay on the list of those who may have something
+    /// back from the next server.
+    fn drop_all(&self) {
+        let first = |state: &mut State<_>| {
+            let key = state.clients(now()).next()?.key;
+            state.drop_client(key);
+            Some(())
+        };
+        while self.with_state(first).is_some() {
+            while let Some(gone) = self.with_state(State::take_gone) {
+                if let Gone::Locks(file, owner) = gone {
+                    self.unlock_all(&file, owner);
+                }
+            }
+            sched::reschedule_if_needed();
+        }
+        let state = State::new(self.limits, 1, random());
+        drop(core::mem::replace(&mut *self.state.lock(), state));
     }
 
     /// The next connection to look at. `None` for a worker that is to end.

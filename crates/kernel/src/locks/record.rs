@@ -221,6 +221,7 @@ pub fn go_on(
         let lock = Lock {
             owner: Owner {
                 address,
+                number: 0,
                 pid,
                 taker,
             },

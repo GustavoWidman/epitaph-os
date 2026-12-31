@@ -254,6 +254,13 @@ impl<O: Copy + Ord> Locks<O> {
         self.held_in(owner, Span::FILE).map(|held| held.kind)
     }
 
+    /// How many locks `owner` has. Those that touch are one if they are of a
+    /// kind.
+    pub fn count_of(&self, owner: O) -> usize {
+        let count = |held: &Held<O>| held.shared.0.len() + held.exclusive.0.len();
+        self.owners.get(&owner).map_or(0, count)
+    }
+
     /// The first lock of `owner` that has bytes of `span`.
     pub fn held_in(&self, owner: O, span: Span) -> Option<Lock<O>> {
         let held = self.owners.get(&owner)?;
