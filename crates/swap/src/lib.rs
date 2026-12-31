@@ -1,7 +1,7 @@
 //! Swap areas as the kernel keeps them, without any I/O: the header that
 //! `mkswap` writes at the start of an area, the entries that stand for a
 //! page in a page table while it is out, where the slots of a swap file are,
-//! and what each slot of an area holds.
+//! what each slot of an area holds, and whether an area in memory is worth it.
 
 #![no_std]
 
@@ -14,12 +14,14 @@ mod runs;
 mod slots;
 #[cfg(test)]
 mod tests;
+mod worth;
 
 pub use balance::Swappiness;
 pub use entry::{Entry, AREAS, SLOTS};
 pub use header::{Header, MAX_BAD_PAGES, PAGE};
 pub use runs::Runs;
 pub use slots::{Slot, Slots, MAX_COUNT};
+pub use worth::Worth;
 
 /// The bits of `swapon`'s flags: a priority of its own, and discards.
 pub const SWAP_FLAG_PREFER: u32 = 0x8000;

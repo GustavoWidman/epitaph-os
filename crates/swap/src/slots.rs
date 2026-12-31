@@ -10,7 +10,8 @@
 //! slot that was freed and given to another page meanwhile is not written
 //! from an old list. A read or a write of a slot makes it busy, and a write
 //! that failed keeps the frame for as long as entries name the slot, and
-//! the slot from being given out again.
+//! the slot from being given out again. An area in memory may decline a write,
+//! after which the slot is as before.
 
 use alloc::{collections::TryReserveError, vec::Vec};
 use core::ops::Range;
@@ -90,6 +91,11 @@ impl Slot {
     /// or write of it is under way.
     pub fn is_clean(self) -> bool {
         self.0 & (DIRTY | READING | WRITING | FAILED | HELD) == 0
+    }
+
+    /// Whether its page is only in its frame and may be written.
+    pub fn is_ready(self) -> bool {
+        self.0 & (DIRTY | READING | WRITING | FAILED | HELD) == DIRTY
     }
 
     /// Whether its frame is of no use to anyone but those that map it:
@@ -401,6 +407,22 @@ impl Slots {
             state.0 |= FAILED;
             self.lost += 1;
         }
+    }
+
+    /// The write of `slot` did not happen, and may do so another time.
+    pub fn declined(&mut self, slot: u32) {
+        let state = &mut self.slots[slot as usize];
+        debug_assert!(state.is_writing());
+        state.0 = state.0 & !WRITING | DIRTY;
+        self.busy -= 1;
+    }
+
+    /// Notes that only the frame of `slot`, which is in the cache, has its page
+    /// from now on.
+    pub fn is_only_in_frame(&mut self, slot: u32) {
+        let state = &mut self.slots[slot as usize];
+        debug_assert!(state.frame().is_some() && !state.is_busy());
+        state.0 |= DIRTY;
     }
 
     /// Takes the frame of `slot` out of the cache. Returns whom the slot
