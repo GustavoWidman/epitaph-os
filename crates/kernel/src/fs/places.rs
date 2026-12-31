@@ -409,8 +409,9 @@ impl Filesystems {
             efivars::leave(at.number, &mut record.variable_files)?;
         }
         let is_served = |number: u32| {
-            let own = self.served.binary_search_by_key(&number, |(own, _)| *own);
-            own.is_ok()
+            let (served, of_programs) = (&self.served, &self.of_programs);
+            served.binary_search_by_key(&number, |own| own.0).is_ok()
+                || (of_programs.binary_search_by_key(&number, |own| own.0)).is_ok()
         };
         let overlays = &self.overlays;
         let below = overlays::leave_all(overlays, held, is_served, record, credentials)?;

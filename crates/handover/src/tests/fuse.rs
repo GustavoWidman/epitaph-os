@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::sample;
+use super::{layers, sample};
 use crate::{parts::*, Bytes, Record};
 
 /// The numbers of the filesystem and of its mount.
@@ -563,6 +563,71 @@ fn a_server_knows_owners_of_locks_apart() {
             (twice, |record| owners(record).tables[0].name = 11),
         ],
     );
+}
+
+/// Adds an overlay on the mount, and a file of it that is open to be read.
+fn add_overlay(record: &mut Record) {
+    let below = layers::Below {
+        mount: MOUNT,
+        root: ROOT,
+        data: DATA,
+        opened: opens(record)[1].file,
+    };
+    let file = layers::add(record, &below);
+    let open = FuseOpen {
+        file,
+        watch: None,
+        ..opens(record)[1].clone()
+    };
+    opens(record).push(open);
+}
+
+#[test]
+fn an_overlay_has_files_of_a_program_below() {
+    assert_eq!(after(add_overlay), "fits");
+    // It opens a directory only to list it.
+    let of_root = after(|record| {
+        add_overlay(record);
+        opens(record).pop();
+        layers::open_the_root(record);
+    });
+    assert_eq!(of_root, "fits");
+    let other = "opens of FUSE: another file than the one that is open";
+    let cases: [(&str, Damage); 7] = [
+        (&format!("file: {NOT_OPEN}"), |record| {
+            opens(record).pop();
+        }),
+        (other, |record| opens(record).last_mut().unwrap().of = STALE),
+        (other, |record| {
+            layers::open_the_root(record);
+            opens(record).last_mut().unwrap().of = ROOT;
+        }),
+        ("files of an overlay: no such file of FUSE", |record| {
+            layers::files(record)[1].lower[0].inode = 5;
+        }),
+        (layers::TAKES_CHANGES, layers::take_changes),
+        (layers::IS_DEEP, layers::add_another),
+        // An overlay does not tell its layers of locks.
+        (
+            "lock owners of FUSE: locks on a file of an overlay",
+            |record| {
+                let file = record.files.last().unwrap().number;
+                let own = FuseLockFile {
+                    file,
+                    name: 99,
+                    is_whole: true,
+                };
+                owners(record).files.push(own);
+            },
+        ),
+    ];
+    for (wanted, change) in cases {
+        let damaged = after(|record| {
+            add_overlay(record);
+            change(record);
+        });
+        assert_eq!(damaged, wanted);
+    }
 }
 
 /// The checks take no longer for each file and open file if there are more.

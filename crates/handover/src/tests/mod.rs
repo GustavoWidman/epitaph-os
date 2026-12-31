@@ -7,6 +7,7 @@ mod examples;
 mod filters;
 mod fuse;
 mod inodes;
+mod layers;
 mod links;
 mod made;
 mod multicast;

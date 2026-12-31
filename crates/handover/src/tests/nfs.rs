@@ -8,7 +8,7 @@ use alloc::{
 };
 use std::time::{Duration, Instant};
 
-use super::sample;
+use super::{layers, sample};
 use crate::{parts::*, Bytes, Record};
 
 /// The numbers of the filesystem and of its mount.
@@ -577,101 +577,23 @@ fn an_owner_of_locks_has_the_file_open() {
     );
 }
 
-/// The overlay on it, with its mounts: that of the layer, and its own.
-const OVERLAY: u32 = 41;
-const LAYER: u32 = 41;
-
 /// Adds an overlay on the mount, and a file of it that is open to be read.
 fn add_overlay(record: &mut Record) {
-    let mut kind = record.kernel_filesystems.last().unwrap().clone();
-    (kind.number, kind.kind) = (OVERLAY, Bytes(b"overlay".to_vec()));
-    record.kernel_filesystems.push(kind);
-    let mut mounted = record.mounted_filesystems.last().unwrap().clone();
-    (mounted.number, mounted.filesystem) = (OVERLAY, OVERLAY);
-    record.mounted_filesystems.push(mounted);
-    let first = record.named_files.last().unwrap().number + 1;
-    let named = |number, directory, name: &[u8], inode| NamedFile {
-        number,
-        mounted: OVERLAY,
-        directory,
-        name: Bytes(name.to_vec()),
-        inode: Some(inode),
-        made: None,
-        is_gone: false,
+    let at = first_file(record) + 1;
+    let below = layers::Below {
+        mount: record.mounts.last().unwrap().number,
+        root: ROOT,
+        data: DATA,
+        opened: record.files[at].number,
     };
-    let root = record.mounts.last().unwrap().root;
-    let files = [
-        named(first, 0, b"", OVERLAY_ROOT),
-        named(first + 1, first, b"data", 2),
-    ];
-    record.named_files.extend(files);
-    let next = record.next_numbers.as_mut().unwrap();
-    next.mount += 2;
-    let model = Mount {
-        is_internal: true,
-        id: next.mount - 2,
-        number: LAYER,
-        root,
-        ..record.mounts.last().unwrap().clone()
-    };
-    let own = Mount {
-        is_internal: false,
-        id: next.mount - 1,
-        number: LAYER + 1,
-        mounted: OVERLAY,
-        root: first,
-        ..model.clone()
-    };
-    record.mounts.extend([model, own]);
-
-    let layer = |mount| OverlayLayer {
-        mount,
-        source: 1,
-        is_marked: false,
-    };
-    record.overlays.push(Overlay {
-        filesystem: OVERLAY,
-        layers: vec![layer(LAYER)],
-        has_upper: false,
-        data_only: 0,
-        work_base: None,
-        work: None,
-        index: None,
-        ..record.overlays[0].clone()
-    });
-    let mut root = record.overlay_files[0].files[0].clone();
-    root.upper = None;
-    root.lower = vec![LayerFile {
-        layer: 0,
-        inode: ROOT,
-    }];
-    let mut data = root.clone();
-    (data.number, data.kind) = (2, 0o10);
-    (data.directory, data.name) = (OVERLAY_ROOT, Bytes(b"data".to_vec()));
-    data.lower[0].inode = DATA;
-    record.overlay_files.push(OverlayFiles {
-        filesystem: OVERLAY,
-        files: vec![root, data],
-    });
-
-    let first_open = first_file(record);
-    let mut file = record.files[first_open + 1].clone();
-    file.number = record.files.last().unwrap().number + 1;
-    let To::Node(node) = &mut file.to else {
-        unreachable!()
-    };
-    node.place = Place {
-        mount: LAYER + 1,
-        file: first + 1,
-    };
+    let file = layers::add(record, &below);
     opens(record).openings.push(NfsOpening {
-        file: file.number,
+        file,
         open: 0,
         access: 1,
         user: 1,
         is_unheard: false,
     });
-    record.files.push(file);
 }
 
 #[test]
@@ -690,37 +612,10 @@ fn an_overlay_has_files_of_a_server_below() {
         }),
         (
             "files of an overlay: no such file of a mount of NFS",
-            |record| {
-                let files = &mut record.overlay_files.last_mut().unwrap().files;
-                files[1].lower[0].inode = 5;
-            },
+            |record| layers::files(record)[1].lower[0].inode = 5,
         ),
-        ("overlay: changes that go to a server", |record| {
-            let own = record.overlays.last_mut().unwrap();
-            (own.has_upper, own.work_base) = (true, Some(ROOT));
-            let layer = own.layers[0].clone();
-            own.layers.push(layer);
-        }),
-        (
-            "overlay: an overlay on one with a layer of a server",
-            |record| {
-                let next = record.next_numbers.as_mut().unwrap();
-                next.mount += 1;
-                let mount = Mount {
-                    number: LAYER + 2,
-                    id: next.mount - 1,
-                    is_internal: true,
-                    ..record.mounts.last().unwrap().clone()
-                };
-                let mut kind = record.kernel_filesystems.last().unwrap().clone();
-                kind.number = OVERLAY + 1;
-                record.kernel_filesystems.push(kind);
-                let mut own = record.overlays.last().unwrap().clone();
-                (own.filesystem, own.layers[0].mount) = (OVERLAY + 1, mount.number);
-                record.mounts.push(mount);
-                record.overlays.push(own);
-            },
-        ),
+        (layers::TAKES_CHANGES, layers::take_changes),
+        (layers::IS_DEEP, layers::add_another),
         // An overlay does not tell its layers of locks.
         ("locks of NFS: locks on another file", |record| {
             let file = record.files.last().unwrap().number;
