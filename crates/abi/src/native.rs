@@ -9,6 +9,8 @@
 
 pub mod translation;
 
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
 use crate::Pod;
 
 /// What the calls and the structures here are. A kernel has one revision of
@@ -79,6 +81,9 @@ pub const INDEX: u32 = (1 << 20) - 1;
 /// For [`ATTACH`]: say [`READY`] when the descriptor is, which can be of
 /// anything that `poll` takes, and move nothing.
 pub const WATCH: u32 = 1;
+/// For [`ATTACH`]: serve the datagrams of a UDP socket, which come as
+/// [`RUN`]s. A kernel without this fails with `EINVAL`.
+pub const DATAGRAMS: u32 = 2;
 
 /// The most ops of one turn, which fails with `EINVAL` if there are more.
 /// What they have to say waits until the program has room for it, and turns
@@ -91,6 +96,13 @@ pub const FEWEST_EVENTS: u64 = 32;
 
 /// The most bytes of its own that a program sends in one op.
 pub const MOST_DATA: u32 = 1 << 20;
+
+/// The most datagrams of one run.
+pub const MOST_RUN: u32 = 512;
+
+/// The longest run, or datagram, that a queue lends: a block without the
+/// [`Label`]. A longer datagram is not told of other than as [`LOST`].
+pub const LONGEST_RUN: usize = BLOCK - size_of::<Label>();
 
 /// One thing to do at the start of a turn.
 #[derive(Clone, Copy, Debug, Default)]
@@ -113,7 +125,8 @@ pub struct Op {
 
 /// Sends `data` and then `lent`. A connection takes all of it. If it has more
 /// than it should then, [`BEHIND`] says so, and one that the program goes on
-/// to send a lot more to refuses.
+/// to send a lot more to refuses. To a socket of datagrams the two are one
+/// datagram, or a run with [`LABELED`].
 pub const SEND: u32 = 1;
 /// The program is done with `lent`, which may be any byte of what an event
 /// lent.
@@ -131,6 +144,10 @@ pub const CLOSE: u32 = 4;
 pub const WAKE: u32 = 5;
 /// With [`SEND`]: the program is done with `lent` as well.
 pub const GIVES: u32 = 1 << 8;
+/// With [`SEND`] to a socket of datagrams: `data` begins with a [`Label`], and
+/// what is behind that and in `lent` is one run. The socket sends all of it or
+/// refuses it before any of it went out.
+pub const LABELED: u32 = 1 << 9;
 
 /// What happened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,10 +177,32 @@ pub const ROOM: u32 = 5;
 pub const ACCEPTED: u32 = 6;
 /// A descriptor is ready for what `value` says, in the bits of `poll`.
 pub const READY: u32 = 7;
-/// The op at index `at` was not carried out, with the error `value`.
+/// The op at index `at` was not carried out, with the error `value`. If that is
+/// `EMSGSIZE` for a datagram, `len` is the longest IP packet that the path
+/// takes.
 pub const REFUSED: u32 = 8;
 /// Somebody wants the program to look around.
 pub const WOKEN: u32 = 9;
+/// A run of `value` datagrams arrived. A [`Label`] is lent, and the `len` bytes
+/// of the datagrams right behind it.
+pub const RUN: u32 = 10;
+/// `value` datagrams were dropped since the last run, as the socket was full
+/// or they were longer than [`LONGEST_RUN`]. This comes before the next run.
+pub const LOST: u32 = 11;
+/// What a connected socket of datagrams sent did not get there, says the error
+/// `value`. That comes after everything that had arrived before. The handle
+/// goes on. With `EMSGSIZE`, `at` is the longest IP packet that the path takes.
+pub const TROUBLE: u32 = 12;
+
+impl Event {
+    /// The [`Op::credit`] that gives back what this lends.
+    pub const fn credit(&self) -> u32 {
+        match self.kind {
+            RUN => self.len + size_of::<Label>() as u32,
+            _ => self.len,
+        }
+    }
+}
 
 /// The two ends of a connection. An IPv4 address is in the first four bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +219,92 @@ pub struct Names {
     pub local_scope: u32,
 }
 
+impl Names {
+    /// Those of `peer` and `local`, which are both of IPv4 or both of IPv6.
+    pub fn new(peer: SocketAddr, local: SocketAddr) -> Names {
+        let bytes = |address: SocketAddr| match address {
+            SocketAddr::V4(address) => {
+                let mut bytes = [0; 16];
+                bytes[..4].copy_from_slice(&address.ip().octets());
+                (bytes, 0)
+            }
+            SocketAddr::V6(address) => (address.ip().octets(), address.scope_id()),
+        };
+        let ((peer_bytes, peer_scope), (local_bytes, local_scope)) = (bytes(peer), bytes(local));
+        Names {
+            peer: peer_bytes,
+            local: local_bytes,
+            peer_port: peer.port(),
+            local_port: local.port(),
+            version: if peer.is_ipv4() { 4 } else { 6 },
+            reserved: 0,
+            peer_scope,
+            local_scope,
+        }
+    }
+
+    /// The peer and the own address, unless there are none.
+    pub fn ends(&self) -> Option<(SocketAddr, SocketAddr)> {
+        let address = |bytes: [u8; 16], port, scope| match self.version {
+            4 => {
+                let [a, b, c, d, ..] = bytes;
+                let ip = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+                Some(SocketAddr::new(ip, port))
+            }
+            6 => {
+                let ip = Ipv6Addr::from(bytes);
+                Some(SocketAddrV6::new(ip, port, 0, scope).into())
+            }
+            _ => None,
+        };
+        Some((
+            address(self.peer, self.peer_port, self.peer_scope)?,
+            address(self.local, self.local_port, self.local_scope)?,
+        ))
+    }
+}
+
+/// What the datagrams of a run have in common: datagrams that follow each other
+/// between the same two ends, all `each` bytes long but for the last, which
+/// may be shorter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Label {
+    /// Where they came from, or go to, and the address here. A version of 0
+    /// says neither, which a connected socket takes. That one always sends to
+    /// its peer. With a `local` of zeros the kernel picks an address, and its
+    /// port is always that of the socket.
+    pub names: Names,
+    /// How long each datagram is; 0 if there is one only.
+    pub each: u32,
+    /// The bits of ECN in their IP headers, 0 to 3.
+    pub ecn: u8,
+    pub reserved: [u8; 11],
+}
+
+impl Label {
+    /// That of what goes to `peer`, one datagram from whatever address the
+    /// kernel picks.
+    pub fn to(peer: SocketAddr) -> Label {
+        let any = match peer {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        Label {
+            names: Names::new(peer, SocketAddr::new(any, 0)),
+            ..Label::default()
+        }
+    }
+
+    /// That of one datagram back to where this one came from.
+    pub fn answer(&self) -> Label {
+        Label {
+            names: self.names,
+            ..Label::default()
+        }
+    }
+}
+
 // SAFETY: integers without padding.
 unsafe impl Pod for Place {}
 // SAFETY: as above.
@@ -188,6 +313,9 @@ unsafe impl Pod for Op {}
 unsafe impl Pod for Event {}
 // SAFETY: as above.
 unsafe impl Pod for Names {}
+// SAFETY: as above.
+unsafe impl Pod for Label {}
 
 const _: () = assert!(size_of::<Op>() == 40 && size_of::<Event>() == 24);
 const _: () = assert!(size_of::<Names>() == 48 && size_of::<Note>() == 24);
+const _: () = assert!(size_of::<Label>() == 64);
