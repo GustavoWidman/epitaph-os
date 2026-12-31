@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 asked.workspace = true
+
+[dev-dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
