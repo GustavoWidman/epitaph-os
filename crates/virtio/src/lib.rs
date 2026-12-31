@@ -23,6 +23,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec;
+use core::fmt;
 use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicU16, AtomicU32, Ordering};
 
@@ -119,6 +120,32 @@ impl Layout {
 struct UsedElement {
     id: AtomicU32,
     len: AtomicU32,
+}
+
+/// How far the driver and the device are with a queue. Shown, it tells who has
+/// the next step: `used` ahead of `taken` is the driver's, and `available`
+/// ahead of `used` the device's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indices {
+    /// How many chains the device was given.
+    pub available: u16,
+    /// The one of which it asked to be told, with the event index. It has seen
+    /// those before.
+    pub event: Option<u16>,
+    /// How many it says it has finished.
+    pub used: u16,
+    /// How many of these the driver took.
+    pub taken: u16,
+}
+
+impl fmt::Display for Indices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "available {}", self.available)?;
+        if let Some(event) = self.event {
+            write!(f, ", event {event}")?;
+        }
+        write!(f, ", used {}, taken {}", self.used, self.taken)
+    }
 }
 
 /// The driver's half of one split virtqueue.
@@ -289,6 +316,17 @@ impl SplitQueue {
         let offset = 4 + 8 * usize::from(index % self.size);
         // SAFETY: the element lies inside the area, four-byte aligned.
         unsafe { &*self.used.as_ptr().add(offset).cast::<UsedElement>() }
+    }
+
+    /// How far the driver and the device are, as the shared memory has it.
+    pub fn indices(&self) -> Indices {
+        let event = self.used_u16(4 + 8 * usize::from(self.size));
+        Indices {
+            available: self.available_field(1).load(Ordering::Relaxed),
+            event: self.event_index.then(|| event.load(Ordering::Relaxed)),
+            used: self.used_u16(2).load(Ordering::Relaxed),
+            taken: self.last_used,
+        }
     }
 
     /// Makes what was added visible to the device, for it to find if it looks.

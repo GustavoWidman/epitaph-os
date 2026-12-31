@@ -306,6 +306,31 @@ fn the_event_index_suppresses_notifications() {
 }
 
 #[test]
+fn the_indices_say_who_is_next() {
+    for event_index in [false, true] {
+        let (mut device, mut queue) = Device::new(4, event_index);
+        let shown = |queue: &SplitQueue| queue.indices().to_string();
+        let event = |event: u16| match event_index {
+            true => format!(", event {event}"),
+            false => String::new(),
+        };
+        let data = [0u8; 1];
+        for _ in 0..2 {
+            queue.add(&[read(&data)]).unwrap();
+        }
+        let wanted = format!("available 0{}, used 0, taken 0", event(0));
+        assert_eq!(shown(&queue), wanted, "the device sees none yet");
+        queue.publish();
+        let wanted = format!("available 2{}, used 0, taken 0", event(0));
+        assert_eq!(shown(&queue), wanted, "the device is next");
+        device.serve();
+        queue.pop_used().unwrap();
+        let wanted = format!("available 2{}, used 2, taken 1", event(2));
+        assert_eq!(shown(&queue), wanted, "the driver is next");
+    }
+}
+
+#[test]
 fn without_the_event_index_the_flag_suppresses_notifications() {
     let (device, mut queue) = Device::new(4, false);
     let data = [0u8; 1];
