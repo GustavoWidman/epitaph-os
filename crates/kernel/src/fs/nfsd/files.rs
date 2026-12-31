@@ -123,6 +123,7 @@ pub struct Files<'a> {
     pub server: &'a Server,
     connection: &'a Connection,
     caller: Option<Caller>,
+    patience: Patience,
     asker: Outcome<Option<Asker>>,
     /// The last one that was needed. Most requests stay in one export.
     identity: RefCell<Option<Identity>>,
@@ -143,6 +144,7 @@ impl Files<'_> {
             server,
             connection,
             caller,
+            patience: patience.clone(),
             asker: domain.map(|domain| {
                 domain.map(|domain| Asker {
                     place,
@@ -444,7 +446,7 @@ impl Home for Files<'_> {
     }
 
     fn update_list(&self) {
-        self.server.update_list();
+        self.server.wait_for_list(&self.patience);
     }
 }
 
@@ -768,8 +770,8 @@ impl Host for Files<'_> {
         Ok(found.map(|found| self.server.held(&found)))
     }
 
-    fn remember(&self, _name: &[u8]) -> Outcome<()> {
-        Ok(())
+    fn remember(&self, name: &[u8]) -> Outcome<()> {
+        self.server.list.remember(name, &self.patience)
     }
 
     fn takes(&self, file: &File, flavor: u32) -> bool {

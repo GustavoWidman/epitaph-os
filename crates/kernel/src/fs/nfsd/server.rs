@@ -3,13 +3,14 @@
 //!
 //! The workers take turns at the connections. Whoever finds a request leaves
 //! the connection to the next one before it carries that out, so that the
-//! requests of a client are carried out side by side. One more thread, the
-//! keeper, accepts connections and ends those that are of no use.
+//! requests of a client are carried out side by side. Two more threads are the
+//! keeper, which accepts connections and ends those that are of no use, and the
+//! clerk, which has the list of clients follow what becomes of them.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -25,7 +26,7 @@ use nfsd::{
     call::{self, Call},
     connections::{Admission, ConnectionId, Connections},
     limits::Limits,
-    serve::{let_go, serve, write_list, Home, List, Served},
+    serve::{let_go, serve, write_list, Home, Served},
     state::{Gone, Held, Peer, Random, State},
 };
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
@@ -33,6 +34,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead, Result, WatchPlace};
 use super::{
     connection::{prepare, Arrived, Connection, Row},
     files::Files,
+    list::ClientList,
     losses::Losses,
     patience::{Patience, Seats},
     traffic::{Bell, Load, Traffic},
@@ -40,9 +42,12 @@ use super::{
 };
 use crate::{
     inet::tcp::TcpSocket,
+    kprintln,
     locks::clients::{self, Found, Remote},
+    log,
     namespace::NetNs,
-    random, sched,
+    random,
+    sched::{self, WaitQueue},
     sync::Mutex,
     time,
 };
@@ -54,7 +59,8 @@ pub const BACKLOG: usize = 64;
 const ROUND: Duration = Duration::from_secs(10);
 /// How often it looks whether those that wait for less traffic can go on.
 const PAUSE: Duration = Duration::from_millis(20);
-/// How long a request waits for the program that knows the exports.
+/// How long a request waits for the programs that know the exports and the
+/// clients.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 /// A socket that the server accepts connections from.
@@ -76,17 +82,8 @@ impl Home for Server {
     }
 
     fn update_list(&self) {
-        write_list(self, &Nobody);
+        self.clerk.ring();
     }
-}
-
-/// Keeps no list, as nobody has anything back.
-struct Nobody;
-
-impl List for Nobody {
-    fn forget(&self, _: &[u8]) {}
-
-    fn end_grace(&self) {}
 }
 
 impl Drop for Listener {
@@ -117,11 +114,17 @@ pub struct Server {
     pub traffic: Arc<Traffic>,
     listeners: Mutex<Vec<Arc<Listener>>>,
     keeper: Arc<Bell>,
+    clerk: Bell,
+    /// How often the clerk was done, and those who wait for that.
+    rounds: AtomicU64,
+    listed: WaitQueue,
+    /// Those of before, for the next server.
+    pub list: Arc<ClientList>,
     seats: Arc<Seats>,
     /// How many workers there are, and how many there should be.
     running: AtomicUsize,
     wanted: AtomicUsize,
-    /// How many threads there are, with the keeper.
+    /// How many threads there are, with the keeper and the clerk.
     threads: AtomicUsize,
     is_over: AtomicBool,
 }
@@ -162,6 +165,10 @@ impl Server {
             traffic: Arc::new(Traffic::new(limits.traffic, keeper.clone())),
             listeners: Mutex::new(listeners),
             keeper,
+            clerk: Bell::default(),
+            rounds: AtomicU64::new(0),
+            listed: WaitQueue::new(),
+            list: ClientList::new(),
             seats: Arc::default(),
             running: AtomicUsize::new(0),
             wanted: AtomicUsize::new(0),
@@ -213,21 +220,97 @@ impl Server {
         goes
     }
 
-    /// Starts its threads, `workers` besides the keeper. After an error it
-    /// ends.
+    /// Finds out who may have something back, and starts its threads, `workers`
+    /// besides the keeper and the clerk. After an error it ends.
     pub fn begin(self: &Arc<Self>, workers: usize) -> Result<()> {
+        // It is not over before this one is, whoever ends it.
+        self.threads.fetch_add(1, Ordering::AcqRel);
+        self.begin_grace();
+        let begun = self
+            .spawn(Self::keep)
+            .and_then(|()| self.spawn(Self::write_down))
+            .and_then(|()| self.resize(workers));
+        if begun.is_err() {
+            self.stop();
+        }
+        self.clone().leave();
+        begun
+    }
+
+    fn spawn(self: &Arc<Self>, work: fn(&Arc<Self>)) -> Result<()> {
         self.threads.fetch_add(1, Ordering::AcqRel);
         let own = self.clone();
-        let keeper = sched::spawn("nfsd", move || {
-            own.keep();
+        let thread = sched::spawn("nfsd", move || {
+            work(&own);
             own.leave();
         });
-        if keeper.is_err() {
-            self.stop();
-            self.clone().leave();
+        if thread.is_err() {
+            self.threads.fetch_sub(1, Ordering::AcqRel);
             return Err(Errno::ENOMEM);
         }
-        self.resize(workers).inspect_err(|_| self.stop())
+        Ok(())
+    }
+
+    /// Clients may have back what they had before the last restart, if somebody
+    /// knows them.
+    fn begin_grace(&self) {
+        let names = match self.list.begin() {
+            Ok(names) => names,
+            Err(error) => {
+                log!(
+                    Warning,
+                    "nfsd: no list of clients ({error:?}): none has anything back after a restart"
+                );
+                return;
+            }
+        };
+        let count = names.len();
+        let begun = self.with_state(|state| state.begin_grace(now(), names));
+        match (begun, count) {
+            (Err(_), _) => log!(Warning, "nfsd: no memory for the names of {count} clients"),
+            (Ok(()), 1..) => kprintln!(
+                "nfsd: {count} clients may have back what they had, for {} s",
+                self.limits.grace / 1_000_000_000
+            ),
+            _ => {}
+        }
+        // Without any there is no reason to have the first one wait.
+        write_list(self, &*self.list);
+    }
+
+    /// What the clerk does.
+    fn write_down(self: &Arc<Self>) {
+        loop {
+            write_list(&**self, &*self.list);
+            self.rounds.fetch_add(1, Ordering::AcqRel);
+            self.listed.wake_all();
+            if self.is_over() {
+                return;
+            }
+            self.clerk.wait(time::now() + ROUND);
+        }
+    }
+
+    /// Has the clerk write what is new for the list, and waits for that if the
+    /// request may.
+    pub fn wait_for_list(&self, patience: &Patience) {
+        self.clerk.ring();
+        let Ok(_seat) = patience.sit() else {
+            return;
+        };
+        loop {
+            let rounds = self.rounds.load(Ordering::Acquire);
+            if self.with_state(|state| state.is_listed()) {
+                return;
+            }
+            let is_done = || (self.rounds.load(Ordering::Acquire) != rounds).then_some(());
+            let done = self
+                .listed
+                .wait_until_deadline(Some(patience.until), is_done);
+            if done.is_none() {
+                return;
+            }
+        }
     }
 
     /// Has it have as many workers.
@@ -263,6 +346,7 @@ impl Server {
         self.is_over.store(true, Ordering::Release);
         self.row.workers.wake_all();
         self.keeper.ring();
+        self.clerk.ring();
     }
 
     pub fn is_over(&self) -> bool {
@@ -279,6 +363,7 @@ impl Server {
         while self.row.pop().is_some() {}
         // Files and ports are free before anybody hears that it is over.
         self.drop_all();
+        self.list.end();
         drop(core::mem::take(&mut *self.listeners.lock()));
         self.nfsd.ended();
     }
