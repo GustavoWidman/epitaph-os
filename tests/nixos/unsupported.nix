@@ -53,6 +53,11 @@ let
       { swapDevices = [ { device = "/swap"; size = 256; randomEncryption.enable = true; } ]; }
       "encrypted swap file /swap"
     ];
+    swap-lvm = [
+      { swapDevices = [ { device = "/dev/mapper/vg-swap"; } ]; }
+      "wait for the swap on /dev/mapper/vg-swap"
+    ];
+    swap-lvm-nofail = [ { swapDevices = [ { device = "/dev/mapper/vg-swap"; options = [ "nofail" ]; } ]; } ];
     nfs-server = [ { services.nfs.server.enable = true; } "!no NFS server" ];
     kvm = [ { virtualisation.libvirtd.enable = true; security.polkit.enable = true; } "!no KVM" ];
     bond = [ { networking.bonds.bond0.interfaces = [ "eth0" ]; } "!networking.bonds" ];

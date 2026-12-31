@@ -226,6 +226,31 @@ rec {
     boot.loader.systemd-boot.configurationLimit = 1;
   };
 
+  # LUKS devices that NixOS's initrd opens. Epitaph starts without one of which
+  # it needs nothing.
+  volume = more: {
+    imports = [ installed more ];
+    boot.initrd.luks.devices.data.device = "/dev/sdb";
+  };
+  mapped = options: {
+    fileSystems."/data" = { inherit options; device = "/dev/mapper/data"; fsType = "ext4"; };
+  };
+  luks = map (more: (machine "luks" (volume more)).outPath) [
+    (mapped [ "nofail" ])
+    # Epitaph has no such filesystem and leaves it out.
+    ({ lib, ... }: {
+      fileSystems."/data" = { device = "/dev/disk/by-id/dm-name-data"; fsType = "xfs"; };
+      boot.epitaph.configuration.fileSystems."/data".enable = lib.mkForce false;
+    })
+    {
+      swapDevices = [ { device = "/dev/mapper/data"; } ];
+      boot.epitaph.configuration = { lib, ... }: { swapDevices = lib.mkForce [ ]; };
+    }
+  ];
+  luks-needed = machine "luks-needed" (volume (mapped [ "defaults" ]));
+  # Nothing says what is on it, which may be the root.
+  luks-unnamed = machine "luks-unnamed" (volume { });
+
   # Evaluates if the boot entry of a machine with zramSwap turns zram-generator off.
   zram = (machine "zram" {
     imports = [ installed ];

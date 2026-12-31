@@ -35,9 +35,11 @@ const BROKEN: &str = r#"derivation {
 "#;
 
 /// The generations that do not evaluate, with what the message has.
-const REFUSED: [(&str, &str); 2] = [
+const REFUSED: [(&str, &str); 4] = [
     ("unusable", "Epitaph's half is unusable"),
     ("limited", "configurationLimit"),
+    ("luks-needed", "cannot mount fileSystems.\"/data\""),
+    ("luks-unnamed", "cannot open the LUKS device data"),
 ];
 
 pub(crate) fn disk_path(target: Target) -> PathBuf {
@@ -119,7 +121,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
             refuses(&arguments, generation, reason)?;
         }
         names_the_unsupported(&arguments)?;
-        for claim in ["packages", "restarts", "zram"] {
+        for claim in ["packages", "restarts", "zram", "luks"] {
             evaluates(&arguments, claim)?;
         }
     }
