@@ -935,7 +935,7 @@ cargo build -p kernel --target x86_64-unknown-none --target-dir target/kcov --fe
 
 The pass puts a call of `__sanitizer_cov_trace_pc` on every edge of the kernel's code. That function is assembly in `crates/kernel/src/kcov.rs`, as the pass would have a Rust function call itself. It writes the address it returns to into the buffer of the running thread, which the scheduler names for the CPU at each switch. Interrupt handlers leave no trace, since they run on another stack than the thread's. With the feature but without the pass the file is there and every trace is empty.
 
-Epitaph has no `/proc/kallsyms`, from which syzkaller takes the range of the kernel's code. It lies between the symbols `__text_start` and `__text_end`.
+syzkaller takes the range of the kernel's code from `/proc/kallsyms`, where it lies between `_stext` and `_etext`.
 
 ## Memory
 
@@ -983,6 +983,8 @@ QEMU's devices know nothing of that clock. It leaves out nothing while a disk ha
 `user::core_pipe` compares the core pattern, the first register note and the thread marked `PF_DUMPCORE` with the IDs of the task that took the signal, once for the leader and once for another thread. `server::coredump` checks the thread ID recorded by systemd and looks for failures to identify it in the journal.
 
 `user::file_queries` checks descriptor queries and tmpfs attributes. `user::older_calls` makes calls that only `x86_64` has and that its C libraries made until a few years ago, `getdents`, `utime`, `utimes` and `futimesat`. `user::vsyscall` jumps into the page that such programs have for `gettimeofday`, `time` and `getcpu`, also with bad stacks and pointers and under filters and a tracer, and compares the registers that a handler sees. `console::vsyscall_none` and `console::vsyscall_emulate` boot with those options, run a program that asks there for the time, and look for the page in the maps and, for `emulate`, for the line in the log. `user::mount_options` checks option errors and mount expiry, and `user::root_mounts` unmounts the root of a private namespace.
+
+`user::kallsyms` reads `/proc/kallsyms` as root and as a user, with each value of the settings that say who sees addresses.
 
 `user::perf_counts` opens events of `perf_event_open` and checks what a read of them gives: the clocks, page faults, switches and moves of a thread, of what it forks and starts, of another process and of a whole CPU, one by one and as a group, and what an `execve` and the end of a thread do to them. `user::perf_attributes` checks what the call takes and refuses: sizes of the attributes, flags, types, the levels of `perf_event_paranoid`, and events on other people's processes. `user::perf_samples` reads the ring of events: clocks that are sampled at a frequency and by a period, the fields of the samples of page faults, what is lost, one ring for two events, the records of a child that runs a program, who is told by `poll` and by a signal, and that a program goes on that asks for more samples than a CPU can take.
 
