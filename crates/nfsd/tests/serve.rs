@@ -557,6 +557,48 @@ fn the_kinds_of_credentials_are_told() {
     });
 }
 
+/// Whoever has none finds out which one it takes, and gets no further.
+#[test]
+fn files_take_some_credentials() {
+    let files = tree();
+    let mut client = Client::new(&files, "client", 1);
+    client.peer.who = None;
+    let mut status = |put: &dyn Fn(&mut Compound)| client.status(put);
+    let handle = files.handle_of(ROOT);
+    assert_eq!(status(&|compound| compound.put_root()), Status::OK);
+    let attributes = |compound: &mut Compound| compound.attributes(Attributes::ALL);
+    assert_eq!(
+        status(&|compound| {
+            compound.put_root();
+            attributes(compound);
+        }),
+        Status::WRONGSEC
+    );
+    assert_eq!(
+        status(&|compound| {
+            compound.put(&handle);
+            compound.handle();
+        }),
+        Status::WRONGSEC
+    );
+    assert_eq!(
+        status(&|compound| {
+            compound.put(&handle);
+            compound.look_up(b"directory");
+            compound.handle();
+        }),
+        Status::WRONGSEC
+    );
+    let open = opening(b"owner", Claim::Name(b"link"));
+    assert_eq!(
+        status(&|compound| {
+            compound.put(&handle);
+            compound.open(&open);
+        }),
+        Status::WRONGSEC
+    );
+}
+
 /// What a request may look like as a whole.
 #[test]
 fn requests_have_an_order() {
