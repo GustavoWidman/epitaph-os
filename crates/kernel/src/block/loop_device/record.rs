@@ -6,7 +6,7 @@
 //! with those of the programs.
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::{ptr, sync::atomic::Ordering};
 
 use abi::{
     loop_device::{LoopInfo64, LO_FLAGS_READ_ONLY},
@@ -84,6 +84,16 @@ pub(crate) fn files() -> Result<Vec<Arc<OpenFile>>, Errno> {
         }
     }
     Ok(files)
+}
+
+/// Whether a disk is on the very description `open` of a device.
+pub(crate) fn is_on(open: &BlockFile) -> bool {
+    let disks = DISKS.lock();
+    disks.values().any(|entry| {
+        let driver = block(entry).disk.loop_device();
+        let backing = driver.map(|driver| driver.snapshot());
+        matches!(backing, Some(Ok(backing)) if matches!(&backing.on, On::Device(own) if ptr::eq(&**own, open)))
+    })
 }
 
 /// Adds the disks to `record`. `places` has room for the devices that some are

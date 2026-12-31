@@ -23,7 +23,7 @@ use vfs::{AccessMode, Dev, FdTable, FileOps, FileType, OpenFile, PollHead};
 use super::{confine::Domains, of, views::Views, wrong, Made, Numbered};
 use crate::{
     aio,
-    block::loop_device,
+    block::{self, loop_device, BlockFile},
     dev,
     epoll::Epoll,
     eventfd::EventFd,
@@ -675,6 +675,11 @@ fn at_place(
             let ops = ops.or_else(|| dev::opened_before(path.metadata().rdev));
             Some(ops.ok_or(wrong("no such device"))?)
         }
+        FileType::BlockDevice => {
+            let device = block::device(path.metadata().rdev).ok_or(wrong("no such disk"))?;
+            let open = BlockFile::open_for_program(device, flags.contains(OpenFlags::O_EXCL));
+            Some(Arc::new(open.map_err(|_| wrong(NOT_OPEN))?) as Arc<dyn FileOps>)
+        }
         _ => return Err(wrong(NOT_OPEN)),
     };
     let opener = opener(left, credentials)?;
@@ -683,7 +688,7 @@ fn at_place(
         None => among.served().view(number, |user| credentials.get(user))?,
         view => view,
     };
-    let file = OpenFile::go_on(path, ops, flags, opener, left);
+    let file = OpenFile::go_on(path, ops, flags & !OpenFlags::O_EXCL, opener, left);
     opened(file.map(|file| overlays::through(file, flags, view)))
 }
 

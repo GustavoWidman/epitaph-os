@@ -28,7 +28,8 @@ use vfs::{FdTable, MountNs, OpenFile, Path};
 use super::{leave::files, translator, Controls, Life, Mm, Pid, Process, Thread};
 use crate::{
     aio::{record::TOO_MANY, Contexts},
-    block, dev,
+    block::{self, BlockFile},
+    dev,
     epoll::Epoll,
     eventfd::EventFd,
     fs::{
@@ -755,6 +756,10 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
         let why = is_shown.then(|| fs::places::in_the_way(path)).flatten()?;
         return Some(format!("leads to {}, on {why}", name()));
     }
+    let disk = file.ops_as::<BlockFile>();
+    if let Some(why) = disk.and_then(|disk| disk.why_not_left()) {
+        return Some(format!("leads to {}, {why}", name()));
+    }
     let written = written::of(file);
     if let Some(written) = &written {
         let has_other_names = || {
@@ -772,6 +777,7 @@ fn why_no_file(file: &OpenFile, top: &Path, root: Option<&Path>) -> Option<Strin
             || file.is_ops::<TunFile>()
             || file.is_ops::<Queue>()
             || file.is_ops::<fuse::Device>()
+            || file.is_ops::<BlockFile>()
             || rdev.is_some_and(|rdev| dev::opened_before(rdev).is_some())
     };
     let path = match file.path() {

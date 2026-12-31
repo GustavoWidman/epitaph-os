@@ -14,7 +14,9 @@ use vfs::{
     ahead::SharedReads, Dev, DirectIo, FileOps, OpenFile, PollEvents, Told, Watcher, PAGE_SIZE,
 };
 
-use super::{Batch, BlockDevice, Bounce, Completion, Op, Submitted, PAGE_SECTORS, SECTOR_SIZE};
+use super::{
+    loop_device, Batch, BlockDevice, Bounce, Completion, Op, Submitted, PAGE_SECTORS, SECTOR_SIZE,
+};
 use crate::{process, sched, uaccess};
 
 const BLKPG: u32 = 0x1269;
@@ -60,9 +62,16 @@ pub struct Users {
     /// A claim on the disk excludes claims on any partition and vice versa.
     whole_claimed: bool,
     claims: BTreeSet<Dev>,
+    /// How many of the descriptions of each device programs have.
+    of_programs: BTreeMap<Dev, usize>,
 }
 
 impl Users {
+    /// Whether a program has `device` open.
+    pub(super) fn has_program(&self, device: &BlockDevice) -> bool {
+        self.of_programs.contains_key(&device.dev)
+    }
+
     /// Whether another exclusive claim would conflict.
     pub(super) fn claimed(&self, device: &BlockDevice) -> bool {
         self.claims.contains(&device.dev)
@@ -82,6 +91,8 @@ impl Users {
 pub struct BlockFile {
     pub device: Arc<BlockDevice>,
     pub(super) exclusive: bool,
+    /// It came from an `open`, and no part of the kernel made it for itself.
+    is_of_program: bool,
     /// The last of the disk's lost writes that `fsync` told of.
     told: Told,
     /// Where its reader is.
@@ -92,6 +103,15 @@ impl Drop for BlockFile {
     fn drop(&mut self) {
         let mut users = self.device.disk.users.lock();
         users.count -= 1;
+        if self.is_of_program {
+            let own = users.of_programs.get_mut(&self.device.dev);
+            if own.is_some_and(|count| {
+                *count -= 1;
+                *count == 0
+            }) {
+                users.of_programs.remove(&self.device.dev);
+            }
+        }
         if let Some(count) = users.partitions.get_mut(&self.device.dev) {
             *count -= 1;
             if *count == 0 {
@@ -153,9 +173,40 @@ impl BlockFile {
         Ok(Self {
             device,
             exclusive,
+            is_of_program: false,
             told,
             reads: SharedReads::default(),
         })
+    }
+
+    /// [`BlockFile::open`] for a program. The next kernel looks for the disk as
+    /// long as that has it open.
+    pub fn open_for_program(device: Arc<BlockDevice>, exclusive: bool) -> Result<Self, Errno> {
+        let mut open = Self::open(device, exclusive)?;
+        open.is_of_program = true;
+        let mut users = open.device.disk.users.lock();
+        *users.of_programs.entry(open.device.dev).or_default() += 1;
+        drop(users);
+        Ok(open)
+    }
+
+    /// Whether no other description may have the claim that this one has.
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive
+    }
+
+    /// Why the next kernel cannot open the device again for whoever has this, if
+    /// it cannot.
+    pub fn why_not_left(&self) -> Option<&'static str> {
+        let own = &self.device;
+        if !super::device(own.dev).is_some_and(|now| Arc::ptr_eq(&now, own)) {
+            return Some("a disk that is gone");
+        }
+        if self.exclusive && loop_device::record::is_on(self) {
+            return Some("a disk that a loop disk keeps others from as well");
+        }
+        let error = own.lost.unheard(&self.told);
+        error.map(|_| "a disk that lost data of which no `fsync` has told yet")
     }
 
     /// `EPERM` for a read-only device, `ETXTBSY` for a swap area.

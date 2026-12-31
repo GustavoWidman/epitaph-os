@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::iter;
 
-use abi::Errno;
+use abi::{Errno, OpenFlags};
 use cred::Cred;
 use handover::{
     parts::{
@@ -17,7 +17,7 @@ use vfs::{FdTable, OpenFile};
 
 use super::{confine::Domains, shared::Shared, views::Views, UserNamespaces};
 use crate::{
-    block::loop_device,
+    block::{loop_device, BlockFile},
     epoll::{
         record::{in_order, Watched},
         Epoll,
@@ -552,6 +552,10 @@ impl Numbers<'_> {
                     })
                 }
                 None => {
+                    let disk = file.ops_as::<BlockFile>();
+                    if let Some(why) = disk.and_then(|disk| disk.why_not_left()) {
+                        return Err(refused(&why));
+                    }
                     if let Some(reader) = file.ops_as::<Kmsg>() {
                         push(&mut record.log_readers, reader.recorded(number))?;
                     }
@@ -595,9 +599,16 @@ impl Numbers<'_> {
             return Err(refused(&"a file of a kind that has no place in a record"));
         };
         let number_of = |cred: &Arc<Cred>| self.credentials.number_of(cred);
+        let mut flags = file.flags();
+        if file
+            .ops_as::<BlockFile>()
+            .is_some_and(|disk| disk.is_exclusive())
+        {
+            flags |= OpenFlags::O_EXCL;
+        }
         Ok(parts::File {
             number,
-            flags: file.flags().encode(HOST_PERSONALITY),
+            flags: flags.encode(HOST_PERSONALITY),
             notice: sigio::record::recorded(file, number_of)?,
             to,
         })
