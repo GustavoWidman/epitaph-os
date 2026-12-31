@@ -165,13 +165,18 @@ pub fn expect_data(fd: c_int, want: &[u8], what: &str) {
 }
 
 /// Waits for `state` to give `want`: what one end does reaches the other a
-/// moment later.
+/// moment later. That it gave it once is enough, as it may change right after:
+/// a process that is about to wait can sleep for a lock on its way there.
 pub fn expect_soon<T: PartialEq + Debug>(state: impl Fn() -> T, want: T, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while state() != want && Instant::now() < deadline {
+    loop {
+        let is_last = Instant::now() >= deadline;
+        let found = state();
+        if found == want || is_last {
+            return expect(found, want, what);
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
-    expect(state(), want, what);
 }
 
 /// What `poll` finds `fd` ready for within `timeout` ms.
