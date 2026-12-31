@@ -480,6 +480,29 @@ impl KernelPages {
     }
 }
 
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+impl KernelPages {
+    /// What is at `offset` of page `index`, where a program may store anything
+    /// at any time.
+    pub(crate) fn read<T: abi::Pod>(&self, index: usize, offset: usize) -> T {
+        // SAFETY: `place_of` has checked it, and any bytes are a `T`.
+        unsafe { self.place_of::<T>(index, offset).read_volatile() }
+    }
+
+    pub(crate) fn write<T: abi::Pod>(&self, index: usize, offset: usize, value: T) {
+        // SAFETY: as above, and only programs have the page besides.
+        unsafe { self.place_of::<T>(index, offset).write_volatile(value) }
+    }
+
+    fn place_of<T>(&self, index: usize, offset: usize) -> *mut T {
+        let is_fine =
+            offset + size_of::<T>() <= PAGE_SIZE && offset.is_multiple_of(align_of::<T>());
+        assert!(is_fine, "not in the page");
+        let page = self.frames[index].to_virt().as_ptr::<u8>();
+        page.wrapping_add(offset).cast()
+    }
+}
+
 impl MemoryObject for KernelPages {
     fn serial(&self) -> u64 {
         self.serial.get()
