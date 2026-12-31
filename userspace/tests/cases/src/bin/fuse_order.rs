@@ -198,8 +198,13 @@ fn read_goes_on(op: Opcode, is_killed: bool) {
         0
     };
     let mut children = Vec::new();
+    // Never this process: a page that is not in memory waits for the hole, and
+    // so for the server, which is here.
     if op == Opcode::Fallocate {
-        store();
+        let storer = sys::spawn(store);
+        if !ends_soon(storer) {
+            children.push(storer);
+        }
     }
     // The page goes to the server before the direct write, and changes again
     // each time that it is on its way.
@@ -221,10 +226,12 @@ fn read_goes_on(op: Opcode, is_killed: bool) {
         must(call(Sys::kill, [changer as u64, 9]), "kill");
     }
     let is_gone = is_killed && ends_soon(changer);
+    // Whoever still waits may store after the read.
+    let is_stored = children.is_empty();
     let reader = sys::spawn(|| {
         let mut bytes = [0; 100];
         must(direct.read_exact_at(&mut bytes, 0), "a direct read");
-        i32::from(bytes[0] != b'M')
+        i32::from(is_stored && bytes[0] != b'M')
     });
     sleep(LATE);
     must(server.reply_after_all(&held), "the late answer");
