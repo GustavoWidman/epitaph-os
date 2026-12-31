@@ -1269,6 +1269,7 @@ dependencies = [
  "spcr",
  "spin",
  "swap",
+ "thermal",
  "tty",
  "uevent",
  "uring",

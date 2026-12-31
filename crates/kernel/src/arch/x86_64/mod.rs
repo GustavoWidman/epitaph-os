@@ -17,6 +17,7 @@ mod exception;
 pub(crate) mod firmware;
 mod fpu;
 mod gdt;
+pub mod heat;
 pub(crate) mod i8042;
 mod idt;
 pub mod kexec;

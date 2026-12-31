@@ -187,6 +187,8 @@ pub fn probe(left: &[PciFunction]) {
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::heat::start();
     block::known::name_all();
     crate::usb::start();
 }
