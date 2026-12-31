@@ -58,8 +58,8 @@ use crate::{
     trial::hardware::Pause,
     uaccess,
 };
-use load::Next;
 pub use load::Roots;
+use load::{Next, Takes};
 use memory::list_of;
 use programs::{refused, Holding, Programs};
 
@@ -211,11 +211,11 @@ pub fn start() -> Errno {
     let before = sched::current().stack_left();
     // What fails here changes nothing, and all goes on once `still` goes.
     let mut still = Still::default();
-    let left = next.leave_programs(|settings| {
+    let left = next.leave_programs(|takes| {
         touch_notes();
         rest::write_ahead()?;
         nfs::write_ahead()?;
-        find_programs(&mut still, settings)
+        find_programs(&mut still, takes)
     });
     let left = left.and_then(|programs| match &still.programs {
         #[cfg(feature = "handover")]
@@ -373,12 +373,13 @@ fn touch_notes() {
 
 /// What the next kernel gets to go on with. From then on no program runs and no
 /// file changes until `still` is dropped. `EBUSY` if there is something that
-/// the next kernel cannot take, which the log names. That one takes `settings`.
+/// the next kernel cannot take, which the log names. That one has said what it
+/// `takes`.
 ///
 /// Never inlined, as writing the record needs the room on the stack that this
 /// has taken.
 #[inline(never)]
-fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
+fn find_programs(still: &mut Still, takes: &Takes) -> Result<Holding, Errno> {
     // Tests of the way alone, with whatever runs.
     #[cfg(feature = "handover")]
     if let Some("nothing" | "damaged") = cmdline::value("epitaph.handover") {
@@ -409,7 +410,7 @@ fn find_programs(still: &mut Still, settings: &[u8]) -> Result<Holding, Errno> {
     let rested = freeze.lasts().as_micros();
     // This holds what programs have open, and one that ran and closed something
     // would find it open still.
-    let changed = look_around(settings, &mut still.in_the_way)?;
+    let changed = look_around(takes, &mut still.in_the_way)?;
     let looked = freeze.lasts().as_micros();
     steps::end("nothing in the way");
     log!(
@@ -598,11 +599,11 @@ fn quiet_network() -> Result<Quiet, Errno> {
 }
 
 /// The settings that somebody changed. Fails with `EBUSY` if something stands
-/// `in_the_way` of the next kernel, which takes `settings`.
-fn look_around(settings: &[u8], in_the_way: &mut String) -> Result<Vec<Setting>, Errno> {
-    *in_the_way = process::survey::report()?;
+/// `in_the_way` of the next kernel, which has said what it `takes`.
+fn look_around(takes: &Takes, in_the_way: &mut String) -> Result<Vec<Setting>, Errno> {
+    *in_the_way = process::survey::report()? + &zram::record::in_the_way(&takes.sections)?;
     let changed = settings::changed(&Net::INITIAL)?;
-    let is_unknown = |setting: &&Setting| !has_setting(settings, &setting.path.0);
+    let is_unknown = |setting: &&Setting| !has_setting(&takes.settings, &setting.path.0);
     let mut look = |changed: &[Setting]| {
         for setting in changed.iter().filter(is_unknown) {
             let path = setting.path.0.escape_ascii();

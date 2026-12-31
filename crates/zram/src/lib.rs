@@ -25,7 +25,8 @@ mod tests;
 pub use left::{Left, List, Misplaced, ENTRIES};
 pub use objects::{LONGEST, SIZES};
 pub use shard::{Got, Shard, Short, Spare, Stored, What};
-pub use stream::{Packed, Stream, NAME};
+pub use stream::{Algorithm, Packed, Stream};
+pub use zstd::Zstd;
 
 /// The bytes of a page, which is what a disk takes and gives at the least.
 pub const PAGE: usize = 4096;

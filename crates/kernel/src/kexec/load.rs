@@ -28,6 +28,7 @@ use crate::{
         kexec::{self as leave, Entry},
         CurrentArch, Paging,
     },
+    block::zram,
     fatal, log,
     mm::{self, frame, PhysAddr},
     native, percpu, process, random,
@@ -145,7 +146,19 @@ pub fn check_programs(kernel: &KernelImage<'_>) -> Result<(), Errno> {
             "Epitaph cannot keep programs under the next kernel: {why}"
         );
         Errno::EOPNOTSUPP
-    })
+    })?;
+    let note = kernel.note(NOTE_HANDOVER).unwrap_or_default();
+    let in_the_way = zram::record::in_the_way(note)?;
+    for line in in_the_way.lines() {
+        log!(
+            Error,
+            "Epitaph cannot keep programs under the next kernel: {line}"
+        );
+    }
+    match in_the_way.is_empty() {
+        true => Ok(()),
+        false => Err(Errno::EOPNOTSUPP),
+    }
 }
 
 /// Where the memory for the next kernel comes from. Without a place for the
@@ -200,14 +213,20 @@ const OWN_MEMORY: u64 = 32 << 20;
 /// The same for each CPU.
 const FOR_CPU: u64 = 1 << 20;
 
+/// What the file of a kernel says of what it takes, each as in its note.
+pub struct Takes {
+    pub settings: Vec<u8>,
+    /// Of the record of programs.
+    pub sections: Vec<u8>,
+}
+
 /// A kernel in memory, ready to run.
 pub struct Next {
     entry: Entry,
     /// The page that leads to the programs that go on under it, if any do.
     handover: Option<Memory>,
     room: Room,
-    /// What its file says of the settings that it takes.
-    settings: Vec<u8>,
+    takes: Takes,
     watchdog: hardware::Next,
     /// What it consists of.
     _image: Memory,
@@ -344,7 +363,10 @@ impl Next {
             entry,
             handover,
             room,
-            settings: kernel.note(NOTE_SETTINGS).unwrap_or_default().to_vec(),
+            takes: Takes {
+                settings: kernel.note(NOTE_SETTINGS).unwrap_or_default().to_vec(),
+                sections: kernel.note(NOTE_HANDOVER).unwrap_or_default().to_vec(),
+            },
             watchdog: hardware::Next {
                 knows: kernel.note(NOTE_HANDOVER).is_some_and(takes_watchdog),
                 asks: trial::is_limited(&command_line),
@@ -357,16 +379,15 @@ impl Next {
     }
 
     /// Has the programs go on under it, if it was loaded for that. `find` gets
-    /// what its file says of the settings that it takes. What this returns has
-    /// to stay until [`Next::enter`].
+    /// what its file says of what it takes. What this returns has to stay until [`Next::enter`].
     pub fn leave_programs(
         &mut self,
-        find: impl FnOnce(&[u8]) -> Result<Holding, Errno>,
+        find: impl FnOnce(&Takes) -> Result<Holding, Errno>,
     ) -> Result<Option<Programs>, Errno> {
         let Some(page) = &mut self.handover else {
             return Ok(None);
         };
-        Programs::leave(find(&self.settings)?, page, &self.room).map(Some)
+        Programs::leave(find(&self.takes)?, page, &self.room).map(Some)
     }
 
     pub fn watchdog(&self) -> hardware::Next {

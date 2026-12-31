@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::Errno;
 use spin::Once;
 use vfs::Dev;
+use zram::Algorithm;
 
 use self::store::Store;
 pub use self::store::{Frame, Stock};
@@ -52,8 +53,9 @@ pub struct Zram {
     pub(super) media: Media,
     /// Weak, as the entry holds the disk itself.
     entry: Once<Weak<Device>>,
-    /// Held by whoever gives the disk a size or takes that away.
-    setup: Mutex<()>,
+    /// How the disk makes pages smaller once it has a size. Held by whoever gives
+    /// it one or takes that away.
+    setup: Mutex<Algorithm>,
     store: IrqSpinLock<Option<Arc<Store>>>,
     /// The most bytes that what is written may take, or 0 for as many as there
     /// are.
@@ -115,7 +117,7 @@ fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32, media: Media) -> Arc
     let driver = Arc::new(Zram {
         media,
         entry: Once::new(),
-        setup: Mutex::new(()),
+        setup: Mutex::new(Algorithm::default()),
         store: IrqSpinLock::new(None),
         limit: AtomicU64::new(0),
     });
@@ -220,12 +222,12 @@ impl Zram {
         if bytes == 0 {
             return Err(Errno::EINVAL);
         }
-        let _setup = self.setup.lock();
+        let algorithm = self.setup.lock();
         if self.is_set_up() {
             return Err(Errno::EBUSY);
         }
         let pages = bytes.div_ceil(PAGE_SIZE as u64);
-        let store = Arc::new(Store::new(pages)?);
+        let store = Arc::new(Store::new(pages, *algorithm)?);
         *self.store.lock() = Some(store);
         self.media
             .set(pages * PAGE_SECTORS, PAGE_SIZE as u32, false);
@@ -237,10 +239,11 @@ impl Zram {
         self.store.lock().is_some()
     }
 
-    /// Takes the size, the limit and all that is on the disk away. Nobody has it
-    /// open, nor opens it meanwhile. What this returns takes a while to drop.
+    /// Takes the size, the limit, the algorithm and all that is on the disk away.
+    /// Nobody has it open, nor opens it meanwhile. What this returns takes a while to drop.
     fn empty(&self) -> Option<Arc<Store>> {
-        let _setup = self.setup.lock();
+        let mut algorithm = self.setup.lock();
+        *algorithm = Algorithm::default();
         self.media.set(0, PAGE_SIZE as u32, false);
         self.limit.store(0, Ordering::Relaxed);
         self.store.lock().take()
@@ -270,22 +273,37 @@ impl Zram {
     /// `comp_algorithm`: the ways to make a page smaller, with the disk's own in
     /// brackets.
     pub fn algorithms(&self) -> String {
-        format!("[{}] \n", zram::NAME)
+        let own = *self.setup.lock();
+        let mut names = String::new();
+        for algorithm in Algorithm::ALL {
+            let name = algorithm.name();
+            names += &match algorithm == own {
+                true => format!("[{name}] "),
+                false => format!("{name} "),
+            };
+        }
+        names + "\n"
     }
 
+    /// Fails with `ENOMEM` if there is no memory for what each CPU needs for it, so
+    /// that nobody lacks that who writes.
     pub fn set_algorithm(&self, name: &str) -> Result<(), Errno> {
         /// The length of a name that no way has, for Linux.
         const TOO_LONG: usize = 128;
         if name.len() >= TOO_LONG {
             return Err(Errno::E2BIG);
         }
-        if name.strip_suffix('\n').unwrap_or(name) != zram::NAME {
-            return Err(Errno::EINVAL);
+        let name = name.strip_suffix('\n').unwrap_or(name);
+        let chosen = Algorithm::from_name(name.as_bytes()).ok_or(Errno::EINVAL)?;
+        let mut algorithm = self.setup.lock();
+        if self.is_set_up() {
+            return Err(Errno::EBUSY);
         }
-        match self.is_set_up() {
-            true => Err(Errno::EBUSY),
-            false => Ok(()),
+        if chosen != Algorithm::default() {
+            store::make_ready(chosen)?;
         }
+        *algorithm = chosen;
+        Ok(())
     }
 
     /// `mem_used_max`: has the most that was in use be what is in use.
