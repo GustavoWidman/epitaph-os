@@ -43,6 +43,7 @@ members = [
   "crates/lock",
   "crates/mapper",
   "crates/microcode",
+  "crates/thermal",
   "crates/net",
   "crates/nfs",
   "crates/nfsd",

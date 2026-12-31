@@ -28,6 +28,7 @@ Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`,
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── errata/        # which cpus leak or misbehave, by linux's lists
 │   ├── microcode/     # which update of its microcode a cpu takes, and whether it may
+│   ├── thermal/       # what the registers of a cpu say of its temperature
 │   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── sched/         # which thread runs next, and who may ask to be it
