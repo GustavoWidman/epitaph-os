@@ -120,13 +120,18 @@ fn names(found: &str) -> Vec<String> {
         .0
         .iter()
         .map(|[function, place]| {
-            let function = without_generics(&format!("{:#}", demangle(function)));
+            let function = function_name(function);
             match source_line(place) {
                 Some(place) => format!("{function} at {place}"),
                 None => function,
             }
         })
         .collect()
+}
+
+/// The name of a function for a reader, of its `symbol`.
+pub(crate) fn function_name(symbol: &str) -> String {
+    without_generics(&format!("{:#}", demangle(symbol)))
 }
 
 /// `name` without the generic arguments of its functions and types, which can

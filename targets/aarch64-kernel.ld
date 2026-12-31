@@ -7,6 +7,7 @@ PHDRS
   text PT_LOAD FLAGS(5);
   rodata PT_LOAD FLAGS(4);
   data PT_LOAD FLAGS(6);
+  names PT_LOAD FLAGS(4);
   note PT_NOTE FLAGS(4);
 }
 
@@ -55,6 +56,13 @@ SECTIONS
     *(.bss .bss.*)
     *(COMMON)
   } :data
+
+  /* What /proc/kallsyms gives. The names are known once the kernel is linked,
+   * so xtask puts them here, behind all else. This says that there are none. */
+  .names : ALIGN(4K) {
+    __names_start = .;
+    LONG(0)
+  } :names
 
   /DISCARD/ : {
     *(.eh_frame .eh_frame_hdr .note .note.*)
