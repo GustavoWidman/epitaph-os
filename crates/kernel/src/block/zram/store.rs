@@ -1,22 +1,31 @@
 //! What a disk in memory has.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::Errno;
+use handover::parts::{FrameList, MemoryFrames, MemoryStore, StorePart};
 use spin::Once;
 use vfs::Page;
-use zram::{Broken, Packed, Shard, Short, Spare, Stored, Stream, What};
+use zram::{Broken, Left, List, Misplaced, Packed, Shard, Short, Spare, Stored, Stream, What};
 
 use super::super::{Op, Request, Segment, PAGE_SECTORS};
 use crate::{
-    mm::{contents, kept_page, PAGE_SIZE},
+    kexec::memory::{bytes_of, list_of, push},
+    mm::{contents, kept_page, page_of, PhysAddr, PAGE_SIZE},
     percpu, sched,
     sync::{IrqSpinLock, Mutex, MutexGuard},
 };
 
 /// A frame of the store, whose bytes nobody else has.
 pub struct Frame(Page);
+
+impl Frame {
+    /// As the allocator counts, which has no more than fit.
+    fn number(&self) -> u32 {
+        PhysAddr::from_direct(self.0.as_ptr() as u64).pfn() as u32
+    }
+}
 
 impl zram::Frame for Frame {
     fn read(&self, at: usize, out: &mut [u8]) {
@@ -79,6 +88,8 @@ pub struct Store {
     failed_reads: AtomicU64,
     failed_writes: AtomicU64,
     erased: AtomicU64,
+    /// The next kernel goes on with what is there, so nothing changes.
+    is_held: AtomicBool,
 }
 
 /// The pages for which a store has one more part, and the most parts. Each has
@@ -99,6 +110,14 @@ fn make_streams() -> Result<(), Errno> {
     let streams = streams.map_err(|_| Errno::ENOMEM)?;
     STREAMS.call_once(|| streams);
     Ok(())
+}
+
+/// Empty `parts` for `pages` pages, and all that a store needs besides.
+fn shards(pages: u64, parts: u64) -> Result<Vec<Shard<Frame>>, Errno> {
+    make_streams()?;
+    let each = u32::try_from(pages.div_ceil(parts)).map_err(|_| Errno::ENOMEM)?;
+    let parts: Option<Vec<_>> = (0..parts).map(|_| Shard::new(each).ok()).collect();
+    parts.ok_or(Errno::ENOMEM)
 }
 
 /// The stream of this CPU. Its last user is done with it, as nobody waits for
@@ -143,20 +162,177 @@ impl<'a> Memory<'a> {
 impl Store {
     /// One for `pages` pages.
     pub fn new(pages: u64) -> Result<Self, Errno> {
-        make_streams()?;
         let parts = (pages / PER_PART + 1).min(MOST_PARTS).next_power_of_two();
-        let each = pages.div_ceil(parts);
-        let each = u32::try_from(each).map_err(|_| Errno::ENOMEM)?;
-        let part = |_| Some(IrqSpinLock::new(Shard::new(each).ok()?));
-        let parts: Option<Vec<_>> = (0..parts).map(part).collect();
-        Ok(Self {
-            parts: parts.ok_or(Errno::ENOMEM)?,
+        Ok(Self::with_parts(shards(pages, parts)?))
+    }
+
+    fn with_parts(shards: Vec<Shard<Frame>>) -> Self {
+        Self {
+            parts: shards.into_iter().map(IrqSpinLock::new).collect(),
             frames: AtomicU64::new(0),
             most: AtomicU64::new(0),
             failed_reads: AtomicU64::new(0),
             failed_writes: AtomicU64::new(0),
             erased: AtomicU64::new(0),
+            is_held: AtomicBool::new(false),
+        }
+    }
+
+    /// Has nothing change until this is called again. A change that began is
+    /// over then.
+    pub(super) fn hold(&self, is_held: bool) {
+        self.is_held.store(is_held, Ordering::Release);
+        for part in &self.parts {
+            drop(part.lock());
+        }
+    }
+
+    /// What the next kernel reads of the store, which has `pages` pages and is
+    /// held. Its frames go to `frames` as those of the disk `device`.
+    pub(super) fn leave(
+        &self,
+        pages: u64,
+        device: u64,
+        frames: &mut Vec<MemoryFrames>,
+    ) -> Result<MemoryStore, Errno> {
+        let mut parts = list_of(self.parts.len())?;
+        for (part, number) in self.parts.iter().zip(0..) {
+            let left = part.lock().leave();
+            let mut objects = list_of(left.objects.len())?;
+            objects.extend(left.objects);
+            // Without `..`, as whoever adds a field has to see to it here.
+            let Stored {
+                pages,
+                filled,
+                whole: _,
+                whole_ever,
+                bytes,
+                frames: _,
+            } = left.stored;
+            parts.push(StorePart {
+                pages,
+                filled,
+                whole_ever,
+                bytes,
+                objects,
+            });
+            for list in List::all() {
+                let own = |frames, uses| MemoryFrames {
+                    disk: device,
+                    part: number,
+                    list: match list {
+                        List::Table => FrameList::Table,
+                        List::Objects(size) => FrameList::Objects(size as u32),
+                        List::Whole => FrameList::Whole,
+                    },
+                    frames,
+                    uses,
+                };
+                leave_list(part, list, |numbers, uses| push(frames, own(numbers, uses)))?;
+            }
+        }
+        // Without `..`, as whoever adds a field has to see to it here.
+        let Self {
+            parts: _,
+            frames: _,
+            most,
+            failed_reads,
+            failed_writes,
+            erased,
+            is_held: _,
+        } = self;
+        let of = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        Ok(MemoryStore {
+            pages,
+            algorithm: bytes_of(zram::NAME.as_bytes())?,
+            most_frames: of(most),
+            failed_reads: of(failed_reads),
+            failed_writes: of(failed_writes),
+            erased: of(erased),
+            parts,
         })
+    }
+
+    /// The store that the last kernel `left`, with its `frames`. Fails, with the
+    /// reason, if they do not go together.
+    ///
+    /// # Safety
+    ///
+    /// Each of the frames is allocated, and the caller gives away the only
+    /// reference to it.
+    pub(super) unsafe fn again<'a>(
+        left: &MemoryStore,
+        frames: impl Iterator<Item = &'a MemoryFrames>,
+    ) -> Result<Self, &'static str> {
+        const NO_MEMORY: &str = "there is no memory for it";
+        // Without `..`, as whoever adds a field has to see to it here.
+        let MemoryStore {
+            pages,
+            algorithm: _,
+            most_frames,
+            failed_reads,
+            failed_writes,
+            erased,
+            parts,
+        } = left;
+        let shards = shards(*pages, parts.len() as u64);
+        let mut shards = shards.map_err(|_| NO_MEMORY)?;
+        for own in frames {
+            let list = match own.list {
+                FrameList::Table => List::Table,
+                FrameList::Objects(size) => List::Objects(size as usize),
+                FrameList::Whole => List::Whole,
+            };
+            let shard = shards.get_mut(own.part as usize).ok_or("no such part")?;
+            // There is nothing for objects.
+            let uses = own.uses.iter().copied().chain(core::iter::repeat(0));
+            for (&frame, what) in own.frames.iter().zip(uses) {
+                let frame = PhysAddr::from_pfn(frame as usize);
+                // SAFETY: the caller's promise.
+                let frame = Frame(unsafe { page_of(frame) });
+                let taken = shard.take_again(list, what, frame);
+                taken.map_err(|why| match why {
+                    Misplaced::NoMemory => NO_MEMORY,
+                    Misplaced::Broken => "a frame that has no such place",
+                })?;
+            }
+        }
+        for (shard, left) in shards.iter_mut().zip(parts) {
+            // Without `..`, as whoever adds a field has to see to it here.
+            let StorePart {
+                pages,
+                filled,
+                whole_ever,
+                bytes,
+                objects,
+            } = left;
+            let left = Left {
+                stored: Stored {
+                    pages: *pages,
+                    filled: *filled,
+                    whole_ever: *whole_ever,
+                    bytes: *bytes,
+                    ..Stored::default()
+                },
+                objects: objects[..]
+                    .try_into()
+                    .map_err(|_| "other sizes of objects")?,
+            };
+            let gone_on = shard.go_on(&left);
+            gone_on.map_err(|Broken| "other frames than its objects take")?;
+        }
+        let mut store = Self::with_parts(shards);
+        let (stored, _) = store.stored();
+        for (count, is) in [
+            (&mut store.frames, stored.frames),
+            (&mut store.most, *most_frames),
+            (&mut store.failed_reads, *failed_reads),
+            (&mut store.failed_writes, *failed_writes),
+            (&mut store.erased, *erased),
+        ] {
+            *count.get_mut() = is;
+        }
+        Ok(store)
     }
 
     /// The part that has `page`, and its number there.
@@ -206,9 +382,19 @@ impl Store {
 
     /// Has `page` be empty, and returns the frame that is of no use then, if
     /// there is one.
+    ///
+    /// A page that goes while the store is held stays there for nothing until
+    /// somebody writes to it or has it be empty again.
     pub fn forget(&self, page: u64) -> Option<Frame> {
+        self.erased.fetch_add(1, Ordering::Relaxed);
+        self.clean(page)
+    }
+
+    /// The same without a count.
+    pub fn clean(&self, page: u64) -> Option<Frame> {
         let mut spare = Spare::new();
-        self.clear(page, &mut spare);
+        let (part, page) = self.part(page);
+        self.change(part, |shard| shard.forget(page, &mut spare));
         spare.take()
     }
 
@@ -288,10 +474,12 @@ impl Store {
             }
         };
         let (part, page) = self.part(page);
-        let (put, more) = self.change(part, |shard| {
+        let changed = self.change(part, |shard| {
             let room = limit.saturating_sub(self.frames.load(Ordering::Relaxed));
             shard.put(page, what, room as usize, &mut stock.spare)
         });
+        // One that is held may take nothing more.
+        let (put, more) = changed.ok_or(Short::Room)?;
         put.map(|()| more)
     }
 
@@ -302,13 +490,16 @@ impl Store {
     }
 
     /// Has `change` change a part, and counts its frames again. Returns also how
-    /// many more there are.
+    /// many more there are, and nothing if the store is held.
     fn change<R>(
         &self,
         part: &IrqSpinLock<Shard<Frame>>,
         change: impl FnOnce(&mut Shard<Frame>) -> R,
-    ) -> (R, i64) {
+    ) -> Option<(R, i64)> {
         let mut shard = part.lock();
+        if self.is_held.load(Ordering::Acquire) {
+            return None;
+        }
         let before = shard.stored().frames;
         let result = change(&mut shard);
         let after = shard.stored().frames;
@@ -317,7 +508,7 @@ impl Store {
         let frames = self.frames.fetch_add(more, Ordering::Relaxed);
         self.most
             .fetch_max(frames.wrapping_add(more), Ordering::Relaxed);
-        (result, more as i64)
+        Some((result, more as i64))
     }
 
     /// What there is, and the most frames there were.
@@ -336,6 +527,34 @@ impl Store {
         [&self.failed_reads, &self.failed_writes, &self.erased]
             .map(|count| count.load(Ordering::Relaxed))
     }
+}
+
+/// Calls `give` with the numbers of the frames in `list` and with what they are
+/// for, for some of them at a time.
+fn leave_list(
+    part: &IrqSpinLock<Shard<Frame>>,
+    list: List,
+    mut give: impl FnMut(Vec<u32>, Vec<u32>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let places = part.lock().places(list);
+    for from in (0..places).step_by(MemoryFrames::MOST) {
+        let until = places.min(from + MemoryFrames::MOST);
+        let has_uses = !matches!(list, List::Objects(_));
+        let mut frames = list_of(until - from)?;
+        let mut uses = list_of(if has_uses { until - from } else { 0 })?;
+        part.lock().frames_at(list, from..until, |what, frame| {
+            frames.push(frame.number());
+            if has_uses {
+                uses.push(what);
+            }
+        });
+        // The table may have none there.
+        if !frames.is_empty() {
+            give(frames, uses)?;
+        }
+        sched::reschedule_if_needed();
+    }
+    Ok(())
 }
 
 impl Drop for Store {

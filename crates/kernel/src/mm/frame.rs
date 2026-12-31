@@ -488,6 +488,8 @@ pub(super) fn go_on_with(pfn: usize) -> bool {
         return false;
     };
     info.set(FrameState::Allocated, 0);
+    // Whoever has a program's page says whose it is.
+    info.set_note(0);
     info.refcount.store(1, Ordering::Release);
     frames.total_pages += 1;
     frames.set_low();

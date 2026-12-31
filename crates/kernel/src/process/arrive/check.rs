@@ -13,10 +13,10 @@ use handover::{
     parts::{
         self, BridgePort, CallFilter, Credentials, Descriptors, File, FurtherOptions, Gone, Group,
         GroupFile, Handles, Interests, Interface, IoRing, KernelFilesystem, Kind, LoopDisk,
-        Machine, MappedDisk, MemoryAttributes, MemoryFilesystem, MemoryInodes, Names, Namespace,
-        NativeQueue, NetlinkSocket, Object, PacketRing, PacketSocket, Pipe, Process, RawSocket,
-        SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket, Thread,
-        TunDevice, UdpSocket, UnixSocket, WireguardDevice,
+        Machine, MappedDisk, MemoryAttributes, MemoryDisk, MemoryFilesystem, MemoryInodes, Names,
+        Namespace, NativeQueue, NetlinkSocket, Object, PacketRing, PacketSocket, Pipe, Process,
+        RawSocket, SemaphoreWait, SentDatagram, SocketAttributes, SocketFilter, Space, TcpSocket,
+        Thread, TunDevice, UdpSocket, UnixSocket, WireguardDevice,
     },
     section::Section,
     Error, Record,
@@ -25,7 +25,7 @@ use vfs::tmpfs;
 
 use super::{choice, files, process, thread, Made};
 use crate::{
-    block::{loop_device, mapper},
+    block::{loop_device, mapper, zram},
     cgroup, epoll,
     fs::places,
     inet::{errors::record::error_again, filter, record::check_attributes, Common},
@@ -61,6 +61,7 @@ pub fn check(record: &Record) -> Result<(), Error> {
         LoopDisk::NAME,
         loop_device::record::check,
     )?;
+    each(&record.memory_disks, MemoryDisk::NAME, zram::record::check)?;
     each(
         &record.mapped_disks,
         MappedDisk::NAME,

@@ -23,7 +23,7 @@ use super::{
     mapper,
     names::{names_by_probing, Identity},
     partition::{self, Extent},
-    settings, whole_disk, whole_of, Backend, BlockDevice, Disk, Kind,
+    settings, whole_disk, whole_of, zram, Backend, BlockDevice, Disk, Kind,
 };
 use crate::{
     device::Device, fail, fs::resume::Mark, kexec::memory::bytes_of, sched::WaitQueue, sync::Mutex,
@@ -190,7 +190,7 @@ impl<'a> Recorded<'a> {
     /// Whether a driver finds it. The kernel makes the others by their numbers.
     fn is_found(&self) -> bool {
         let major = Dev::decode(self.disk).major;
-        major != loop_device::MAJOR && major != mapper::MAJOR
+        ![loop_device::MAJOR, mapper::MAJOR, zram::MAJOR].contains(&major)
     }
 }
 

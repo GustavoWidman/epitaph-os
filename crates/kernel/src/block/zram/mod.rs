@@ -8,6 +8,7 @@
 //! A request is done on the CPU of whoever submits it, as there is nothing to
 //! wait for: it is over when [`Zram::submit`] returns.
 
+pub(crate) mod record;
 mod store;
 
 use alloc::{
@@ -83,6 +84,11 @@ impl Direct {
     pub fn forget(&self, page: u32) -> Option<Frame> {
         self.store.forget(page.into())
     }
+
+    /// The same for a page that nobody may have written.
+    pub fn clean(&self, page: u32) -> Option<Frame> {
+        self.store.clean(page.into())
+    }
 }
 
 fn block(entry: &Device) -> &Arc<BlockDevice> {
@@ -93,13 +99,19 @@ fn block(entry: &Device) -> &Arc<BlockDevice> {
 }
 
 /// Adds a disk without a size and returns its number.
-pub fn add() -> Result<u32, Errno> {
+pub fn add_new() -> Result<u32, Errno> {
     let mut disks = DISKS.lock();
     let mut numbers = 0..MINORS;
     let number = numbers.find(|number| !disks.contains_key(number));
     let number = number.ok_or(Errno::ENOSPC)?;
     let media = Media::empty();
     media.replace(0, PAGE_SIZE as u32, false);
+    add(&mut disks, number, media);
+    Ok(number)
+}
+
+/// Adds a disk with this number, which no other one has.
+fn add(disks: &mut BTreeMap<u32, Arc<Device>>, number: u32, media: Media) -> Arc<Device> {
     let driver = Arc::new(Zram {
         media,
         entry: Once::new(),
@@ -140,8 +152,8 @@ pub fn add() -> Result<u32, Errno> {
     let _users = whole.disk.users.lock();
     let entry = super::publish(None, whole.clone());
     driver.entry.call_once(|| Arc::downgrade(&entry));
-    disks.insert(number, entry);
-    Ok(number)
+    disks.insert(number, entry.clone());
+    entry
 }
 
 /// Takes the disk with this number away, with what is on it. `EBUSY` while
@@ -163,24 +175,6 @@ pub fn remove(number: u32) -> Result<(), Errno> {
     drop(disks);
     drop(left);
     Ok(())
-}
-
-/// Why the next kernel cannot go on with the disks, a line for each: what is on
-/// them is in this one's memory, and nobody else would find a disk that a
-/// program has open.
-pub(crate) fn in_the_way() -> Vec<String> {
-    let disks = DISKS.lock();
-    let lines = disks.values().filter_map(|entry| {
-        let device = block(entry);
-        let name = &device.name;
-        let users = device.disk.users.lock();
-        match (device.bytes(), users.count) {
-            (0, 0) => None,
-            (0, _) => Some(format!("{name} is open")),
-            _ => Some(format!("{name} is in memory")),
-        }
-    });
-    lines.collect()
 }
 
 impl Zram {
@@ -332,5 +326,5 @@ impl Zram {
 
 /// `hot_add`: reading it makes a disk, and says which.
 pub fn hot_add() -> Result<String, Errno> {
-    Ok(add()?.to_string() + "\n")
+    Ok(add_new()?.to_string() + "\n")
 }

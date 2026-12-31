@@ -56,6 +56,8 @@ pub struct Area {
     pub(super) slots: IrqSpinLock<Slots>,
     /// Whether pages may go there: not while `swapoff` empties it.
     taking: AtomicBool,
+    /// Whether the last kernel had it.
+    is_left: bool,
     /// What keeps the device or the file the area's own.
     _hold: Hold,
 }
@@ -171,6 +173,25 @@ impl Area {
         let memory = self.memory.as_ref().filter(|_| owner.is_some());
         let kept = memory.and_then(|memory| memory.forget(slot));
         Gone { owner, frame, kept }
+    }
+
+    /// Has a disk in memory that the last kernel had forget what is there for
+    /// slots that are free. A page that was in a frame, too, went on in that one
+    /// alone.
+    pub(super) fn forget_free(&self) {
+        let Some(memory) = self.memory.as_ref().filter(|_| self.is_left) else {
+            return;
+        };
+        let len = self.slots.lock().len();
+        // The first one is the header.
+        for slot in 1..len {
+            let kept = {
+                let slots = self.slots.lock();
+                slots.get(slot).is_free().then(|| memory.clean(slot))
+            };
+            drop(kept);
+            sched::reschedule_if_needed();
+        }
     }
 
     /// The pages it holds, and how many of them are in use.
@@ -411,7 +432,8 @@ impl Opened {
     }
 
     /// Enters it at `index`, which is free, after all of its priority. `taking`
-    /// says whether pages may go there.
+    /// says whether pages may go there, which is only later if the last kernel
+    /// had it.
     fn enter(self, index: usize, priority: i32, taking: bool) -> Arc<Area> {
         // It is made before the table's lock is taken, which allocates nothing.
         let area = Arc::new(Area {
@@ -427,6 +449,7 @@ impl Opened {
             header: self.header,
             slots: IrqSpinLock::new(self.slots),
             taking: AtomicBool::new(taking),
+            is_left: !taking,
             _hold: self.hold,
         });
         let mut table = TABLE.lock();

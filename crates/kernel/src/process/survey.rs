@@ -114,8 +114,7 @@ pub fn before_rest() -> Result<String, Errno> {
 fn look_at_disks(lines: &mut Lines<'_>) -> Result<(), Errno> {
     let loops = block::loop_device::record::in_the_way()?;
     let mapped = block::mapper::record::in_the_way()?;
-    let in_memory = block::zram::in_the_way();
-    let all = loops.iter().chain(&mapped).chain(&in_memory);
+    let all = loops.iter().chain(&mapped);
     all.for_each(|line| lines.add(line));
     Ok(())
 }

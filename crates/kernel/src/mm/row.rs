@@ -65,7 +65,7 @@ pub fn kept_page() -> Result<Page, Errno> {
 ///
 /// `frame` is a block of its own with one reference, as the heap hands out
 /// for a page, and the caller gives that reference away.
-unsafe fn page_of(frame: PhysAddr) -> Page {
+pub unsafe fn page_of(frame: PhysAddr) -> Page {
     let bytes = NonNull::new(frame.to_virt().as_ptr()).expect("a frame is in the direct map");
     // SAFETY: the caller's promise.
     unsafe { Page::from_raw(bytes) }

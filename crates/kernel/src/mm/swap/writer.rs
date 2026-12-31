@@ -288,6 +288,7 @@ fn has_areas() -> bool {
 }
 
 fn run() {
+    super::for_each_area(|area| area.forget_free());
     let mut is_stuck = false;
     loop {
         // Without an area it has nothing to look at. With one, whoever takes
