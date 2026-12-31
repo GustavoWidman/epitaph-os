@@ -346,7 +346,8 @@ impl Msrs {
             }
             TSC_AUX => {
                 when(allowed.tsc_aux || is_owner && value == 0)?;
-                self.tsc_aux = value.try_into().map_err(|_| Refused)?;
+                // AMD's CPUs drop the upper half.
+                self.tsc_aux = value as u32;
                 return Ok(Effect::TscAux);
             }
             HWCR => {
@@ -487,7 +488,6 @@ mod tests {
             (APIC_BASE, 0xfee0_0900, 0xfee0_0d00),
             (APIC_BASE, 0x1_0000, wrong_everywhere),
             (HWCR, HAS_ONE_SPEED, 1 << 4),
-            (TSC_AUX, 0xffff_ffff, 1 << 32),
             (MCG_STATUS, 0, 1),
             (MCG_CTL, !0, 1),
             (BANK, 0, 1),
@@ -576,7 +576,11 @@ mod tests {
         assert_eq!(forget(&mut msrs, 0, &none), Err(Refused));
         assert_eq!(msrs.read(Guest, TSC_AUX, 0, &none), Err(Refused));
         assert_eq!(msrs.write(Guest, TSC_AUX, 0, 0, &none), Err(Refused));
+        let written = msrs.write(Guest, TSC_AUX, 7 << 32 | 5, 0, &ALLOWED);
+        assert_eq!(written, Ok(Effect::TscAux));
+        assert_eq!(msrs.read(Guest, TSC_AUX, 0, &ALLOWED), Ok(5));
         // An owner may write back what it read.
+        msrs.tsc_aux = 0;
         assert_eq!(msrs.read(Owner, TSC_AUX, 0, &none), Ok(0));
         assert!(msrs.write(Owner, TSC_AUX, 0, 0, &none).is_ok());
 
