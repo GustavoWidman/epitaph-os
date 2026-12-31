@@ -375,7 +375,7 @@ pub(super) fn set_addresses([a, b, c, d]: [u64; 4]) {
 }
 
 /// The addresses that the CPU has, of a guest that may have written them.
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub(super) fn addresses() -> [u64; 4] {
     let (a, b, c, d);
     // SAFETY: this only reads them.
@@ -396,7 +396,7 @@ pub(super) fn addresses() -> [u64; 4] {
 }
 
 /// Has the CPU say that nothing happened, whatever a guest left there.
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub(super) fn clear_status() {
     // SAFETY: as in `user_trap`.
     unsafe { asm!("mov dr6, {}", in(reg) DR6_CLEAR, options(nostack, preserves_flags)) };

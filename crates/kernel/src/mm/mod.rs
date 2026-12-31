@@ -11,9 +11,9 @@ mod heap;
 mod heap_check;
 pub(crate) mod left;
 pub mod lent;
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub mod nested;
-#[cfg(not(feature = "ktest"))]
+#[cfg(not(feature = "kvm"))]
 #[path = "nested_none.rs"]
 mod nested;
 pub mod paging;

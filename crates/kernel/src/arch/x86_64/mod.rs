@@ -31,7 +31,7 @@ mod random;
 mod serial;
 mod signal;
 mod smp;
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub(crate) mod svm;
 pub mod uaccess;
 mod user;

@@ -11,7 +11,7 @@ use crate::platform::Target;
 use crate::utils::{run_command, side_by_side, workspace_root};
 
 /// The feature sets the kernel is built with.
-const KERNELS: [&str; 7] = [
+const KERNELS: [&str; 8] = [
     "",
     "ktest",
     "profile",
@@ -19,6 +19,7 @@ const KERNELS: [&str; 7] = [
     "kcov",
     "check-heap",
     "handover",
+    "kvm",
 ];
 
 /// Shell programs of the repository itself. Those of the images run in a

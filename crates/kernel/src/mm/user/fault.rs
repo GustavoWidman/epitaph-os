@@ -10,7 +10,7 @@ use super::{
     page_flags, page_floor, AddressSpace, Backing, From, MemoryObject, Missing, Need, Protection,
     Resident, Sharing, Traits, Vma, MMAP_MIN,
 };
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 use crate::mm::nested::Backed;
 use crate::{
     cgroup::memory,
@@ -57,7 +57,7 @@ pub struct Outcome {
     pub missing: Option<Missing>,
 }
 
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 impl AddressSpace {
     /// What a guest gets for the page at `virt`, as it is by now.
     pub(in crate::mm) fn backing_for_guest(&self, virt: VirtAddr) -> Backed {

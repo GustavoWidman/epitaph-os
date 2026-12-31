@@ -52,7 +52,7 @@ pub(super) const IA32_EFER: u32 = 0xc000_0080;
 const EFER: u64 = 1 << 0 | 1 << 8 | 1 << 10 | 1 << 11;
 
 /// The instructions that run a guest, on a CPU that had one.
-#[cfg(feature = "ktest")]
+#[cfg(feature = "kvm")]
 pub(super) const EFER_SVME: u64 = 1 << 12;
 
 /// [`CR4_FSGSBASE`] is set on every CPU.
