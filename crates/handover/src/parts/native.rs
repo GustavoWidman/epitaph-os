@@ -114,7 +114,7 @@ choices! {
 impl Handles {
     /// The most handles that one section has room for.
     pub const MOST: usize = {
-        let largest = Handle::LEAST + 1 + ServedConnection::LEAST;
+        let largest = Handle::LEAST + Serves::LEAST + ServedConnection::LEAST;
         (section::MOST_BYTES - 3 * u32::LEAST) / largest
     };
 }
