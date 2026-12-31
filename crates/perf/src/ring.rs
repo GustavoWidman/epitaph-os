@@ -90,6 +90,11 @@ impl Ring {
         Some(Room { lost, at, is_due })
     }
 
+    /// A record is lost before it asks for room.
+    pub fn lose(&mut self) {
+        self.lost += 1;
+    }
+
     /// The program is told of all that there is.
     pub fn tell(&mut self) {
         self.told_at = self.head;

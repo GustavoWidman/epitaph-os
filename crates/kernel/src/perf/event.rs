@@ -22,7 +22,7 @@ use super::{
     output::{Output, Writer},
     sample::{Calls, Moment, DEEPEST},
     watched::Whose,
-    OF_FAULTS, OF_RECORDS, WHOLE,
+    OF_FAULTS, OF_RECORDS, SHARES, WHOLE,
 };
 use crate::{
     arch::{TrapFrame, UserFrame as _},
@@ -161,6 +161,7 @@ mod news {
 /// takes interrupts.
 impl Expiry for Event {
     fn expire(self: Arc<Self>, _key: TimerKey) {
+        let from = time::now().as_nanos();
         let news = self.news.swap(0, Ordering::SeqCst);
         if news & news::RECORDS != 0 {
             let output = self.output.lock().clone();
@@ -177,6 +178,9 @@ impl Expiry for Event {
         } else if news & news::SAMPLE != 0 {
             self.signals.notify(PollEvents::IN);
         }
+        // Many events may write to one ring, and each of them is told.
+        let share = &SHARES[percpu::this().id].0;
+        share.lock().spend(from, time::now().as_nanos());
     }
 }
 
@@ -417,6 +421,7 @@ impl Event {
     fn beat(&self, index: usize, key: TimerKey) {
         let now = time::now().as_nanos();
         let cpu = percpu::this();
+        let full_until = SHARES[cpu.id].0.lock().full_until(now);
         let period = {
             let mut counter = self.tallies[index].0.lock();
             if counter.timer != Some(key) {
@@ -430,10 +435,16 @@ impl Event {
             let period = pace.pass(pace.left(), now);
             // Not later by what the interrupt took to come.
             let late = now.saturating_sub(key.deadline().as_nanos());
-            pace.rest(pace.left().saturating_sub(late));
+            let left = pace.left().saturating_sub(late);
+            // Nor before there may be one.
+            let least = full_until.map_or(0, |until| until.saturating_sub(now));
+            pace.rest(left.max(least));
             counter.start(now);
             period
         };
+        // A sample counts by itself.
+        let share = &SHARES[cpu.id].0;
+        share.lock().spend(now, time::now().as_nanos());
         sched::with_current(|task| {
             let moment = Moment::interrupted(cpu, task, now);
             let is_idle = self.attr.has(Flags::EXCLUDE_IDLE) && cpu.is_idle();
@@ -443,8 +454,23 @@ impl Event {
         });
     }
 
-    /// Takes the sample that is due after `period`.
+    /// Takes the sample that is due after `period`, unless samples have had their
+    /// share of the CPU.
     fn sample(&self, moment: &Moment<'_>, period: u64) {
+        let share = &SHARES[moment.cpu].0;
+        let from = time::now().as_nanos();
+        if share.lock().full_until(from).is_some() {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            if let Some(output) = self.output() {
+                output.lose();
+            }
+            return;
+        }
+        self.take_sample(moment, period);
+        share.lock().spend(from, time::now().as_nanos());
+    }
+
+    fn take_sample(&self, moment: &Moment<'_>, period: u64) {
         let mut news = news::SAMPLE;
         let left = |left: u32| left.checked_sub(1);
         let limit = self

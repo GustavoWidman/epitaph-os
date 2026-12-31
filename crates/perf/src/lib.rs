@@ -12,6 +12,7 @@ mod read;
 pub mod record;
 mod rights;
 mod ring;
+mod share;
 mod software;
 mod tally;
 
@@ -20,5 +21,6 @@ pub use pace::Pace;
 pub use read::{Format, Value};
 pub use rights::{Level, Wants};
 pub use ring::{Ring, Room};
+pub use share::Share;
 pub use software::{Occurs, Software};
 pub use tally::{Reading, Tally};

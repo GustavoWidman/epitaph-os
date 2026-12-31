@@ -27,7 +27,7 @@ mod watched;
 
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use ::perf::{Level, Occurs, Wants};
+use ::perf::{Level, Occurs, Share, Wants};
 use abi::Errno;
 use cred::Capability;
 
@@ -44,6 +44,7 @@ use crate::{
     percpu::{self, PerCpu, MAX_CPUS},
     process::{self, FaultFrom, Thread},
     sched::{self, State, Task},
+    sync::IrqSpinLock,
     time, uaccess,
 };
 
@@ -66,6 +67,13 @@ static OF_FAULTS: AtomicU32 = AtomicU32::new(0);
 
 /// The events that are for all that a CPU does.
 static WHOLE: [Watched; MAX_CPUS] = [const { Watched::new() }; MAX_CPUS];
+
+/// What samples take of each CPU.
+static SHARES: [Taken; MAX_CPUS] = [const { Taken(IrqSpinLock::new(Share::new())) }; MAX_CPUS];
+
+/// On a cache line of its own.
+#[repr(align(64))]
+struct Taken(IrqSpinLock<Share>);
 
 /// Whether the caller may see what others do in the kernel, whatever
 /// [`PARANOID`] says.

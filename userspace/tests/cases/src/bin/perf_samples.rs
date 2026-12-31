@@ -15,9 +15,9 @@ use cases::identity::{expect, isolated, must};
 use cases::net;
 use cases::perf::{
     Attr, Event, Fresh, ADDR, CALLCHAIN, COMM, CONTEXT_SWITCH, CPU, CPU_CLOCK, DISABLE, DISABLED,
-    DUMMY, EXCLUDE_KERNEL, FREQ, INHERIT, IP, MMAP, MMAP2, NONE, OWN_ID, PAGE_FAULTS, PERIOD,
-    REFRESH, REGS_USER, SAMPLE_ID_ALL, SET_OUTPUT, SET_PERIOD, STACK_USER, TASK, TASK_CLOCK, TID,
-    TIME,
+    DUMMY, ENABLE, EXCLUDE_KERNEL, FREQ, INHERIT, IP, MMAP, MMAP2, NONE, OWN_ID, PAGE_FAULTS,
+    PERIOD, REFRESH, REGS_USER, SAMPLE_ID_ALL, SET_OUTPUT, SET_PERIOD, STACK_USER, TASK,
+    TASK_CLOCK, TID, TIME,
 };
 use cases::perf_ring::{self as ring, halves, try_map, Record, Ring, READ_WRITE, SHARED};
 use cases::raw::{call, Sys, EBADF, EINVAL};
@@ -505,6 +505,41 @@ fn periods() {
     expect(refused, Err(EINVAL), "no period");
 }
 
+/// A program that wants more samples than a CPU can take gets on all the same.
+fn too_many() {
+    const EVENTS: usize = 400;
+    const STACK: u32 = 8192;
+    const LENGTH: Duration = Duration::from_millis(100);
+    const READ: u64 = 1;
+    let rounds = || {
+        let start = Instant::now();
+        let mut rounds = 0u64;
+        while start.elapsed() < LENGTH {
+            rounds = black_box(rounds) + 1;
+        }
+        rounds as f64 / start.elapsed().as_secs_f64()
+    };
+    let alone = rounds();
+    let attr = Attr::software(CPU_CLOCK, DISABLED | EXCLUDE_KERNEL)
+        .samples(10_000, STACK_USER)
+        .of_program(0, STACK);
+    let first = attr.open_own();
+    // One that is mapped to be read alone keeps the newest records.
+    must(try_map(&first, 1 + 16, READ, SHARED), "a ring");
+    let events: Vec<Event> = (1..EVENTS).map(|_| attr.open_own()).collect();
+    for event in &events {
+        event.control(SET_OUTPUT, first.0 as u64);
+    }
+    events.iter().for_each(|event| event.control(ENABLE, 0));
+    let sampled = rounds();
+    events.iter().for_each(|event| event.control(DISABLE, 0));
+    check(
+        sampled > alone / 50.0,
+        "rounds in a second with samples and without",
+        (sampled, alone),
+    );
+}
+
 fn main() {
     if std::env::args().nth(1).is_some() {
         return child();
@@ -520,6 +555,7 @@ fn main() {
         periods,
         turns,
         families,
+        too_many,
     ] {
         isolated(case);
     }
