@@ -109,6 +109,7 @@ use crate::{
     fs::fuse,
     futex,
     ipc::sem::{self, Undo},
+    kexec::memory::make_room,
     mm::{
         asked,
         tlb::{self, Also, Root, Scope},
@@ -1102,6 +1103,25 @@ impl Process {
     /// Runs `f` on the tasks of the living threads.
     pub fn with_threads<R>(&self, f: impl FnOnce(&Row<Arc<Task>>) -> R) -> R {
         f(&self.threads.lock())
+    }
+
+    /// The tasks of the living threads. It asks for the memory without their
+    /// lock, for which interrupts are off.
+    pub fn tasks(&self) -> Result<Vec<Arc<Task>>, Errno> {
+        let mut all = Vec::new();
+        loop {
+            make_room(&mut all, self.with_threads(|threads| threads.len()))?;
+            let is_whole = self.with_threads(|threads| {
+                let has_room = threads.len() <= all.capacity();
+                if has_room {
+                    all.extend(threads.iter().cloned());
+                }
+                has_room
+            });
+            if is_whole {
+                return Ok(all);
+            }
+        }
     }
 
     /// How many programs it has run since it was made.

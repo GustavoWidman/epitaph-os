@@ -45,7 +45,7 @@ use crate::{
     },
     inotify::Inotify,
     ipc::{self, mqueue::Queue},
-    kexec::memory::{gather, list_of},
+    kexec::memory::gather,
     mm::{
         swap,
         user::{Backing, Sharing, Vma, VmaName},
@@ -142,11 +142,7 @@ pub fn report() -> Result<String, Errno> {
         };
         look_at(&process, &mut lines);
         look_at_domain(process.cred().domain.as_ref(), &mut seen, &mut lines);
-        let threads = process.with_threads(|threads| {
-            let mut all = list_of(threads.len())?;
-            all.extend(threads.iter().cloned());
-            Ok::<_, Errno>(all)
-        })?;
+        let threads = process.tasks()?;
         seen.files = None;
         seen.memory = None;
         for thread in threads.iter().filter_map(|task| task.user()) {
