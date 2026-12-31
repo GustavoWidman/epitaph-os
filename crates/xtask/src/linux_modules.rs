@@ -27,13 +27,13 @@ const OLD_NAMES: [(&str, &str); 1] = [("aes", "aes_generic")];
 
 /// What the disk boots load before they mount their disk, after the
 /// [`ciphers`]: the device mapper, the PCI transport of virtio, the drivers of
-/// every disk a test boots from and ext4; and for the network boot, which
+/// every disk a test boots from, disks in memory and ext4; and for the network boot, which
 /// boots the same initramfs, the virtio network driver and the packet sockets
 /// DHCP uses; for the xfstests boot the targets of the device mapper that lose
 /// and log writes, and the format of quota files; and for the store boot the
 /// interfaces and overlays of containers and tunnels, and what lists sockets;
 /// and for the NixOS boots the mounts of autofs; and both ends of NFS.
-const DISK: [&str; 56] = [
+const DISK: [&str; 57] = [
     "autofs4",
     "dm_mod",
     "dm_crypt",
@@ -69,6 +69,7 @@ const DISK: [&str; 56] = [
     "nls_iso8859_1",
     "nls_utf8",
     "loop",
+    "zram",
     "virtio_net",
     "e1000e",
     "igb",
