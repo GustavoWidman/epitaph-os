@@ -8,8 +8,9 @@ use crate::pattern;
 pub const MARK: &str = "epitaph.kexec";
 
 /// What names a generation of a system or the files of its entry.
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 6] = [
     "init=",
+    "initrd=",
     "epitaph.entry=",
     "epitaph.initramfs=",
     "epitaph.kernel=",
@@ -135,11 +136,15 @@ fn words(command_line: &str) -> impl Iterator<Item = &str> {
     words.take_while(|&word| word != "--")
 }
 
-/// The system that a kernel with this command line starts, if that names one.
+/// The system that a kernel with this command line starts, if that names one: by
+/// itself, or as NixOS does by its `init`.
 pub fn system(command_line: &str) -> Option<&str> {
-    words(command_line)
-        .filter_map(|word| word.strip_prefix("epitaph.system="))
-        .last()
+    let value = |key| {
+        words(command_line)
+            .filter_map(|word| word.strip_prefix(key))
+            .last()
+    };
+    value("epitaph.system=").or_else(|| value("init=")?.strip_suffix("/init"))
 }
 
 /// What the command line `next` sets in another way than `running`, but for the

@@ -59,6 +59,10 @@ fn an_entry_names_the_system_that_it_starts() {
     let twice = "epitaph.system=/a epitaph.system=/b -- epitaph.system=/c";
     assert_eq!(system(twice).as_deref(), Some("/b"));
     assert_eq!(system("ro -- epitaph.system=/c"), None);
+    assert_eq!(system("init=/a/init ro").as_deref(), Some("/a"));
+    let both = "epitaph.system=/b init=/a/init";
+    assert_eq!(system(both).as_deref(), Some("/b"));
+    assert_eq!(system("init=/bin/sh ro"), None);
 }
 
 #[test]

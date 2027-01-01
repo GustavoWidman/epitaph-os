@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::entries;
 use crate::mount::{self, READ_ONLY};
 
 /// How long the deadline of a boot waits for e2fsck at most. One that turns in
@@ -23,8 +24,8 @@ pub struct Root {
 
 impl Root {
     /// Reads `root=`, `rootflags=`, `ro`, `rw`, `fsck.mode=`, `fsck.repair=`
-    /// and `epitaph.system=`, of each the last. What follows a lone `--` is
-    /// not the kernel's. The root is read-write unless `ro` says otherwise.
+    /// and the system, of each the last. What follows a lone `--` is not the
+    /// kernel's. The root is read-write unless `ro` says otherwise.
     pub fn parse(line: &str) -> Result<Root, String> {
         let words = || line.split_whitespace().take_while(|&word| word != "--");
         let value = |key: &str| {
@@ -51,9 +52,9 @@ impl Root {
             Some("force") => Some(vec![repair, "-f"]),
             _ => Some(vec![repair]),
         };
-        let system = value("epitaph.system")
+        let system = entries::system(line)
             .filter(|path| path.starts_with('/'))
-            .ok_or("no epitaph.system= on the command line")?;
+            .ok_or("neither epitaph.system= nor init= names a system")?;
         Ok(Root {
             device,
             options,
