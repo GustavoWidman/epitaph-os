@@ -200,18 +200,18 @@ A reverse proxy with one current-thread tokio runtime on one CPU, between a load
 
 At 64 KiB and above the origin's CPU is the limit. All of this is between sockets of one machine, as with services behind a proxy on the same host.
 
-A forward of datagrams, as `user::datagrams_bench` has one: all clients talk to one socket, and each has a socket of its own to the origin. The forward has one CPU and the clients and the origin three others. With `epoll` it takes and sends many messages in a call (`recvmmsg`, `sendmmsg`), and with `io_uring` it has multishot receives and provided buffers. Both use `UDP_GRO` and `UDP_SEGMENT`. `x86_64`, four CPUs under KVM, Linux 7.4, one run of two seconds each. The instructions are all that the forward's CPU executed in the guest for an answer that it passed on, with its question, interrupts and the work of `lo` included, as the host counted them:
+A forward of datagrams, as `user::datagrams_bench` has one: all clients talk to one socket, and each has a socket of its own to the origin. The forward has one CPU and the clients and the origin three others. With `epoll` it takes and sends many messages in a call (`recvmmsg`, `sendmmsg`), and with `io_uring` it has multishot receives and provided buffers. Both use `UDP_GRO` and `UDP_SEGMENT`. `x86_64`, four CPUs under KVM, Linux 7.4, one run of a second each. The instructions are all that the forward's CPU executed in the guest for an answer that it passed on, with its question, interrupts and the work of `lo` included, as the host counted them. The CPU time is that of the forward for the same:
 
-| | 64 clients, 64 bytes | | 8 clients, 45 × 1,400 bytes | | 4,000 new clients a second | |
-| --- | --- | --- | --- | --- | --- | --- |
-| | Instructions | Thousand a second | Instructions | Thousand a second | Instructions | CPU time of the forward, µs |
-| Linux, `epoll` | 23,009 | 55 | 673 | 1,861 | 56,262 | 49.5 |
-| Linux, `io_uring` | 23,378 | 89 | 685 | 1,467 | 61,353 | 54.3 |
-| Epitaph, `epoll` | 23,847 | 181 | 1,718 | 3,085 | 51,981 | 24.7 |
-| Epitaph, `io_uring` | 31,218 | 126 | 1,811 | 2,788 | 60,895 | 32.9 |
-| Epitaph, a queue | 13,250 | 233 | 391 | 4,953 | 43,474 | 15.7 |
+| | One client, 64 bytes | | 64 clients, 64 bytes | | 8 clients, 45 × 1,400 bytes | | 4,000 new clients a second | |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| | CPU time, µs | Thousand a second | Instructions | Thousand a second | Instructions | Thousand a second | Instructions | CPU time, µs |
+| Linux, `epoll` | 12.7 | 27 | 22,349 | 91 | 687 | 1,839 | 62,799 | 29.5 |
+| Linux, `io_uring` | 14.3 | 21 | 23,652 | 113 | 682 | 1,735 | 65,080 | 30.8 |
+| Epitaph, `epoll` | 8.0 | 79 | 24,009 | 201 | 1,709 | 3,581 | 53,596 | 18.4 |
+| Epitaph, `io_uring` | 7.9 | 77 | 30,113 | 154 | 1,836 | 3,066 | 70,221 | 19.0 |
+| Epitaph, a queue | 4.9 | 93 | 14,545 | 394 | 381 | 5,335 | 44,959 | 12.9 |
 
-With new clients the CPU is idle for a part of the time, and what it executes while it waits is in the count.
+With new clients the CPU is idle for a part of the time, and what it executes while it waits is in the count. For a single client that would be most of it, as an idle CPU of Epitaph watches for work before it halts. There, three fifths of the forward's time with a queue are what each way of passing a datagram on has to do: to build it, to deliver it to the next socket and wake who reads that, and to sleep until the next one.
 
 ## How it works
 
