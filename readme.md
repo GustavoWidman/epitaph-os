@@ -158,7 +158,7 @@ the honest part: that's the version of epitaph.
 ## on a nixos machine
 
 a machine that runs nixos with systemd-boot can run epitaph from the same root filesystem. add the
-module to its flake:
+module to its flake, and there is nothing to enable:
 
 ```nix
 {
@@ -168,39 +168,35 @@ module to its flake:
       modules = [
         ./configuration.nix
         epitaph.nixosModules.default
-        { boot.epitaph.enable = true; }
       ];
     };
   };
 }
 ```
 
-then switch and restart:
+then install it and restart:
 
 ```bash
-nixos-rebuild switch
+nixos-rebuild boot
 reboot
-
-# as root: which system runs, which one is installed and which one it falls back to
-epitaph-installed status
 ```
 
-`stable` is the last release, and [a binary cache](docs/installed.md#updates-and-the-binary-cache) has it
-built. each generation holds two systems, the nixos you had and a second half for epitaph, with an entry
-each in systemd-boot. `/etc`, `/var` and `/nix` are the same on both sides.
+it has to be `boot` the first time, because linux can't run the units of an epitaph generation and refuses
+to `switch` to one. after that `nixos-rebuild switch` is back to normal, and so is every tool that calls it.
 
-epitaph's entry has one try. systemd-boot takes it before it starts the kernel, and
-`epitaph-confirm.service` gives it back once `multi-user.target` is up, the network is online and sshd
-answers, if you have one. the service manager restarts a boot that doesn't get there, and the kernel
-resets it after 300 seconds if even that fails. with no try left the machine starts nixos and stays there
-until the next switch. if the firmware can't count tries, epitaph starts only when you ask for it with
-`bootctl set-oneshot`.
+`stable` is the last release, and [a binary cache](docs/installed.md#updates-and-the-binary-cache) has it
+built. nixos's own systemd-boot module installs each generation, with epitaph's kernel where linux would
+be. the generations you had stay in the boot menu with their linux, on the same `/etc`, `/var` and `/nix`.
+
+a new generation has one try. systemd-boot takes it before it starts the kernel, and the generation is
+there to stay once `multi-user.target` is up, the network is online and sshd answers, if you have one. the
+service manager restarts a boot that doesn't get there, and the kernel resets it after 300 seconds if even
+that fails. then the machine starts the generation from before, which is your linux on the first day.
 
 it needs systemd-boot 260 or newer and a plain ext4 root, without lvm, raid or luks below it and
-with `/nix`, `/etc`, `/usr` and `/var` on it. while secure boot is on, the machine keeps starting
-nixos. have another way to reset the machine the first time, since nothing here can end a hang in the
-firmware. [docs/installed.md](docs/installed.md) has the options, the ways a boot can fail and how to
-remove it again.
+with `/nix`, `/etc`, `/usr` and `/var` on it. secure boot has to be off. have another way to reset the
+machine the first time, since nothing here can end a hang in the firmware.
+[docs/installed.md](docs/installed.md) has the options, the ways a boot can fail and the way back to linux.
 
 ## sharp edges
 
@@ -212,14 +208,12 @@ remove it again.
   there that you don't trust. a line at boot says so, and
   [docs/architecture.md](docs/architecture.md#leaks-of-the-cpu) lists the other leaks and what is guarded.
 - **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
-  on disks whose logical sectors fit them. it refuses encryption and casefold, and mounts
-  filesystems with quota, `meta_bg` or verity read-only. xfs, btrfs and zfs aren't there.
-- **nfs is 4.1 and 4.2 with `sec=sys`.** kerberos, access control lists, extended attributes and
-  `fallocate` on a server's files are missing, and so is every version before 4.1.
-  as a server, it only reads.
-- **the firewall has no flowtables.** `nfnetlink_queue`, connection helpers (so active ftp) and all of
-  `iptables-legacy` are missing too. [docs/architecture.md](docs/architecture.md#the-packet-filter) has
-  the whole list.
+  on disks whose logical sectors fit them. it refuses encryption, casefold and bigalloc, and takes
+  filesystems with quota, project or verity read-only. xfs, btrfs and zfs aren't there.
+- **nfs is 4.1 and 4.2 with `sec=sys`**, as a client and as a server. kerberos and every version before
+  4.1 are missing. the client also lacks access control lists, extended attributes and `fallocate`.
+- **the firewall has no flowtables** and no connection helpers, so active ftp doesn't get through.
+  [docs/architecture.md](docs/architecture.md#the-packet-filter) has the whole list.
 - **bridges don't look into igmp**, so multicast goes out of every port.
 - **foreign programs need the translator installed.** without one, as in the images that boot into a
   shell, the kernel returns `ENOEXEC`. the first start of a program is slow, because its code has to

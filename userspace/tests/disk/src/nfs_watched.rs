@@ -22,7 +22,7 @@ use cases::watches::{
 };
 use disk::kexec::{self, KEEP_PROGRAMS};
 use disk::manager::{self, is_over, look, run, seen, systemctl, until, NEXT, SURVEY};
-use disk::next::{self, archive_of, command_line, is_emulated, say, Next, BOOT};
+use disk::next::{self, archive_of, command_line, is_emulated, kernel_of_entry, say, Next};
 use disk::stay::{make, mount, unmount, NODEV, NOSUID};
 
 /// How many kernels they go on under.
@@ -505,7 +505,7 @@ fn has_layer() {
 /// A kernel that reads only the first version of watches is not even loaded,
 /// and no unit stops for it.
 fn is_not_for_an_older_one() {
-    let path = format!("{BOOT}/kernel");
+    let path = kernel_of_entry();
     let mut kernel = must(fs::read(&path), &path);
     let note: Vec<u8> = READS
         .iter()

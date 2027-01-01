@@ -1,9 +1,9 @@
-//! A machine that Epitaph is installed on beside NixOS, from the switch that
-//! installs it to the boots that fail: one disk and one set of firmware
-//! variables through all boots, each of which the boot loader chooses. A
-//! service of the machine, `tests/nixos/installed.sh`, checks what started
-//! and leads to the next step. After each boot the host checks the root with
-//! `e2fsck`, whose journal it first replays on a copy if the boot crashed.
+//! A machine that gets Epitaph, from the day it runs NixOS on Linux on: one
+//! disk and one set of firmware variables through all boots, each of which the
+//! boot loader chooses. A service of the machine, `tests/nixos/installed.sh`,
+//! checks what started and leads to the next step. After each boot the host
+//! checks the root with `e2fsck`, whose journal it first replays on a copy if
+//! the boot crashed.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -25,7 +25,7 @@ use crate::commands::{
     drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, HEADLESS, RNG_ARGS,
 };
 use crate::disk;
-use crate::installed::{disk_path, removable, systemd_boot_path};
+use crate::installed::disk_path;
 use crate::monitor::Monitor;
 use crate::net::{free_port, Card};
 use crate::utils::copy_file;
@@ -38,198 +38,44 @@ const MEMORY: &str = "2G";
 /// What the firmware and the boot loader take before a kernel starts, and
 /// what the machine takes to reset.
 const FIRMWARE: Duration = Duration::from_secs(20);
-/// How long NixOS takes from the reset until it answers, with the firmware.
-const NIXOS: Duration = Duration::from_secs(60);
-/// How long a switch may keep sshd from answering. dhcpcd of NixOS alone waits
-/// up to two seconds and then checks for several whether its address is free.
+/// How long the next system takes from the reset until it answers, with the
+/// firmware.
+const RETURN: Duration = Duration::from_secs(60);
+/// How long sshd may keep others waiting once it has answered, also while it
+/// goes on under another kernel.
 const SILENCE: Duration = Duration::from_secs(20);
 
-/// The step whose boot stops at the menu of surtr. The selected entry, which
-/// starts by itself, is the first there, and it is Epitaph's. The next one has
-/// all generations of NixOS and starts the newest.
-const MENU: &str = "menu";
-const MENU_ENTRY: &str = "(epitaph 1.2.3)";
-const NEWEST_NIXOS: &[u8] = b"j\r";
-
-/// How long after a hang the machine resets at the latest: the watchdog of the
-/// generation `strict`, and what the kernel grants after it.
-const WATCHDOG: Duration = Duration::from_secs(30 + 30);
-/// How long the host may still hear of a machine whose kernel hangs.
-const ECHO: Duration = Duration::from_secs(2);
-
 /// How a boot is to end.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum End {
     /// In a shutdown, after the step of this name.
     Shutdown(&'static str),
-    /// In a shutdown, after the step of this name. The kernel of the step
-    /// before it started this one's without a reset.
-    Jump(&'static str),
     /// In a crash, after the step of this name.
     Crash(&'static str),
-    /// In a hang after the step of this name, of what the second names, which
-    /// the watchdog ends.
-    Hang(&'static str, Hung),
     /// Before any step, in a way that the first names. The console shows the
     /// second then. The third bounds the time from the start of the kernel to
     /// the reset, in seconds.
     Failure(&'static str, &'static str, u32),
 }
 
-/// What hangs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hung {
-    /// PID 1 alone.
-    Manager,
-    /// Every CPU, with interrupts masked.
-    Kernel,
-}
+/// The boots in order. Only the boot loader and the state of the machine say
+/// which system each one starts; the steps check it.
+const BOOTS: [End; 7] = [
+    End::Shutdown("install"),
+    // The kernel resets the machine.
+    End::Failure("an init that hangs", "epitaph-root: mounted", 30),
+    End::Shutdown("fallen"),
+    End::Crash("settled"),
+    End::Shutdown("swaps"),
+    // The service manager restarts it.
+    End::Failure("a check that never passes", "epitaph-root: mounted", 30),
+    End::Shutdown("spared"),
+];
 
-impl Hung {
-    fn as_str(self) -> &'static str {
-        match self {
-            Hung::Manager => "PID 1",
-            Hung::Kernel => "the kernel",
-        }
-    }
-}
-
-/// What happens to the machine after the installation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Life {
-    /// Its boots of Epitaph are confirmed, and it stays there when one crashes
-    /// or loses sshd after that.
-    Confirmed,
-    /// After a boot of Epitaph that was confirmed come some that end at once,
-    /// and each has to lead back to NixOS.
-    Failed,
-    /// Its first boots of Epitaph come up in part only, and each has to lead
-    /// back to NixOS.
-    Stuck,
-    /// Its configuration leaves Epitaph and comes back, and gets another
-    /// release.
-    Leave,
-    /// It hangs after its boots were confirmed, and has to return to NixOS.
-    Hang,
-    /// Other kernels start under its services, and the boot of the last one
-    /// is never confirmed.
-    Onward,
-}
-
-impl Life {
-    pub(crate) const ALL: [Life; 6] = [
-        Life::Confirmed,
-        Life::Failed,
-        Life::Stuck,
-        Life::Leave,
-        Life::Hang,
-        Life::Onward,
-    ];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Life::Confirmed => "nixos-installed-confirmed",
-            Life::Failed => "nixos-installed-failed",
-            Life::Stuck => "nixos-installed-stuck",
-            Life::Leave => "nixos-installed-leave",
-            Life::Hang => "nixos-installed-hang",
-            Life::Onward => "nixos-installed-onward",
-        }
-    }
-
-    /// The step after the installation.
-    fn first(self) -> &'static str {
-        match self {
-            Life::Confirmed => "first",
-            Life::Failed => "good",
-            Life::Stuck => "waits",
-            Life::Leave => "leave",
-            Life::Hang => "strict",
-            Life::Onward => "onward",
-        }
-    }
-
-    /// Whether the firmware starts systemd-boot and not surtr, as on a machine
-    /// that has no other boot loader than that of NixOS.
-    fn has_systemd_boot(self) -> bool {
-        matches!(self, Life::Failed | Life::Stuck | Life::Hang)
-    }
-
-    /// The boots in order. Only the boot loader and the state of the machine say
-    /// which system each one starts; the steps check it.
-    fn boots(self) -> &'static [End] {
-        match self {
-            Life::Confirmed => &[
-                End::Shutdown("install"),
-                End::Shutdown("first"),
-                End::Crash("second"),
-                End::Shutdown("crashed"),
-                End::Shutdown("deaf"),
-                // The kernel of `unheard` starts that of `jumped`.
-                End::Jump("jumped"),
-                End::Shutdown(MENU),
-                End::Shutdown("written"),
-            ],
-            Life::Failed => &[
-                End::Shutdown("install"),
-                End::Shutdown("good"),
-                End::Failure("an init that exits", "Epitaph init exited status=0", 10),
-                End::Shutdown("exits"),
-                End::Failure(
-                    "an entry with two files",
-                    "Epitaph init exited status=0",
-                    10,
-                ),
-                End::Shutdown("twice"),
-                End::Failure("a kernel that panics", "Epitaph panic: a crash", 20),
-                End::Shutdown("panics"),
-                End::Shutdown("stays"),
-            ],
-            Life::Stuck => &[
-                End::Shutdown("install"),
-                End::Failure("a target that never comes", "epitaph-root: mounted", 30),
-                End::Shutdown("waits"),
-                // What systemd says before that may be lost, as sulogin first
-                // throws away what a serial line has not sent yet.
-                End::Failure("a mount that fails", "the root account is locked", 40),
-                End::Shutdown("unmounted"),
-                End::Shutdown("uncounted"),
-                End::Shutdown("back"),
-            ],
-            Life::Leave => &[
-                End::Shutdown("install"),
-                End::Crash("leave"),
-                End::Shutdown("left"),
-                End::Shutdown("stayed"),
-                End::Shutdown("returned"),
-                End::Shutdown("newer"),
-                End::Failure("a release whose init hangs", "epitaph-root: mounted", 30),
-                End::Shutdown("hung"),
-            ],
-            Life::Hang => &[
-                End::Shutdown("install"),
-                End::Shutdown("strict"),
-                End::Hang("frozen", Hung::Manager),
-                End::Shutdown("thawed"),
-                End::Hang("locked", Hung::Kernel),
-                End::Shutdown("unlocked"),
-            ],
-            Life::Onward => &[
-                End::Shutdown("install"),
-                End::Crash("onward"),
-                End::Shutdown("again"),
-                End::Shutdown("last"),
-                End::Failure("a check that never passes", "epitaph-root: mounted", 60),
-                End::Shutdown("rejected"),
-            ],
-        }
-    }
-}
-
-pub(super) fn run(boot: &Boot, life: Life, work_dir: &Path, log: &Path) -> Report {
+pub(super) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     let start = Instant::now();
     let mut output = String::new();
-    let result = boots(boot, life, work_dir, &mut output);
+    let result = boots(boot, work_dir, &mut output);
     let _ = fs::write(log, &output);
     let interrupted = super::soak::interrupted();
     let (results, tail) = match result {
@@ -247,44 +93,26 @@ pub(super) fn run(boot: &Boot, life: Life, work_dir: &Path, log: &Path) -> Repor
     }
 }
 
-fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Result<(), String> {
+fn boots(boot: &Boot, work_dir: &Path, output: &mut String) -> Result<(), String> {
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
     let image = work_dir.join("disk.img");
     copy_file(&disk_path(boot.target), &image)?;
-    let step = format!("{}\n", life.first());
-    disk::set_etc(&image, work_dir, &[("installed-life", step.as_bytes())])?;
-    if life.has_systemd_boot() {
-        let program = systemd_boot_path(boot.target);
-        disk::replace_on_esp(&image, &program, &removable(boot.target))?;
-    }
     let vars = prepare_firmware_vars(boot.target, work_dir)?;
     // How long the machine was away already, and since when.
     let mut away: Option<(String, Duration)> = None;
-    for &end in life.boots() {
+    for end in BOOTS {
         let start = Instant::now();
         let name = match end {
-            End::Shutdown(name)
-            | End::Jump(name)
-            | End::Crash(name)
-            | End::Hang(name, _)
-            | End::Failure(name, ..) => name,
+            End::Shutdown(name) | End::Crash(name) | End::Failure(name, ..) => name,
         };
-        let done = match end {
-            End::Hang(..) => format!("installed: {name} hangs"),
-            _ => format!("installed: {name} passed"),
-        };
+        let done = format!("installed: {name} passed");
         let _ = writeln!(output, "== {name}");
-        let ran = until_reset(boot, &image, &vars, name, &done, output)
-            .map_err(|err| format!("{name}: {err}"))?;
-        let (mut console, answers) = (ran.console, ran.answers);
+        let (mut console, answers) =
+            until_reset(boot, &image, &vars, output).map_err(|err| format!("{name}: {err}"))?;
         let took = start.elapsed();
         let passed = match end {
-            End::Shutdown(_) | End::Jump(_) | End::Crash(_) => console.has(&done),
-            End::Hang(..) => {
-                console.has(&done)
-                    && console.has("Epitaph resets, as PID 1 no longer says that it runs")
-            }
+            End::Shutdown(_) | End::Crash(_) => console.has(&done),
             End::Failure(_, cause, _) => console.has(cause) && !console.has("installed: "),
         };
         if !passed {
@@ -306,27 +134,6 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
                 ));
             }
             away = Some((format!("the start of {name}"), took));
-        } else if let End::Hang(_, hung) = end {
-            let since = ran.done.unwrap_or_default();
-            let gone = ran.took.saturating_sub(since);
-            let heard = answers.last.unwrap_or_default().saturating_sub(since);
-            let _ = writeln!(
-                output,
-                "== {name}: the machine reset {:.1} s after {} hung, and sshd answered for {:.1} s of them",
-                gone.as_secs_f32(),
-                hung.as_str(),
-                heard.as_secs_f32()
-            );
-            let limit = WATCHDOG + scaled(FIRMWARE);
-            if gone > limit {
-                return Err(format!(
-                    "{name}: the machine reset after {gone:.1?}, and not within {limit:.0?}"
-                ));
-            }
-            if hung == Hung::Kernel && heard > ECHO {
-                return Err(format!("{name}: sshd answered while the kernel hung"));
-            }
-            away = Some((format!("{} hung", hung.as_str()), gone));
         } else {
             if let Some((since, gone)) = away.take() {
                 let first = answers
@@ -334,31 +141,23 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
                     .ok_or(format!("{name}: sshd never answered"))?;
                 let _ = writeln!(
                     output,
-                    "== NixOS answers {:.1} s after {since}: {:.1} s to the reset and {:.1} s to boot",
+                    "== the machine answers {:.1} s after {since}: {:.1} s to the reset and {:.1} s to boot",
                     (gone + first).as_secs_f32(),
                     gone.as_secs_f32(),
                     first.as_secs_f32()
                 );
-                if first > scaled(NIXOS) {
-                    return Err(format!("{name}: NixOS took {first:.1?} to answer"));
+                if first > scaled(RETURN) {
+                    return Err(format!("{name}: the machine took {first:.1?} to answer"));
                 }
             }
             let silence = answers.silence.unwrap_or_default();
-            // A start without the firmware takes no longer than one with it.
-            let limit = if matches!(end, End::Jump(_)) {
-                NIXOS
-            } else {
-                SILENCE
-            };
-            if silence > scaled(limit) {
+            if silence > scaled(SILENCE) {
                 return Err(format!("{name}: sshd was silent for {silence:.1?}"));
             }
         }
         match end {
-            End::Shutdown(_) | End::Jump(_) => disk::fsck(&image),
-            End::Crash(_) | End::Hang(..) | End::Failure(..) => {
-                disk::recover_copy(&image, work_dir)
-            }
+            End::Shutdown(_) => disk::fsck(&image),
+            End::Crash(_) | End::Failure(..) => disk::recover_copy(&image, work_dir),
         }
         .map_err(|err| format!("{name}: e2fsck found the disk damaged: {err}"))?;
         let _ = writeln!(output, "== {name}: {:.1} s", start.elapsed().as_secs_f32());
@@ -366,28 +165,13 @@ fn boots(boot: &Boot, life: Life, work_dir: &Path, output: &mut String) -> Resul
     Ok(())
 }
 
-/// One boot of the machine.
-struct Ran {
-    console: Console,
-    answers: Answers,
-    /// From the start of the machine until its step said that it was done.
-    done: Option<Duration>,
-    /// From the start of the machine to its reset.
-    took: Duration,
-}
-
 /// Runs the machine until it resets or turns off, either of which ends QEMU.
-/// The step `name` says `done` on the console.
 fn until_reset(
     boot: &Boot,
     image: &Path,
     vars: &Path,
-    name: &str,
-    done: &str,
     output: &mut String,
-) -> Result<Ran, String> {
-    let mut menu = name == MENU;
-    let mut done_after = None;
+) -> Result<(Console, Answers), String> {
     let drive = Drive {
         id: "disk",
         image,
@@ -430,15 +214,6 @@ fn until_reset(
             registers = Some(answer.unwrap_or_else(|err| err));
             heard.1 = Instant::now();
         }
-        if done_after.is_none() && console.has(done) {
-            done_after = Some(start.elapsed());
-        }
-        if menu && console.has(MENU_ENTRY) {
-            menu = false;
-            if let Err(err) = session.stdin.write_all(NEWEST_NIXOS) {
-                break Err(format!("cannot type into the boot menu: {err}"));
-            }
-        }
         if console.has("installed-test failed:") {
             break Err("a check of the step failed".to_string());
         }
@@ -450,7 +225,6 @@ fn until_reset(
             break Err("the machine neither reset nor turned off".to_string());
         }
     };
-    let took = start.elapsed();
     let _ = session.child.kill();
     let _ = session.child.wait();
     while console.poll(&session.rx) {}
@@ -459,12 +233,7 @@ fn until_reset(
         let _ = writeln!(output, "== the CPUs when it last was silent:\n{registers}");
     }
     let answers = probe.stop();
-    stopped.map(|()| Ran {
-        console,
-        answers,
-        done: done_after,
-        took,
-    })
+    stopped.map(|()| (console, answers))
 }
 
 /// When sshd answered during a boot, as somebody at another machine sees it.
@@ -472,8 +241,6 @@ fn until_reset(
 struct Answers {
     /// From the start of the machine to the first answer.
     first: Option<Duration>,
-    /// To the last one.
-    last: Option<Duration>,
     /// The longest time between two answers.
     silence: Option<Duration>,
 }
@@ -492,11 +259,12 @@ impl Probe {
         let thread = thread::spawn(move || {
             let start = Instant::now();
             let mut answers = Answers::default();
+            let mut last = None;
             while !stopped.load(Ordering::Relaxed) {
                 if greets(port) {
                     let now = start.elapsed();
                     answers.first.get_or_insert(now);
-                    let silence = now - answers.last.replace(now).unwrap_or(now);
+                    let silence = now - last.replace(now).unwrap_or(now);
                     answers.silence = answers.silence.max(Some(silence));
                 }
                 thread::sleep(Duration::from_millis(200));

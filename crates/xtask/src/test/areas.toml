@@ -124,15 +124,12 @@ short = [
 x86_64 = [
     "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
     "pressure", "swap", "kexec", "net", "e1000e", "igb", "usbnet", "store",
-    "debug", "firmware", "services", "nixos", "nixos-fallback",
-    "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
-    "nixos-installed-confirmed", "nixos-installed-failed",
-    "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
-    "nixos-installed-onward",
+    "debug", "firmware", "services", "nixos", "nixos-fallback", "nixos-mixed",
+    "nixos-mixed-bash", "default", "crash", "exception", "nixos-installed",
     "nixos-login", "xfstests", "mail-epitaph", "containers",
 ]
 # Emulated. It boots the server that x86_64 has no need to boot twice, and not
-# the installed machines, which take ten minutes each there.
+# the installed machine, whose boots take ten minutes there.
 aarch64 = [
     "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
     "pressure", "swap", "kexec", "net", "e1000e", "igb", "store", "debug",
@@ -437,11 +434,7 @@ paths = [
     "nixos/next-kernel.nix",
     "tests/nixos/installed*",
 ]
-x86_64 = [
-    "nixos-installed-confirmed", "nixos-installed-failed",
-    "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
-    "nixos-installed-onward",
-]
+x86_64 = ["nixos-installed"]
 
 # How the service manager starts another kernel under its services, and what
 # holds that up.
@@ -452,13 +445,13 @@ paths = [
     "userspace/init/src/tools/kexec.rs",
     "userspace/init/src/tools/next_kernel.rs",
 ]
-x86_64 = ["nixos-installed-onward"]
+x86_64 = ["nixos-installed"]
 
 # The machines of which the module names what Epitaph lacks. Only the build of
 # this boot looks at them.
 [area.unsupported]
 paths = ["tests/nixos/unsupported.nix"]
-x86_64 = ["nixos-installed-confirmed"]
+x86_64 = ["nixos-installed"]
 
 # What Linux has beside its own programs, which its kernel comes without.
 [area.linux]

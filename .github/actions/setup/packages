@@ -8,7 +8,7 @@
 #     Prints a digest of all that they are made from.
 #   packages keep <directory>
 #     Builds them. Writes as a binary cache what cache.nixos.org has not of them,
-#     of the flake's inputs and of the systems of the `nixos-installed` boots, and
+#     of the flake's inputs and of the systems of the `nixos-installed` boot, and
 #     to `paths` the name and store path of each.
 #   packages path <name>
 #     Prints the store path of one, which `cargo xtask` also takes from the file
@@ -19,12 +19,12 @@ set -euo pipefail
 
 # All that Nix reads for them. `keep` evaluates a copy that has nothing else, so
 # it fails if something is missing here. What is left out goes into no package, but
-# into the host tests and the disk of the `nixos-installed` boots.
+# into the host tests and the disk of the `nixos-installed` boot.
 sources=(
   flake.nix flake.lock nixos tests/nixos
   ':!nixos/evaluation-tests.nix' ':!nixos/test_*.py'
   ':!tests/nixos/installed.nix' ':!tests/nixos/installed.sh'
-  ':!tests/nixos/unsupported.nix' ':!tests/nixos/test_entries.py'
+  ':!tests/nixos/unsupported.nix'
   userspace/init/pam.c userspace/init/units
   userspace/tests/linux-cc.nix userspace/tests/xfstests/uring.nix
   userspace/tests/{liburing,libfuse,ltp,mail}
@@ -32,8 +32,8 @@ sources=(
 actions=.github/actions
 arch=$(uname -m)
 
-# Builds the systems of the `nixos-installed` boots, and prints the store paths of
-# all that they are made from. The boots have the programs of a run in them, for
+# Builds the systems of the `nixos-installed` boot, and prints the store paths of
+# all that they are made from. The boot has the programs of a run in them, for
 # which empty files stand in here, as only the last steps of a system depend on
 # them. The files of these systems are not in the key: most of it stays the same
 # when they change, and a run builds the rest itself.
@@ -42,7 +42,7 @@ installed() {
   files=$(mktemp -d)
   programs=$files/epitaph-1.2.3
   mkdir -p "$programs/lib/epitaph"
-  touch "$programs"/{kernel.elf,loader.efi,lib/epitaph/init,initrd}
+  touch "$programs"/{kernel,kernel.elf,loader.efi,lib/epitaph/init,initrd}
   programs=$(nix-store --add "$programs")
   system=$(nix build --no-link --print-out-paths --impure --file tests/nixos/installed.nix \
     --argstr target "$arch-linux" --argstr package "$programs" \

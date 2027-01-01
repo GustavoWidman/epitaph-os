@@ -1,4 +1,4 @@
-//! The disk of the `nixos-installed` boots: a machine with surtr on an
+//! The disk of the `nixos-installed` boot: a machine with systemd-boot on an
 //! ESP and NixOS on ext4, whose store also has the generations that
 //! `tests/nixos/installed.nix` describes. See docs/installed.md.
 
@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use crate::commands::{package, Compilers, Part};
+use crate::commands::{package, unite, Compilers, Part};
 use crate::disk::{add_esp, make_once, write_disk, write_file, Size, MIB};
 use crate::elf::change_build_id;
-use crate::image::surtr_path;
 use crate::initramfs::build_disk_initramfs;
 use crate::linux_modules;
 use crate::nix_store::{self, closure, registration};
@@ -25,18 +24,9 @@ const ROOM: u64 = 512 * MIB;
 const TEST: &str = "var/lib/installed-test";
 /// The generation of the first boot.
 const FIRST: &str = "plain";
-/// Fails to build, as a generation with a broken half for Epitaph does.
-const BROKEN: &str = r#"derivation {
-  name = "broken";
-  system = builtins.currentSystem;
-  builder = "/bin/sh";
-  args = [ "-c" "exit 1" ];
-}
-"#;
 
 /// The generations that do not evaluate, with what the message has.
-const REFUSED: [(&str, &str); 4] = [
-    ("unusable", "Epitaph's half is unusable"),
+const REFUSED: [(&str, &str); 3] = [
     ("limited", "configurationLimit"),
     ("luks-needed", "cannot mount fileSystems.\"/data\""),
     ("luks-unnamed", "cannot open the LUKS device data"),
@@ -46,20 +36,9 @@ pub(crate) fn disk_path(target: Target) -> PathBuf {
     build_dir(target).join("nixos-installed.img")
 }
 
-/// The systemd-boot of the first generation, for a boot that starts through it.
-pub(crate) fn systemd_boot_path(target: Target) -> PathBuf {
-    build_dir(target).join("installed/systemd-boot.efi")
-}
-
-/// What the firmware starts from the ESP.
-pub(crate) fn removable(target: Target) -> String {
-    format!("/EFI/BOOT/{}", target.boot_binary_name())
-}
-
-/// Builds the disk. With `checks_all`, also fails if the module takes or refuses
-/// another machine than it should, which takes Nix half a minute to evaluate and
-/// is the same for every boot.
-pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), String> {
+/// Builds the disk. Also fails if the module takes or refuses another machine
+/// than it should.
+pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
     let target = compilers.target;
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
@@ -97,6 +76,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
         fs::write(&file, bytes)
             .map_err(|err| format!("failed to change {}: {err}", file.display()))?;
     }
+    unite(&release)?;
     let (programs, release, initrd) = (add(&programs)?, add(&release)?, add(&initrd)?);
 
     let arguments = [
@@ -117,15 +97,10 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
         &initrd,
     ];
     let systems = nix_store::build_with(&[&arguments[..], &["systems"]].concat())?;
-    if checks_all {
-        for (generation, reason) in REFUSED {
-            refuses(&arguments, generation, reason)?;
-        }
-        names_the_unsupported(&arguments)?;
-        for claim in ["packages", "restarts", "luks"] {
-            evaluates(&arguments, claim)?;
-        }
+    for (generation, reason) in REFUSED {
+        refuses(&arguments, generation, reason)?;
     }
+    names_the_unsupported(&arguments)?;
 
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
@@ -159,12 +134,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
         format!("{profiles}-1-link"),
         Node::symlink(path_as_str(&first)?),
     );
-    for (name, text) in [
-        ("step", "install\n"),
-        ("history", ""),
-        ("history.copy", ""),
-        ("broken.nix", BROKEN),
-    ] {
+    for (name, text) in [("step", "install\n"), ("history", ""), ("history.copy", "")] {
         tree.insert(format!("{TEST}/{name}"), Node::file(0o644, text));
     }
     tree.insert(
@@ -185,12 +155,13 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
     let loader = dir.join("loader.conf");
     write_file(&loader, b"default plain.conf\ntimeout 0\n")?;
     let kernel = required_env(target.linux_kernel_env())?;
-    let program = target.boot_binary_name().to_lowercase();
-    let systemd_boot = first.join(format!("systemd/lib/systemd/boot/efi/systemd-{program}"));
-    copy(&systemd_boot, &systemd_boot_path(target))?;
-    let (surtr, removable) = (surtr_path(target)?, removable(target));
+    let program = target.boot_binary_name();
+    let systemd_boot = first.join(format!(
+        "systemd/lib/systemd/boot/efi/systemd-{}",
+        program.to_lowercase()
+    ));
     let esp: [(&Path, &str); 5] = [
-        (&surtr, &removable),
+        (&systemd_boot, &format!("/EFI/BOOT/{program}")),
         (&kernel, "/EFI/plain/linux"),
         (&initramfs, "/EFI/plain/initrd"),
         (&entry, "/loader/entries/plain.conf"),
@@ -251,16 +222,6 @@ fn names_the_unsupported(arguments: &[&str]) -> Result<(), String> {
             "the module says something else of some machines: {wrong}{}",
             String::from_utf8_lossy(&output.stderr)
         )),
-    }
-}
-
-/// Some values of `tests/nixos/installed.nix` evaluate only if what the file
-/// says of them is so.
-fn evaluates(arguments: &[&str], claim: &str) -> Result<(), String> {
-    let output = eval(arguments, &[claim, "--json"])?;
-    match output.status.success() {
-        true => Ok(()),
-        false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
     }
 }
 

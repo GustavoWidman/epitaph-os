@@ -226,7 +226,6 @@ pub const fn memory_type_is_ram(memory_type: u32) -> bool {
 /// The most characters of the command line that the loader has room for. It
 /// shares a page with `BootInfo`, the place of the initramfs and the random
 /// seed.
-/// `nixos/installed/entries.py` writes no longer one.
 pub const COMMAND_LINE_MAX: usize =
     PAGE_SIZE as usize - size_of::<BootInfo>() - size_of::<BootRange>() - SEED_MAX;
 
@@ -276,16 +275,6 @@ mod tests {
             assert!(!range(memory_type, UEFI_MEMORY_WB).is_usable());
         }
         assert!(range(UEFI_MEMORY_TYPE_CONVENTIONAL, UEFI_MEMORY_WB).is_usable());
-    }
-
-    #[test]
-    fn the_installer_knows_the_longest_command_line() {
-        let installer = include_str!("../../../nixos/installed/entries.py");
-        let value = installer
-            .lines()
-            .find_map(|line| line.strip_prefix("COMMAND_LINE_MAX = "))
-            .and_then(|value| value.parse().ok());
-        assert_eq!(value, Some(COMMAND_LINE_MAX));
     }
 
     #[test]

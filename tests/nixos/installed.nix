@@ -1,8 +1,7 @@
-# The generations of the `nixos-installed` boots, a machine with systemd-boot.
-# `plain` is NixOS alone. `one`, `two`, `follows` and `overtakes` have Epitaph
-# beside it. Epitaph fails in each of the others in a way of its own, while NixOS
-# starts from all of them. `newer`, `overtakes`, `brief` and `hangs` have another
-# release of Epitaph. The boots are in crates/xtask/src/test/installed.rs.
+# The generations of the `nixos-installed` boot, a machine with systemd-boot.
+# `plain` is NixOS on Linux, and the others run on Epitaph. No boot of `hangs` and
+# `rejected` is ever confirmed, and `two` has another release of Epitaph. The
+# boots are in crates/xtask/src/test/installed.rs.
 {
   target,
   # What `cargo xtask package` makes.
@@ -15,19 +14,22 @@
 let
   epitaph = builtins.getFlake "git+file://${toString ../..}";
   host = epitaph.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
-  machine = name: more: (epitaph.lib.nixos {
+  generation = modules: name: more: (epitaph.lib.nixos {
     system = builtins.currentSystem;
     inherit target;
-    modules = [ ../../nixos/installed ../../nixos/register.nix base report more {
+    modules = modules ++ [ ../../nixos/register.nix base report more {
       environment.etc."test-generation".text = name;
     } ];
   }).config.system.build.toplevel;
-
-  base = { config, lib, pkgs, ... }: {
+  machine = generation [ ../../nixos/installed {
     boot.epitaph = {
       package = builtins.storePath package;
       deadline = 900;
     };
+    zramSwap.enable = true;
+  } ];
+
+  base = { config, lib, pkgs, ... }: {
     boot.loader.systemd-boot.enable = true;
     boot.loader.efi.canTouchEfiVariables = true;
     boot.loader.timeout = 0;
@@ -90,13 +92,10 @@ let
       };
       path = [
         config.nix.package.out
-        config.programs.ssh.package
         pkgs.coreutils
         pkgs.diffutils
         pkgs.gnugrep
         pkgs.iproute2
-        pkgs.iptables
-        pkgs.nftables
         pkgs.util-linux
         "/run/current-system/sw"
       ];
@@ -127,175 +126,43 @@ let
       '';
     };
   };
-  installed = {
-    boot.epitaph.enable = true;
-    # The Linux of the test has no zram.
-    boot.epitaph.configuration.zramSwap.enable = true;
-    # It comes after the module's own checks. The steps hold a boot back with
-    # either of the files.
-    boot.epitaph.confirm = ''
-      touch /run/host-check
-      [ ! -e /run/hold ]
-      [ ! -e /var/lib/installed-test/hold ]
-    '';
-  };
-  follows = {
-    imports = [ installed ];
-    boot.epitaph.nextKernelOnSwitch = true;
-  };
-  other = { lib, ... }: { boot.epitaph.package = lib.mkForce (builtins.storePath release); };
-  # Has the script stand in for the service manager.
-  init = pkgs: script: ''
-    ln -sfn ${pkgs.runCommandLocal "other-programs" { } ''
-      mkdir "$out"
-      ln -s ${pkgs.writeShellScript "init" script} "$out/init"
-    ''} "$out/epitaph-programs"
-  '';
-  # multi-user.target never comes.
-  waits = { lib, pkgs, ... }: {
-    imports = [ installed ];
-    boot.epitaph.deadline = lib.mkForce 30;
-    boot.epitaph.configuration.systemd.services.forever = {
-      requiredBy = [ "multi-user.target" ];
-      before = [ "multi-user.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        TimeoutStartSec = "infinity";
-        ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-      };
-    };
-  };
+  # It comes after the module's own checks.
+  checked.boot.epitaph.confirm = "touch /run/host-check";
 in
 rec {
   systems = host.linkFarm "nixos-installed" {
-    plain = machine "plain" { };
-    one = machine "one" installed;
-    two = machine "two" { imports = [ installed ]; boot.epitaph = { watchdog = null; patience = 15; }; };
-    # The first hang after a confirmation leads to NixOS.
-    strict = machine "strict" { imports = [ installed ]; boot.epitaph = { watchdog = 30; restarts = 0; }; };
-    newer = machine "newer" { imports = [ installed other ]; };
-    # A switch to either starts its kernel. Each has one of its own.
-    follows = machine "follows" follows;
-    overtakes = machine "overtakes" { imports = [ follows other ]; };
-    # Its boot has to be confirmed within 40 seconds, or the service manager
-    # restarts the machine.
-    brief = machine "brief" ({ lib, ... }: {
-      imports = [ installed other ];
-      boot.epitaph.deadline = lib.mkForce 60;
-    });
-
-    # The service manager ends as soon as it starts.
-    exits = machine "exits" ({ lib, pkgs, ... }: {
-      imports = [ installed ];
-      boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter (init pkgs "exit 0");
-    });
-
-    panics = machine "panics" {
-      imports = [ installed ];
-      boot.epitaph.configuration.systemd.services.panic = {
-        requiredBy = [ "multi-user.target" ];
-        before = [ "multi-user.target" ];
-        serviceConfig.Type = "oneshot";
-        script = "echo c > /proc/sysrq-trigger";
-      };
-    };
-
-    waits = machine "waits" waits;
-    # A filesystem that the machine needs is not there, which ends in emergency
-    # mode. No check of the configuration's own notices.
-    unmounted = machine "unmounted" ({ lib, ... }: {
-      boot.epitaph = {
-        enable = true;
-        confirm = lib.mkForce "true";
-        deadline = lib.mkForce 40;
-        configuration.fileSystems."/data" = {
-          device = "/dev/disk/by-label/absent";
-          fsType = "ext4";
-          options = [ "x-systemd.device-timeout=3s" ];
-        };
-      };
-    });
+    plain = generation [ ] "plain" { };
+    # Its service manager does nothing.
     hangs = machine "hangs" ({ lib, pkgs, ... }: {
-      imports = [ installed other ];
       boot.epitaph.deadline = lib.mkForce 30;
-      boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter (init pkgs "while :; do :; done");
+      system.systemBuilderCommands = lib.mkAfter ''
+        ln -sfn ${pkgs.runCommandLocal "other-programs" { } ''
+          mkdir "$out"
+          ln -s ${pkgs.writeShellScript "init" "while :; do :; done"} "$out/init"
+        ''} "$out/epitaph-programs"
+      '';
+    });
+    one = machine "one" checked;
+    # A switch to it starts its kernel.
+    two = machine "two" ({ lib, ... }: {
+      imports = [ checked ];
+      boot.epitaph.package = lib.mkForce (builtins.storePath release);
+      boot.epitaph.nextKernelOnSwitch = true;
+    });
+    rejected = machine "rejected" ({ lib, ... }: {
+      boot.epitaph = { confirm = "false"; deadline = lib.mkForce 30; };
     });
   };
 
-  # A switch would have no entry of NixOS for a moment.
-  limited = machine "limited" {
-    imports = [ installed ];
-    boot.loader.systemd-boot.configurationLimit = 1;
-  };
-
-  # LUKS devices that NixOS's initrd opens. Epitaph starts without one of which
-  # it needs nothing.
-  volume = more: {
-    imports = [ installed more ];
+  # There would be no generation to return to.
+  limited = machine "limited" { boot.loader.systemd-boot.configurationLimit = 1; };
+  # LUKS devices that NixOS's initrd opens.
+  luks-needed = machine "luks-needed" {
     boot.initrd.luks.devices.data.device = "/dev/sdb";
+    fileSystems."/data" = { device = "/dev/mapper/data"; fsType = "ext4"; };
   };
-  mapped = options: {
-    fileSystems."/data" = { inherit options; device = "/dev/mapper/data"; fsType = "ext4"; };
-  };
-  luks = map (more: (machine "luks" (volume more)).outPath) [
-    (mapped [ "nofail" ])
-    # Epitaph has no such filesystem and leaves it out.
-    ({ lib, ... }: {
-      fileSystems."/data" = { device = "/dev/disk/by-id/dm-name-data"; fsType = "xfs"; };
-      boot.epitaph.configuration.fileSystems."/data".enable = lib.mkForce false;
-    })
-    {
-      swapDevices = [ { device = "/dev/mapper/data"; } ];
-      boot.epitaph.configuration = { lib, ... }: { swapDevices = lib.mkForce [ ]; };
-    }
-  ];
-  luks-needed = machine "luks-needed" (volume (mapped [ "defaults" ]));
   # Nothing says what is on it, which may be the root.
-  luks-unnamed = machine "luks-unnamed" (volume { });
-
-  # Evaluates if both halves of a machine have one set of packages, and if
-  # Epitaph's has another one with an overlay of its own.
-  packages = map (own: (import "${epitaph.inputs.nixpkgs}/nixos/lib/eval-config.nix" {
-    system = null;
-    modules = [ ../../nixos/installed base installed {
-      # The other generations get packages that this host can build.
-      nixpkgs.hostPlatform = target;
-      nixpkgs.overlays = [ (_: _: { ofMachine = true; }) ];
-      boot.epitaph.configuration = { lib, options, pkgs, ... }: {
-        nixpkgs.overlays = lib.mkIf own [ (_: _: { ofEpitaph = true; }) ];
-        assertions = [
-          {
-            assertion = own ==
-              ((lib.modules.mergeAttrDefinitionsWithPrio options._module.args).pkgs.highestPrio
-                == lib.modules.defaultOverridePriority);
-            message = "nixpkgs is evaluated ${if own then "once" else "twice"}";
-          }
-          {
-            assertion = pkgs ? ofMachine && pkgs ? ofEpitaph == own;
-            message = "the packages lack an overlay or have one too many";
-          }
-        ];
-      };
-    } ];
-  }).config.system.build.toplevel.drvPath) [ false true ];
-
-  # Evaluates if the service that confirms a boot gets the number of restarts.
-  restarts = map ({ expected, set }: (machine "restarts" {
-    imports = [ installed ];
-    boot.epitaph = set // {
-      configuration = { config, lib, ... }: {
-        assertions = [ {
-          assertion = lib.hasSuffix " confirm ${toString expected}\n"
-            config.systemd.services.epitaph-confirm.script;
-          message = "the service does not confirm with ${toString expected} restarts";
-        } ];
-      };
-    };
-  }).drvPath) [
-    { expected = 0; set.restarts = 0; }
-    { expected = 1; set.restarts = 1; }
-    { expected = 3; set = { }; }
-  ];
+  luks-unnamed = machine "luks-unnamed" { boot.initrd.luks.devices.data.device = "/dev/sdb"; };
 
   # The machines of which the module says something else than it should.
   unsupported = import ./unsupported.nix {
@@ -303,13 +170,5 @@ rec {
       system = builtins.currentSystem;
       inherit target modules;
     };
-  };
-
-  # NixOS evaluates and Epitaph's half does not.
-  unusable = machine "unusable" {
-    imports = [ installed ];
-    boot.epitaph.configuration.assertions = [
-      { assertion = false; message = "Epitaph's half is unusable"; }
-    ];
   };
 }

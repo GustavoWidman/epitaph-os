@@ -5,11 +5,14 @@
 use std::env::consts::ARCH;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use epitaph_boot::pe::{self, Place};
 use unit::entries::{self, Entry};
+
+use crate::sys;
 
 /// Where the EFI system partition may be mounted, in systemd's order.
 const PARTITIONS: [&str; 3] = ["/efi", "/boot", "/boot/efi"];
@@ -52,15 +55,16 @@ pub fn load_default(programs: Programs) -> Result<(), String> {
 
 pub fn find_default() -> Result<Next, String> {
     let menu = Menu::read()?;
-    let entry = entries::default(&menu.config, &menu.entries)?;
-    menu.next(entry).map_err(|problem| {
+    let entry = entries::default(&menu.config, &menu.entries);
+    let next = entry.and_then(|entry| menu.next(entry));
+    next.map_err(|problem| {
         let Some(spent) = entries::spent(&menu.config, &menu.entries) else {
             return problem;
         };
+        let id = &spent.id;
         format!(
-            "{problem}\nThe entry {} would come first, but it has no try left. On an installed \
-             machine, nixos-rebuild switch gives it one.",
-            spent.id
+            "{problem}\nThe entry {id} would come first, but it has no try left. `bootctl \
+             set-oneshot {id}` has the firmware start it once more."
         )
     })
 }
@@ -109,12 +113,36 @@ impl Menu {
     }
 
     fn next(&self, entry: &Entry) -> Result<Next, String> {
+        let has_kernel = |path: &str| {
+            let program = fs::read(at(self.partition, path));
+            program.is_ok_and(|program| pe::section(&program, pe::KERNEL, Place::File).is_some())
+        };
         Ok(Next {
             entry: entry.id.clone(),
-            options: entry.kernel(ARCH)?,
+            options: entry.kernel(ARCH, has_kernel)?,
             partition: self.partition,
         })
     }
+}
+
+/// The file that a boot entry names by `path`.
+fn at(partition: &Path, path: &str) -> PathBuf {
+    partition.join(path.trim_start_matches('/'))
+}
+
+/// A file with the kernel of `program`, if that is an EFI program with one in
+/// it, and else `program` itself.
+fn kernel_of(mut program: File) -> io::Result<File> {
+    let mut bytes = Vec::new();
+    program.read_to_end(&mut bytes)?;
+    let Some(kernel) = pe::section(&bytes, pe::KERNEL, Place::File) else {
+        program.rewind()?;
+        return Ok(program);
+    };
+    let mut file = File::from(sys::memfd("kernel")?);
+    file.write_all(kernel)?;
+    file.rewind()?;
+    Ok(file)
 }
 
 impl Next {
@@ -136,14 +164,15 @@ impl Next {
     /// Its own file and that of its initramfs.
     pub fn files(&self) -> Result<(File, Option<File>), String> {
         let options = &self.options;
-        let at = |path: &str| self.partition.join(path.trim_start_matches('/'));
-        let open = |path: &Path| {
-            File::open(path).map_err(|error| format!("Cannot open {}: {error}", path.display()))
+        let open = |path: &str| {
+            let path = at(self.partition, path);
+            File::open(&path).map_err(|error| format!("Cannot open {}: {error}", path.display()))
         };
-        let kernel = open(&at(&options.kernel))?;
-        let initramfs = match File::open(at(&options.initramfs)) {
+        let kernel = kernel_of(open(&options.kernel)?)
+            .map_err(|error| format!("Cannot read {}: {error}", options.kernel))?;
+        let initramfs = match File::open(at(self.partition, &options.initramfs)) {
             Err(error) if error.kind() == ErrorKind::NotFound && !options.needs_initramfs => None,
-            _ => Some(open(&at(&options.initramfs))?),
+            _ => Some(open(&options.initramfs)?),
         };
         Ok((kernel, initramfs))
     }

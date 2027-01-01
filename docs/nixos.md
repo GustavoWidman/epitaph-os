@@ -126,7 +126,7 @@ A file system in `/etc/fstab` with a pass number above 0, as NixOS writes unless
 
 `autoResize = true`, which is `x-systemd.growfs`, has `systemd-growfs@.service` grow the file system to the size of its device after the mount, and `systemd-growfs-root.service` that of the root. Both run systemd's `systemd-growfs`. Epitaph's kernel grows ext4 and no other type, for which the unit fails, and an ext4 only as far as [the blocks reserved for its group descriptors](architecture.md) go. With `boot.growPartition = true`, `growpart` makes the partition of the root longer first.
 
-The log of the boot names each option of `/etc/fstab` that has no effect, and so do the warnings of a build with `boot.epitaph.enable`. Of those for systemd these are left: `x-systemd.graceful-option`, `x-systemd.pcrfs`, `x-systemd.rw-only` and `x-systemd.validatefs`.
+The log of the boot names each option of `/etc/fstab` that has no effect, and so do the warnings of a build for [a machine's own disk](installed.md). Of those for systemd these are left: `x-systemd.graceful-option`, `x-systemd.pcrfs`, `x-systemd.rw-only` and `x-systemd.validatefs`.
 
 ### Default boot ordering
 
@@ -170,14 +170,14 @@ PID 1 has the kernel send it `SIGINT` for the keys and starts `ctrl-alt-del.targ
 
 While a kernel is loaded with `kexec_file_load`, `systemctl reboot` and `reboot` stop the units as always and then start that kernel instead of the firmware. `systemctl kexec` does the same. If no kernel is loaded, it first loads the one that systemd-boot would start by itself, with the initramfs and the command line of its entry. `systemctl reboot --force` always goes through the firmware. A unit's `SuccessAction=`, `FailureAction=` and similar take `kexec` and `kexec-force`, and PID 1 takes `SIGRTMIN+6` for `kexec.target`. If the kernel is gone by the time the units have stopped, the machine restarts through the firmware. [boot.md](boot.md#starting-another-kernel) says what kernels can be loaded and what happens to the machine.
 
-To find that entry, `systemctl kexec` reads `loader/loader.conf` and `loader/entries` on the first of `/efi`, `/boot` and `/boot/efi` that has them. As in systemd-boot, the entry that `preferred` matches comes first unless its count of tries is at zero, and then the one that `default` matches. The kernel and the initramfs are those that Epitaph's loader would read: the files in `epitaph.kernel=` and `epitaph.initramfs=`, or else the loader's own defaults. The command line is that of the entry with `epitaph.kexec` added. The command fails and the machine keeps running if
+To find that entry, `systemctl kexec` reads `loader/loader.conf` and `loader/entries` on the first of `/efi`, `/boot` and `/boot/efi` that has them. As in systemd-boot, the entry that `preferred` matches comes first unless its count of tries is at zero, and then the one that `default` matches. The kernel and the initramfs are those that Epitaph's loader would take: [the kernel in the loader's own file](boot.md#loader-and-kernel-in-one-file) and the `initrd` of the entry, or else the loader's own defaults. The command line is that of the entry with `epitaph.kexec` added. The command fails and the machine keeps running if
 
 - neither setting matches an entry, or one matches several, where systemd-boot goes by the order of its menu,
 - a setting starts with `@`, such as `@saved`,
 - the entry starts another system, such as NixOS on Linux, which needs the firmware,
-- the kernel or the initramfs that the entry names is missing.
+- the kernel or the initramfs that the entry names is missing, or the entry has more than one `initrd`.
 
-It does not know of a choice in an EFI variable, such as that of `bootctl set-oneshot`, because Epitaph has no access to those.
+It does not know of a choice in an EFI variable, such as that of `bootctl set-oneshot`.
 
 ### A new kernel under the running services
 

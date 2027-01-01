@@ -9,7 +9,6 @@ use clap::ValueEnum;
 use super::disks::Disks;
 use super::expect::{self, Script};
 use super::host_console::LAST_WORDS_TEST;
-use super::installed::Life;
 use crate::commands::{scaled, DiskDevice, Flavor, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
 use crate::net::Cable;
@@ -1423,8 +1422,8 @@ pub(crate) enum BootKind {
     /// Two boots, of which the second looks at what a power cut would have
     /// left after each flush of the first.
     Replay(Crash),
-    /// A machine that boots NixOS and Epitaph in turn from its own disk.
-    Installed(Life),
+    /// A machine with NixOS that gets Epitaph on its own disk.
+    Installed,
 }
 
 impl BootKind {
@@ -1685,7 +1684,7 @@ impl Boot<'_> {
                 let patience = self.variant.disks.map_or(Duration::ZERO, Disks::patience);
                 times * image.boot_timeout() + patience
             }
-            BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
+            BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed => {
                 Image::Default.boot_timeout()
             }
             BootKind::Replay(_) => Image::Xfstests.boot_timeout(),
@@ -1747,7 +1746,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(_) => self.disk_path().is_some(),
             BootKind::Exception(_) => false,
-            BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed(_) => true,
+            BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed => true,
         }
     }
 
@@ -1765,7 +1764,7 @@ impl Boot<'_> {
                 None => format!("boot::{}", image.as_str()),
             },
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
-            BootKind::Installed(life) => format!("boot::{}", life.as_str()),
+            BootKind::Installed => "boot::nixos-installed".to_string(),
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
                 // One boot of a replay test takes many seeds.
                 let (kind, seed) = match self.kind {
@@ -2206,20 +2205,20 @@ pub(crate) fn boots<'a>(
                 }));
             }
             if kernel == Kernel::Epitaph {
-                boots.extend(Life::ALL.map(|life| Boot {
+                boots.push(Boot {
                     kernel,
                     target,
                     accel,
                     cpus: DEFAULT_CPUS,
                     disk: DiskDevice::VirtioBlk,
-                    kind: BootKind::Installed(life),
+                    kind: BootKind::Installed,
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
                     without: Vec::new(),
                     shared: Vec::new(),
                     variant: Variant::default(),
-                }));
+                });
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,
