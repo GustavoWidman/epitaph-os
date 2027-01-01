@@ -109,7 +109,7 @@ class Choice(unittest.TestCase):
         script = "nixos/test_evaluation.py"
         for path in (
             "nixos/home.nix", "nixos/installed/default.nix", "nixos/evaluation-tests.nix", script,
-            "nixos/activation.py", "tests/nixos/beside.nix", "tests/nixos/test_activation.py",
+            "nixos/activation.py", "tests/nixos/unsupported.nix", "tests/nixos/test_activation.py",
             "userspace/init/pam.c", "userspace/init/units/epitaph-next-kernel.service",
         ):
             with self.subTest(path):

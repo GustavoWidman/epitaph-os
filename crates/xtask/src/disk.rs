@@ -788,23 +788,6 @@ pub(crate) fn fsck(image: &Path) -> Result<(), String> {
     e2fsck(&filesystem(image)?, "-fn", &[0])
 }
 
-/// Only the write through the shared bind should have reached the disk.
-pub(crate) fn check_beside(image: &Path) -> Result<(), String> {
-    fsck(image)?;
-    let contents = debugfs(
-        &filesystem(image)?,
-        false,
-        "cat /srv/beside/written\nls -p /etc\n",
-    )?;
-    if !contents.lines().any(|line| line == "persistent") {
-        return Err("missing shared write under /srv/beside".into());
-    }
-    if contents.contains("/beside-volatile/") {
-        return Err("overlay write reached /etc on disk".into());
-    }
-    Ok(())
-}
-
 /// Recovers a copy of the filesystem on the disk at `image` with
 /// `e2fsck -fy`, as after a crash, in `scratch`: replays its journal and
 /// frees its orphans. Anything else it would fix, any question it answers

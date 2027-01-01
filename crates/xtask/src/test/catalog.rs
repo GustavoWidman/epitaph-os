@@ -133,8 +133,6 @@ pub(crate) enum Image {
     /// The compiled NixOS system of `nixos/`. Epitaph mounts its disk
     /// directly. A service runs the tests under `userspace/tests/nixos`.
     Nixos,
-    /// The compiled disk with a temporary overlay and shared state.
-    NixosBeside,
     /// A second copy of the compiled disk with a rejected firewall batch.
     NixosFallback,
     /// The activation compiler hands part of this boot to Bash.
@@ -164,7 +162,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 37] = [
         Self::Ktest,
         Self::User,
         Self::Rust,
@@ -191,7 +189,6 @@ impl Image {
         Self::Firmware,
         Self::Services,
         Self::Nixos,
-        Self::NixosBeside,
         Self::NixosFallback,
         Self::NixosMixed,
         Self::NixosMixedBash,
@@ -233,7 +230,6 @@ impl Image {
             Self::Firmware => "firmware",
             Self::Services => "services",
             Self::Nixos => System::Epitaph.suite(),
-            Self::NixosBeside => "nixos-beside",
             Self::NixosFallback => "nixos-fallback",
             Self::NixosMixed => System::Mixed.suite(),
             Self::NixosMixedBash => System::MixedBash.suite(),
@@ -277,7 +273,7 @@ impl Image {
             Self::Debug => Some("debug"),
             Self::Firmware => Some("firmware"),
             Self::Services => Some("services"),
-            Self::NixosBeside | Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
+            Self::NixosFallback | Self::NixosMixed | Self::NixosMixedBash => {
                 Some(System::Epitaph.suite())
             }
             Self::Nixos
@@ -312,12 +308,9 @@ impl Image {
 
     fn runs_on(self, kernel: Kernel) -> bool {
         match self {
-            Self::Ktest
-            | Self::Cairn
-            | Self::Kexec
-            | Self::NixosLogin
-            | Self::NixosBeside
-            | Self::Containers => kernel == Kernel::Epitaph,
+            Self::Ktest | Self::Cairn | Self::Kexec | Self::NixosLogin | Self::Containers => {
+                kernel == Kernel::Epitaph
+            }
             _ => true,
         }
     }
@@ -360,7 +353,6 @@ impl Image {
             | Self::Apps
             | Self::Debug
             | Self::Firmware
-            | Self::NixosBeside
             | Self::NixosFallback
             | Self::NixosMixed
             | Self::NixosMixedBash
@@ -491,9 +483,7 @@ impl Image {
             | Self::Xfstests
             | Self::Debug
             | Self::Firmware => Some(store_image_path(target, self.as_str())),
-            Self::Nixos | Self::NixosBeside | Self::NixosFallback => {
-                Some(nixos::disk_path(target, System::Epitaph))
-            }
+            Self::Nixos | Self::NixosFallback => Some(nixos::disk_path(target, System::Epitaph)),
             Self::NixosMixed => Some(nixos::disk_path(target, System::Mixed)),
             Self::NixosMixedBash => Some(nixos::disk_path(target, System::MixedBash)),
             Self::NixosLogin => Some(store_image_path(target, self.as_str())),
@@ -558,7 +548,6 @@ impl Image {
             Self::Firmware => &["firmware::fsck"],
             Self::Services => &[SHUTDOWN_TEST, CONSOLE_TEST],
             Self::Nixos => &["nixos::fsck"],
-            Self::NixosBeside => &["nixos::beside_disk"],
             Self::Server => &["server::fsck"],
             Self::ServerEpitaph => &["server-epitaph::fsck"],
             Self::Mail => &["mail::fsck"],
@@ -587,10 +576,6 @@ impl Image {
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
-            Self::NixosBeside => vec![
-                ("test-beside.sh", include_str!("../../../../tests/nixos/beside.sh").into()),
-                ("test-run", "beside /bin/sh /etc/test-beside.sh\n".into()),
-            ],
             Self::NixosMixed => vec![
                 ("test-program-invalid.json", "[1,".into()),
                 (
@@ -798,7 +783,6 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::NixosBeside => vec!["nixos::beside".into()],
             Self::NixosMixed => vec![
                 "nixos::native_accounts".into(),
                 "nixos::legacy_binsh".into(),
@@ -1469,7 +1453,6 @@ impl BootKind {
                 self,
                 Self::Image(
                     Image::Nixos
-                        | Image::NixosBeside
                         | Image::NixosFallback
                         | Image::NixosMixed
                         | Image::NixosMixedBash
@@ -2023,7 +2006,6 @@ impl Suites {
             | Image::Swap
             | Image::Kexec
             | Image::NixosLogin
-            | Image::NixosBeside
             | Image::NixosFallback
             | Image::NixosMixed
             | Image::NixosMixedBash

@@ -893,14 +893,13 @@ fn spare(boot: &mut Boot, is_skipped: impl Fn(&str) -> bool) {
 
 /// Tests that run only together: what the host does and the guest's end of it,
 /// and a step with the one before.
-const PAIRS: [[&str; 2]; 10] = [
+const PAIRS: [[&str; 2]; 9] = [
     ["disk::vfat_host", "disk::vfat"],
     ["usbnet::hostfwd_host", "usbnet::hostfwd"],
     ["e1000e::hostfwd_host", "e1000e::hostfwd"],
     ["igb::hostfwd_host", "igb::hostfwd"],
     [net::HOSTFWD_TEST, "net::hostfwd"],
     ["console::console_input", "ktest::console::echo"],
-    ["nixos::beside_disk", "nixos::beside"],
     ["nixos::switch_home", "nixos::switch_home_back"],
     ["nixos::switch_scripts", "nixos::switch_scripts_back"],
     ["nixos::switch_units", "nixos::switch_units_back"],

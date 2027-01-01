@@ -124,7 +124,7 @@ short = [
 x86_64 = [
     "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
     "pressure", "swap", "kexec", "net", "e1000e", "igb", "usbnet", "store",
-    "debug", "firmware", "services", "nixos", "nixos-beside", "nixos-fallback",
+    "debug", "firmware", "services", "nixos", "nixos-fallback",
     "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
     "nixos-installed-confirmed", "nixos-installed-failed",
     "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
@@ -136,9 +136,8 @@ x86_64 = [
 aarch64 = [
     "ktest", "user", "nix", "disk", "cairn", "scsi", "nvme", "sata", "usb",
     "pressure", "swap", "kexec", "net", "e1000e", "igb", "store", "debug",
-    "firmware", "services", "nixos", "nixos-beside", "nixos-fallback",
-    "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
-    "server-epitaph",
+    "firmware", "services", "nixos", "nixos-fallback", "nixos-mixed",
+    "nixos-mixed-bash", "default", "crash", "exception", "server-epitaph",
 ]
 linux = [
     "user", "nix", "disk", "scsi", "nvme", "sata", "usb", "pressure", "swap",
@@ -402,9 +401,9 @@ paths = [
     "userspace/rootfs/",
 ]
 x86_64 = [
-    "services", "default", "nixos", "nixos-beside", "nixos-fallback",
-    "nixos-mixed", "nixos-mixed-bash", "kexec::units", "kexec::moments",
-    "kexec::nfs_watched", "mail-epitaph",
+    "services", "default", "nixos", "nixos-fallback", "nixos-mixed",
+    "nixos-mixed-bash", "kexec::units", "kexec::moments", "kexec::nfs_watched",
+    "mail-epitaph",
 ]
 
 # A machine of `cargo xtask run --nixos`, on which scripts log in.

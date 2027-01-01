@@ -1108,7 +1108,6 @@ impl Session {
                     | Image::NixosSystemd
                     | Image::NixosMixed
                     | Image::NixosMixedBash
-                    | Image::NixosBeside
                     | Image::NixosFallback
                     | Image::Server
             ) {
@@ -1251,7 +1250,6 @@ impl Session {
             // For udev to name. What its services ask of the world would
             // leave the host otherwise.
             Image::Nixos
-            | Image::NixosBeside
             | Image::NixosFallback
             | Image::NixosMixed
             | Image::NixosMixedBash
@@ -1387,12 +1385,7 @@ impl Session {
                 " console=hvc0 {serial} printk.devkmsg=on last-words"
             ));
         }
-        if boot.kind == BootKind::Image(Image::NixosBeside) {
-            options.push_str(
-                " rw panic=5 epitaph.trial=270 init=/usr/lib/epitaph/sh -- \
-                 /usr/lib/epitaph/boot /nix/var/nix/profiles/system",
-            );
-        } else if boot.kind.starts_on_root(kernel) {
+        if boot.kind.starts_on_root(kernel) {
             if boot.root_fs() == RootFs::Cairn {
                 options.push_str(" rootfstype=cairn");
             }
@@ -1951,8 +1944,6 @@ fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
             let start = Instant::now();
             let checked = if name == "disk::vfat_host" {
                 disk::check_esp(work_dir)
-            } else if name == "nixos::beside_disk" {
-                disk::check_beside(&disk)
             } else if name.ends_with("::fsck") {
                 root.fsck(&disk)
             } else if name.ends_with("::metadata") {

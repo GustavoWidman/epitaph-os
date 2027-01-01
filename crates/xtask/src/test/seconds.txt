@@ -23,7 +23,6 @@ boot::mail-epitaph-reset                         20           -       -         
 boot::net                                         3           -       4            -            5            19
 boot::nix                                         4           -       8            -            4            15
 boot::nixos                                      14           -      56            -           30            94
-boot::nixos-beside                                3           -      10            -            -             -
 boot::nixos-fallback                              9           -      20            -           10           183
 boot::nixos-installed-confirmed                 143           -       -            -            -             -
 boot::nixos-installed-failed                    153           -       -            -            -             -

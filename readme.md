@@ -242,7 +242,7 @@ to run a part of it, how to add a test and how to time both kernels on your mach
 - [docs/compatibility.md](docs/compatibility.md): what runs, part by part
 - [docs/performance.md](docs/performance.md): the timings, faster and slower
 - [docs/architecture.md](docs/architecture.md): how the kernel is put together, and where things are
-- [docs/boot.md](docs/boot.md): from the firmware to pid 1, in qemu and beside nixos
+- [docs/boot.md](docs/boot.md): from the firmware to pid 1, and from one kernel to the next
 - [docs/nixos.md](docs/nixos.md) and [docs/installed.md](docs/installed.md): nixos in qemu, and on a machine
 - [docs/native.md](docs/native.md) and [docs/rust.md](docs/rust.md): the calls linux doesn't have, and rust
   programs built for epitaph
