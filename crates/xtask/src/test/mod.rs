@@ -909,7 +909,7 @@ const PAIRS: [[&str; 2]; 10] = [
 /// Measurements that judge nothing and take long, and boots that need the
 /// monitor to drive a local console. Run these only when a filter names
 /// them.
-const OPT_IN: [&str; 15] = [
+const OPT_IN: [&str; 16] = [
     "bench_group_stream",
     "bench_ip_programs",
     "bench_proxy",
@@ -917,6 +917,7 @@ const OPT_IN: [&str; 15] = [
     "vt_login",
     "console_throughput",
     "connections_bench",
+    "datagrams_bench",
     "console_bench",
     "bench_memory",
     "fuse_bench",

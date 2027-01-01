@@ -200,6 +200,19 @@ A reverse proxy with one current-thread tokio runtime on one CPU, between a load
 
 At 64 KiB and above the origin's CPU is the limit. All of this is between sockets of one machine, as with services behind a proxy on the same host.
 
+A forward of datagrams, as `user::datagrams_bench` has one: all clients talk to one socket, and each has a socket of its own to the origin. The forward has one CPU and the clients and the origin three others. With `epoll` it takes and sends many messages in a call (`recvmmsg`, `sendmmsg`), and with `io_uring` it has multishot receives and provided buffers. Both use `UDP_GRO` and `UDP_SEGMENT`. `x86_64`, four CPUs under KVM, Linux 7.4, one run of two seconds each. The instructions are all that the forward's CPU executed in the guest for an answer that it passed on, with its question, interrupts and the work of `lo` included, as the host counted them:
+
+| | 64 clients, 64 bytes | | 8 clients, 45 × 1,400 bytes | | 4,000 new clients a second | |
+| --- | --- | --- | --- | --- | --- | --- |
+| | Instructions | Thousand a second | Instructions | Thousand a second | Instructions | CPU time of the forward, µs |
+| Linux, `epoll` | 23,009 | 55 | 673 | 1,861 | 56,262 | 49.5 |
+| Linux, `io_uring` | 23,378 | 89 | 685 | 1,467 | 61,353 | 54.3 |
+| Epitaph, `epoll` | 23,847 | 181 | 1,718 | 3,085 | 51,981 | 24.7 |
+| Epitaph, `io_uring` | 31,218 | 126 | 1,811 | 2,788 | 60,895 | 32.9 |
+| Epitaph, a queue | 13,250 | 233 | 391 | 4,953 | 43,474 | 15.7 |
+
+With new clients the CPU is idle for a part of the time, and what it executes while it waits is in the count.
+
 ## How it works
 
 `crates/kernel/src/native` has the calls.
