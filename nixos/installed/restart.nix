@@ -1,8 +1,7 @@
 # Tells NixOS's tools whether the next start brings another kernel. They
 # compare links of the running system, which on Epitaph is Epitaph's half of
 # the generation, with those of another.
-{ kernel, initrd }:
-{ config, lib, pkgs, ... }:
+{ config, lib, ... }:
 let
   links = "{initrd,kernel,kernel-modules}";
   # The links right in the profile are those of Linux. A generation without the
@@ -24,12 +23,4 @@ in
       };
     }));
   };
-
-  # Epitaph has no modules, so what looks for some finds what it finds without
-  # the link.
-  config.system.systemBuilderCommands = ''
-    ln -s ${kernel} "$out/kernel"
-    ln -s ${initrd} "$out/initrd"
-    ln -s ${pkgs.emptyDirectory} "$out/kernel-modules"
-  '';
 }
