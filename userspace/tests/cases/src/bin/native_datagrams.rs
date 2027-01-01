@@ -63,6 +63,7 @@ fn main() {
     goes_to_another_process();
     leaves_each_datagram_to_others();
     limited("in a domain", sends_where_it_may);
+    isolated(answers_what_all_got);
     isolated(minds_the_path);
     isolated(waits_for_a_slow_link);
 }
@@ -612,6 +613,40 @@ fn sends_where_it_may() {
     let event = turns.expect(REFUSED, "a send");
     expect((refused(&event), event.value), ((0, 1), EACCES), "why");
     expect(receive(&other), b"yes".to_vec(), "what it may");
+}
+
+/// Nothing can be sent from an address that many have, and the label of what
+/// was sent to one goes back as it came.
+fn answers_what_all_got() {
+    let (near, far) = (Machine::new(), Machine::new());
+    near.join("up", &far, "up");
+    near.address("up", "10.1.0.1/24");
+    far.address("up", "10.1.0.2/24");
+    near.route("default", "10.1.0.2");
+    let server = far.on(|| bind("0.0.0.0:0"));
+    let port = address(&server).port();
+    let client = near.on(|| bind("10.1.0.1:0"));
+    must(client.set_broadcast(true), "SO_BROADCAST");
+    let mut turns = Turns::new(1 << 20);
+    let handle = turns.attach_datagrams(&server);
+    let own = SocketAddr::new("10.1.0.2".parse().unwrap(), port);
+    let nobody = SocketAddr::new("0.0.0.0".parse().unwrap(), port);
+    for (to, local) in [
+        ("10.1.0.255", nobody),
+        ("255.255.255.255", nobody),
+        ("224.0.0.1", nobody),
+        ("10.1.0.2", own),
+    ] {
+        must(client.send_to(b"who is there?", (to, port)), "send");
+        let (event, label) = run(&mut turns);
+        expect(label.names.ends(), Some((address(&client), local)), to);
+        turns.give_run(handle, &label, &event);
+        turns.flush();
+        let mut room = [0; 100];
+        let (length, from) = must(client.recv_from(&mut room), "an answer");
+        expect((&room[..length], from), (b"who is there?", own), to);
+    }
+    turns.expect_silence("no more");
 }
 
 /// A client and a server with a router between them, whose link to the server

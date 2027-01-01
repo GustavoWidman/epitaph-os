@@ -1066,6 +1066,7 @@ impl Queue {
         let mut has_more = socket.take_all(&mut taken);
         let mut is_starved = false;
         let mut told = 0;
+        let mut own = None;
         while held < CREDIT && told < most && batch.takes(LAST_EVENTS) {
             let (next, too_long) = taken.next_run();
             lost += too_long;
@@ -1082,8 +1083,14 @@ impl Queue {
             if lost != 0 {
                 batch.add(of(LOST, core::mem::take(&mut lost)));
             }
+            // Those to one address mostly follow each other.
+            let local = match own {
+                Some((to, local)) if to == next.to => local,
+                _ => socket.own_end(next.to),
+            };
+            own = Some((next.to, local));
             let label = Label {
-                names: Names::new(next.from, next.to),
+                names: Names::new(next.from, local),
                 each: match next.run.count {
                     1 => 0,
                     _ => next.run.each as u32,
