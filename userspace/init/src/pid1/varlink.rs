@@ -2,9 +2,10 @@
 //!
 //! Accepts non-blocking connections on the main `epoll` loop with bounded
 //! per-connection buffers and a cap on simultaneous peers. The interfaces are
-//! the same on both of its sockets, each of which is where the callers of one
+//! the same on all of its sockets, each of which is where the callers of one
 //! look for it: `io.systemd.ManagedOOM`, to whose cgroup updates only
-//! `systemd-oomd.service` may subscribe, and `io.systemd.UserDatabase`.
+//! `systemd-oomd.service` may subscribe, `io.systemd.UserDatabase`, and
+//! `io.systemd.Manager`.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -14,9 +15,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use unit::entries;
 use unit::manager::{Pid, UnitId};
 use unit::quota::{Limits, Place, Quota};
-use unit::varlink::{users, Decoder, Dispatch, Request, INPUT_MAX, OUTPUT_MAX, SOCKET};
+use unit::varlink::{describe, users, Decoder, Dispatch, Request, INPUT_MAX, OUTPUT_MAX, SOCKET};
 
 use super::{sockets, unit_behind, Init, Source, ACCEPTS};
 use crate::sys;
@@ -27,7 +29,7 @@ const CONNECTIONS: Limits = Limits {
     each: 32,
 };
 
-pub(super) const SOCKETS: [&str; 2] = [SOCKET, users::SOCKET];
+pub(super) const SOCKETS: [&str; 3] = [SOCKET, describe::SOCKET, users::SOCKET];
 
 pub(super) fn listen(path: &str) -> io::Result<OwnedFd> {
     if let Some(parent) = Path::new(path).parent() {
@@ -150,6 +152,13 @@ impl Peer {
     }
 }
 
+/// Whether another kernel started the one that runs. That may change while this
+/// process goes on.
+fn is_from_a_kernel() -> bool {
+    let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    entries::is_from_a_kernel(&line)
+}
+
 impl Init {
     pub(super) fn accept_varlink(&mut self, listening: u64, listener: &OwnedFd) {
         for _ in 0..ACCEPTS {
@@ -216,10 +225,12 @@ impl Init {
             }
             let caller = unit_behind(&self.children, &self.manager, pid);
             let has_subscriber = self.varlink.subscriber.is_some();
-            let answer = users::dispatch(&request, &self.dynamic_users).unwrap_or_else(|| {
-                self.manager
-                    .dispatch_varlink(&request, caller.as_ref(), has_subscriber)
-            });
+            let answer = users::dispatch(&request, &self.dynamic_users)
+                .or_else(|| describe::dispatch(&request, is_from_a_kernel()))
+                .unwrap_or_else(|| {
+                    self.manager
+                        .dispatch_varlink(&request, caller.as_ref(), has_subscriber)
+                });
             match answer {
                 Dispatch::Reply(reply) => {
                     if reply.subscribe {

@@ -4,6 +4,7 @@
 //! `/run/systemd/io.systemd.ManagedOOM`, together with the introspection
 //! methods of `org.varlink.service`.
 
+pub mod describe;
 pub mod users;
 
 use std::collections::HashSet;
@@ -430,6 +431,7 @@ impl<F: Files> Manager<F> {
                         "interfaces".to_string(),
                         Value::Array(vec![
                             Value::String(MANAGED_OOM_INTERFACE.to_string()),
+                            Value::String(describe::INTERFACE.to_string()),
                             Value::String(users::INTERFACE.to_string()),
                             Value::String(SERVICE_INTERFACE.to_string()),
                         ]),
@@ -460,6 +462,7 @@ impl<F: Files> Manager<F> {
                 }
                 let description = match interface {
                     MANAGED_OOM_INTERFACE => MANAGED_OOM_IDL,
+                    describe::INTERFACE => describe::IDL,
                     users::INTERFACE => users::IDL,
                     SERVICE_INTERFACE => SERVICE_IDL,
                     _ => {
