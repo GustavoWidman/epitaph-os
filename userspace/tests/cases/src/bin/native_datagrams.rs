@@ -105,6 +105,11 @@ fn run(turns: &mut Turns) -> (Event, Label) {
     (event, label)
 }
 
+/// Which op was refused, and how many datagrams it had.
+fn refused(event: &Event) -> (u32, u32) {
+    (event.at as u32, (event.at >> 32) as u32)
+}
+
 fn answers_whoever_sent(own: &str, near: &str) {
     let server = bind(own);
     let port = address(&server).port();
@@ -482,21 +487,23 @@ fn refuses() {
         names: Names::new(address(&other), source.parse().unwrap()),
         ..to
     };
-    for (label, data, why) in [
-        (Label::default(), 10, EDESTADDRREQ),
-        (Label { ecn: 4, ..to }, 10, EINVAL),
-        (Label { each: 1, ..to }, MOST_RUN as usize + 1, EINVAL),
-        (to, 65_508, EMSGSIZE),
-        (to, 70_000, EMSGSIZE),
-        (Label::to("[::1]:9".parse().unwrap()), 10, EAFNOSUPPORT),
-        (Label::to("127.0.0.1:0".parse().unwrap()), 10, EINVAL),
-        (from("192.0.2.1:0"), 10, ENETUNREACH),
+    let each = |each, label| Label { each, ..label };
+    for (label, data, count, why) in [
+        (Label::default(), 10, 1, EDESTADDRREQ),
+        (Label { ecn: 4, ..to }, 10, 1, EINVAL),
+        (each(1, to), MOST_RUN as usize + 1, MOST_RUN + 1, EINVAL),
+        (to, 65_508, 1, EMSGSIZE),
+        (to, 70_000, 1, EMSGSIZE),
+        (each(1400, to), 70_000, 50, EMSGSIZE),
+        (Label::to("[::1]:9".parse().unwrap()), 10, 1, EAFNOSUPPORT),
+        (Label::to("127.0.0.1:0".parse().unwrap()), 10, 1, EINVAL),
+        (each(4, from("192.0.2.1:0")), 10, 3, ENETUNREACH),
     ] {
         turns.send_run(handle, &label, &noise(70_000, 2)[..data]);
         let event = turns.expect(REFUSED, "a send");
         expect(
-            (event.handle, event.at, event.value),
-            (handle, 0, why),
+            (event.handle, refused(&event), event.value),
+            (handle, (0, count), why),
             "why",
         );
     }
@@ -506,15 +513,16 @@ fn refuses() {
         code: SEND | LABELED,
         ..*turns.ops.last().expect("the last")
     });
-    for (at, why) in [(0, EDESTADDRREQ), (1, EINVAL)] {
+    for (which, why) in [((0, 1), EDESTADDRREQ), ((1, 0), EINVAL)] {
         let event = turns.expect(REFUSED, "a send");
-        expect((event.at, event.value), (at, why), "why");
+        expect((refused(&event), event.value), (which, why), "why");
     }
     // What is around them goes out.
     turns.send_run(handle, &to, b"first");
     turns.send_run(handle, &Label::default(), b"refused");
     turns.send_run(handle, &from("127.0.0.1:9"), b"last");
-    expect(turns.expect(REFUSED, "a send").at, 1, "which");
+    let event = turns.expect(REFUSED, "a send");
+    expect(refused(&event), (1, 1), "which");
     expect(receive(&other), b"first".to_vec(), "before");
     expect(receive(&other), b"last".to_vec(), "behind");
     turns.expect_silence("no more");
@@ -602,7 +610,7 @@ fn sends_where_it_may() {
     turns.send_run(handle, &Label::to(address(&barred)), b"no");
     turns.send_run(handle, &Label::to(address(&other)), b"yes");
     let event = turns.expect(REFUSED, "a send");
-    expect((event.at, event.value), (0, EACCES), "why");
+    expect((refused(&event), event.value), ((0, 1), EACCES), "why");
     expect(receive(&other), b"yes".to_vec(), "what it may");
 }
 
@@ -649,12 +657,9 @@ fn minds_the_path() {
         expect((event.kind, event.at), (TROUBLE, 1000), "for each");
     }
     turns.send_run(handle, &run_of(973), &data[..4000]);
-    let refused = turns.expect(REFUSED, "a run that is too long");
-    expect(
-        (refused.value, refused.len),
-        (EMSGSIZE, 1000),
-        "with the MTU",
-    );
+    let event = turns.expect(REFUSED, "a run that is too long");
+    expect((event.value, event.len), (EMSGSIZE, 1000), "with the MTU");
+    expect(refused(&event), (0, 5), "how many");
     let send = |turns: &mut Turns, handle, label: Label, length: usize| {
         turns.send_run(handle, &label, &data[..length]);
         turns.flush();
@@ -677,12 +682,9 @@ fn minds_the_path() {
         ..Label::to(to)
     };
     turns.send_run(handle, &to_there(1200), &data[..4800]);
-    let refused = turns.expect(REFUSED, "a run that is too long");
-    expect(
-        (refused.value, refused.len),
-        (EMSGSIZE, 1000),
-        "with the MTU",
-    );
+    let event = turns.expect(REFUSED, "a run that is too long");
+    expect((event.value, event.len), (EMSGSIZE, 1000), "with the MTU");
+    expect(refused(&event), (0, 4), "how many");
 
     // Whoever lets others cut has each of a run cut by itself.
     must(
@@ -722,7 +724,7 @@ fn waits_for_a_slow_link() {
         expect(sent < 10, true, "somebody who is behind");
     };
     expect((event.kind, event.handle), (BEHIND, handle), "too much");
-    let refused = loop {
+    let event = loop {
         turns.send_run(handle, &label, data);
         sent += 1;
         if let Some(event) = turns.next_within(Duration::ZERO) {
@@ -730,7 +732,8 @@ fn waits_for_a_slow_link() {
         }
         expect(sent < 20, true, "far too much");
     };
-    expect((refused.kind, refused.value), (REFUSED, ENOBUFS), "then");
+    expect((event.kind, event.value), (REFUSED, ENOBUFS), "then");
+    expect(refused(&event), (0, 9), "how many");
     sent -= 1;
     expect(turns.expect(ROOM, "later").handle, handle, "whose");
     for part in (0..sent).flat_map(|_| data.chunks(1000)) {

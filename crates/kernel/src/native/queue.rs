@@ -12,13 +12,14 @@ pub mod record;
 use alloc::sync::Weak;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
+    net::SocketAddr,
     ops::{Deref, Range, RangeInclusive},
     time::Duration,
 };
 
 use abi::{native::*, socket::SHUT_WR, Errno, OpenFlags, Pod};
 use buffer::{Buffer, Share, Tail};
-use net::{Bytes, Payload};
+use net::{run::Run, Bytes, Payload};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
@@ -579,8 +580,14 @@ impl Queue {
                 Ok(_) => {}
             }
             for (op, index) in some[..part].iter().zip(done..) {
-                if let Err(Refused { error, longest }) = self.carry_out(state, call, op) {
+                if let Err(refused) = self.carry_out(state, call, op) {
+                    let Refused {
+                        error,
+                        longest,
+                        datagrams,
+                    } = refused;
                     state.events.push_back(Event {
+                        at: index | u64::from(datagrams) << 32,
                         len: longest,
                         ..refusal(op.handle, index, error)
                     });
@@ -711,42 +718,62 @@ impl Queue {
     /// Sends a run of datagrams, or a single one, from the socket that `op` is
     /// for.
     fn send_run(&self, state: &mut State, op: &Op, lent: Option<Bytes>) -> Result<(), Refused> {
-        let datagrams = state.datagrams(op.handle).ok_or(Errno::EBADF)?;
-        let socket = &datagrams.socket;
-        let mut asked = Asked {
-            // Not what the socket has for others.
-            segment: Some(0),
-            ..Asked::default()
-        };
-        let mut to = None;
-        let (mut from, mut own) = (op.data, op.data_len as usize);
+        let (mut from, mut own, mut label) = (op.data, op.data_len as usize, None);
         if op.code & LABELED != 0 {
             own = own.checked_sub(size_of::<Label>()).ok_or(Errno::EINVAL)?;
-            let label: Label = uaccess::read(from)?;
+            label = Some(uaccess::read::<Label>(from)?);
             from += size_of::<Label>() as u64;
+        }
+        let len = own + lent.as_ref().map_or(0, |lent| lent.len());
+        let run = Run::of(len, label.map(|label| label.each as usize));
+        let mut to = None;
+        let sent = self.send_as(state, op.handle, (label, run), (from, own), lent, &mut to);
+        sent.map_err(|error| Refused {
+            error,
+            longest: match (error, state.datagrams(op.handle)) {
+                (Errno::EMSGSIZE, Some(Datagrams { socket, .. })) => {
+                    socket.longest_packet(to).map_or(0, |[_, own]| own as u32)
+                }
+                _ => 0,
+            },
+            datagrams: run.count.try_into().unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Sends `run`, which has `label`: the `own` bytes that the program has at
+    /// `from` and then `lent`. Who gets it is in `to` then, unless that is the
+    /// connected peer.
+    fn send_as(
+        &self,
+        state: &mut State,
+        handle: u32,
+        (label, run): (Option<Label>, Run),
+        (from, own): (u64, usize),
+        lent: Option<Bytes>,
+        to: &mut Option<SocketAddr>,
+    ) -> Result<(), Errno> {
+        let datagrams = state.datagrams(handle).ok_or(Errno::EBADF)?;
+        let socket = &datagrams.socket;
+        let mut asked = Asked {
+            // Not what the socket has for others. No datagram is longer than
+            // that can say.
+            segment: Some(run.each.try_into().unwrap_or(0)),
+            ..Asked::default()
+        };
+        if let Some(label) = label {
             if label.ecn > 3 {
-                return Err(Errno::EINVAL.into());
+                return Err(Errno::EINVAL);
             }
             asked.ecn = Some(label.ecn);
-            // No datagram is longer than that.
-            asked.segment = Some(label.each.try_into().unwrap_or(0));
             if let Some((peer, local)) = label.names.ends() {
                 asked.source = Some(local.ip()).filter(|ip| !ip.is_unspecified());
                 if !socket.is_connected() {
-                    to = Some(send_from_queue(socket, peer, &mut asked)?);
+                    *to = Some(send_from_queue(socket, peer, &mut asked)?);
                 }
             }
         }
-        let refused = |error| Refused {
-            error,
-            longest: match error {
-                Errno::EMSGSIZE => socket.longest_packet(to).map_or(0, |[_, own]| own as u32),
-                _ => 0,
-            },
-        };
-        let len = own + lent.as_ref().map_or(0, |lent| lent.len());
-        if len > usize::from(u16::MAX) {
-            return Err(refused(Errno::EMSGSIZE));
+        if run.len > usize::from(u16::MAX) {
+            return Err(Errno::EMSGSIZE);
         }
         let copied = lent.as_ref().filter(|_| self.pool.is_low());
         let mut data = Payload::new();
@@ -754,7 +781,7 @@ impl Queue {
             let room = own + copied.map_or(0, |lent| lent.len());
             let mut room = Buffer::try_new(room).ok_or(Errno::ENOMEM)?;
             if uaccess::append_from_user(&mut room, from, own) < own {
-                return Err(Errno::EFAULT.into());
+                return Err(Errno::EFAULT);
             }
             copied.inspect(|lent| room.extend(lent));
             data.push(room.freeze());
@@ -762,21 +789,20 @@ impl Queue {
         if copied.is_none() {
             data.push(lent.unwrap_or_default());
         }
-        let result = socket.send_run(data, to, &asked);
+        let result = socket.send_run(data, *to, &asked);
         let is_behind = match result {
             Ok(has_room) => !has_room,
             Err(Errno::ENOBUFS) => !socket.is_caught_up(),
             Err(_) => false,
         };
-        let result = result.map(|_| ()).map_err(refused);
         if is_behind && !core::mem::replace(&mut datagrams.is_behind, true) {
             state.events.push_back(Event {
                 kind: BEHIND,
-                handle: op.handle,
+                handle,
                 ..Event::default()
             });
         }
-        result
+        result.map(drop)
     }
 
     /// Writes the events that there are and returns how many.
@@ -1157,11 +1183,17 @@ struct Refused {
     /// The longest packet that the path of a datagram takes, if it was too long,
     /// or 0.
     longest: u32,
+    /// How many there were, if they were datagrams.
+    datagrams: u32,
 }
 
 impl From<Errno> for Refused {
     fn from(error: Errno) -> Refused {
-        Refused { error, longest: 0 }
+        Refused {
+            error,
+            longest: 0,
+            datagrams: 0,
+        }
     }
 }
 
