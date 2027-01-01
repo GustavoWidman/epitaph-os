@@ -162,6 +162,20 @@ impl UdpSocket {
         self.state.lock().remote.is_some()
     }
 
+    /// The address here of a datagram to `to`, which an answer can come from:
+    /// that of nobody if it went to a group or to everybody on a network.
+    pub fn own_end(&self, to: SocketAddr) -> SocketAddr {
+        let (ip, port) = (to.ip(), to.port());
+        if !ip.is_multicast() && !self.net.is_broadcast(ip) {
+            return to;
+        }
+        let nobody = match ip {
+            IpAddr::V4(_) => super::Family::V4.any(),
+            IpAddr::V6(_) => super::Family::V6.any(),
+        };
+        SocketAddr::new(nobody, port)
+    }
+
     /// Takes what arrived into `taken`, where nothing is, and says whether
     /// there is more. Nothing announces that again.
     pub fn take_all(&self, taken: &mut Taken) -> bool {

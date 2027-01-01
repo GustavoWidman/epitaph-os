@@ -274,7 +274,8 @@ pub struct Label {
     /// Where they came from, or go to, and the address here. A version of 0
     /// says neither, which a connected socket takes. That one always sends to
     /// its peer. With a `local` of zeros the kernel picks an address, and its
-    /// port is always that of the socket.
+    /// port is always that of the socket. What was sent to a multicast or
+    /// broadcast address arrives with such a `local`.
     pub names: Names,
     /// How long each datagram is; 0 if there is one only.
     pub each: u32,
