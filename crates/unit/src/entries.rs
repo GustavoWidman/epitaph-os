@@ -142,6 +142,11 @@ pub fn system(command_line: &str) -> Option<&str> {
         .last()
 }
 
+/// Whether another kernel started the one with this command line.
+pub fn is_from_a_kernel(command_line: &str) -> bool {
+    words(command_line).any(|word| word == MARK)
+}
+
 /// What the command line `next` sets in another way than `running`, but for the
 /// names of a generation and its files.
 pub fn other_settings(running: &str, next: &str) -> Option<String> {
