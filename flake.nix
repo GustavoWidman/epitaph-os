@@ -58,13 +58,17 @@
     in
     {
       lib = { inherit nixos; };
-      # Runs a machine on Epitaph beside NixOS. See docs/installed.md.
-      nixosModules.default = { lib, pkgs, ... }: {
+      # `alone` has a machine run Epitaph, and `default` Epitaph beside NixOS. See
+      # docs/installed.md.
+      nixosModules = nixpkgs.lib.mapAttrs (name: module: { lib, pkgs, ... }: {
         # Imported twice, it still counts once.
-        key = "epitaph-os#nixosModules.default";
-        imports = [ ./nixos/installed ];
+        key = "epitaph-os#nixosModules.${name}";
+        imports = [ module ];
         boot.epitaph.package =
           lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.epitaph;
+      }) {
+        alone = ./nixos/installed/alone.nix;
+        default = ./nixos/installed;
       };
     } //
     flake-utils.lib.eachDefaultSystem (system:

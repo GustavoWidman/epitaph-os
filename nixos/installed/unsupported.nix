@@ -1,7 +1,7 @@
 # What a machine may have that Epitaph has not. A boot that cannot work is an
-# assertion, and what would be missing from one that works is a warning. This
-# looks at Epitaph's half of the machine, so boot.epitaph.configuration can
-# leave out there what only NixOS has.
+# assertion, and what would be missing from one that works is a warning. Beside
+# NixOS this looks at Epitaph's half of the machine, so there
+# boot.epitaph.configuration can leave out what only NixOS has.
 { config, lib, ... }:
 let
   types = [
@@ -43,7 +43,9 @@ let
     config.boot.extraModulePackages;
 
   refuse = found: message: map (fs: { assertion = false; message = message fs; }) found;
-  optional = "Give it the option nofail or noauto, or leave it out in boot.epitaph.configuration.";
+  optional = "Give it the option nofail or noauto"
+    + lib.optionalString (config.boot ? epitaph.configuration) ", or leave it out in boot.epitaph.configuration"
+    + ".";
 in
 {
   assertions =

@@ -196,6 +196,9 @@ resets it after 300 seconds if even that fails. with no try left the machine sta
 until the next switch. if the firmware can't count tries, epitaph starts only when you ask for it with
 `bootctl set-oneshot`.
 
+`nixosModules.alone` leaves linux out. a generation is then epitaph and nothing else, installed by nixos's
+own systemd-boot module, and a new one that doesn't come up leads back to the generation before it.
+
 it needs systemd-boot 260 or newer and a plain ext4 root, without lvm, raid or luks below it and
 with `/nix`, `/etc`, `/usr` and `/var` on it. while secure boot is on, the machine keeps starting
 nixos. have another way to reset the machine the first time, since nothing here can end a hang in the

@@ -260,6 +260,19 @@ class Entries(unittest.TestCase):
             self.assertNixos(machine.start(), "one")
         self.assertIsNone(machine.read("counts"))
 
+    def test_first_switch_on_epitaph_alone(self):
+        machine = self.machine
+        # systemd-boot started a generation that has no other system.
+        line = "initrd=\\EFI\\nixos\\x.efi init=/nix/store/alone/init root=/dev/vda2\n"
+        machine.path("/proc/cmdline").write_text(line)
+        machine.path("/proc/sys/kernel/epitaph_trial").write_text("0\n")
+        machine.switch(machine.generation("one"))
+        self.assertNotIn("preferred", entries.settings(machine))
+        entry = machine.oneshot
+        self.assertEqual(machine.start(), entry)
+        entries.confirm(machine)
+        self.assertEqual(entries.settings(machine)["preferred"], entry)
+
     def test_a_switch_back_takes_the_first_start_along(self):
         machine = self.machine
         plain = machine.generation("plain", epitaph=False)

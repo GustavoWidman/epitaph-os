@@ -531,7 +531,7 @@ def start(machine, entry):
     if counts == "yes":
         select(machine, preferred=entry)
         say(f"the next boot starts {entry}")
-    elif machine.on_epitaph():
+    elif machine.on_epitaph() and own_entries(machine):
         say("whether this machine counts boots is not known yet. Switch from NixOS, or confirm this boot first.")
     elif machine.set_oneshot(entry):
         say(f"the next boot starts {entry}, once, to see whether the firmware counts boots")
@@ -543,9 +543,15 @@ def options(machine):
     return machine.path("/proc/cmdline").read_text().split()
 
 
-def booted(machine):
+def own_entries(machine):
+    """The entry that started Epitaph. There is none if Epitaph is alone, where
+    the installer of NixOS wrote it."""
     line = options(machine)
-    names = [w.removeprefix("epitaph.entry=") for w in line if w.startswith("epitaph.entry=")]
+    return [w.removeprefix("epitaph.entry=") for w in line if w.startswith("epitaph.entry=")]
+
+
+def booted(machine):
+    names = own_entries(machine)
     if not names:
         raise Problem("no entry of an installed system started this boot")
     return f"{names[-1]}.conf"
