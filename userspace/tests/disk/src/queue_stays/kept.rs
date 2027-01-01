@@ -481,7 +481,7 @@ fn descriptor(turns: &Turns, handle: u32) -> OwnedFd {
 }
 
 /// A turn that writes up to `count` events to `events`.
-fn turn(queue: &Queue, ops: &[Op], events: u64, count: u64) -> Result<u64, i32> {
+pub fn turn(queue: &Queue, ops: &[Op], events: u64, count: u64) -> Result<u64, i32> {
     let ops = (ops.as_ptr() as u64, ops.len() as u64);
     let args = [queue.fd() as u64, ops.0, ops.1, events, count, 0];
     // SAFETY: what the ops name is there, and no program has the first page.

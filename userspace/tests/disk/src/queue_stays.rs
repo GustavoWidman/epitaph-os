@@ -4,9 +4,12 @@
 //! sends back is long. Whoever asks looks whether each answer comes once and
 //! has all of its bytes. Others wait for a queue in a call, some by an epoll,
 //! and hear once from each kernel. The first process has a queue with something
-//! of each kind and looks under each kernel whether that is as it was, and one
-//! with thousands of connections that do nothing until the last.
+//! of each kind and looks under each kernel whether that is as it was, another
+//! one the same with datagrams, and one with thousands of connections that do
+//! nothing until the last.
 
+#[path = "queue_stays/datagrams.rs"]
+mod datagrams;
 #[path = "queue_stays/kept.rs"]
 mod kept;
 #[path = "queue_stays/service.rs"]
@@ -26,6 +29,7 @@ use cases::raw::{call, Sys};
 use cases::supervise::close;
 use cases::sys::{self, Pid};
 use cases::turns::Turns;
+use datagrams::Datagrams;
 use disk::next::{self, say, Next, INIT};
 use disk::objects::{epoll, new_pipe, poll, watch, IN};
 use disk::together::{at, Words};
@@ -306,6 +310,7 @@ fn go_on() -> ! {
     let mut many = Many::new();
     let mut kept = Kept::new();
     let mut bare = Bare::new();
+    let mut datagrams = Datagrams::new();
     for number in 1..=KERNELS {
         let options = match number {
             KERNELS => "epitaph.handover=tight",
@@ -314,12 +319,14 @@ fn go_on() -> ! {
         next.load_with(number, options);
         kept.prepare();
         bare.prepare();
+        datagrams.prepare();
         // They wait by the time that the next kernel starts.
         thread::sleep(Duration::from_millis(100));
         expect(next::reboot(), Ok(0), "starting the next kernel");
         next::look_at_count(number);
         kept.look();
         bare.look();
+        datagrams.look();
         counter.sent(number);
         sleepers.iter().for_each(|one| one.look(number));
         services.iter_mut().for_each(Service::look);
@@ -333,6 +340,7 @@ fn go_on() -> ! {
     many.look(0, 1);
     many.end();
     kept.end();
+    datagrams.end();
     say(&format!("queues went on under {KERNELS} kernels"));
     loop {
         thread::park();
