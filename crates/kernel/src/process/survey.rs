@@ -680,11 +680,6 @@ fn look_at_files(thread: &Thread, seen: &mut Seen, lines: &mut Lines<'_>) {
 /// The connections of the queue behind descriptor `number`, which need not have
 /// one of their own, and whose files they are.
 fn look_at_served(queue: &native::Queue, number: i32, seen: &mut Seen, lines: &mut Lines<'_>) {
-    if let Some(why) = queue.why_not_kept() {
-        lines.add(format_args!(
-            "descriptor {number} leads to a queue that {why}"
-        ));
-    }
     let (mut sockets, mut files) = (Vec::new(), Vec::new());
     let found = queue.add_connections(&mut sockets);
     if found.and_then(|()| queue.add_files(&mut files)).is_err() {

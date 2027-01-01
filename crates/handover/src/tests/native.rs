@@ -7,7 +7,7 @@ use super::sample;
 use crate::{
     need::Costs,
     parts::*,
-    section::MOST_BYTES,
+    section::{Section, MOST_BYTES},
     wire::{Field, Output},
     Record,
 };
@@ -33,9 +33,9 @@ fn event(kind: u32, handle: u32) -> QueueEvent {
     }
 }
 
-/// Gives `record`, which has the connections of [`super::tcp::add`], a queue
-/// that serves one of them, a listener, a signalfd and a file that is closed,
-/// and another one with nothing.
+/// Gives `record`, which has the connections of [`super::tcp::add`] and the
+/// sockets of [`super::udp::add`], a queue that serves one of each, a listener,
+/// a signalfd and a file that is closed, and another one with nothing.
 pub fn add(record: &mut Record) {
     let pool = |number| Object {
         number,
@@ -87,6 +87,14 @@ pub fn add(record: &mut Record) {
         has_failed: false,
         error: 104,
     };
+    let of_datagrams = |file: &&File| file.to == To::UdpSocket(1);
+    let datagrams = ServedDatagrams {
+        file: record.files.iter().find(of_datagrams).unwrap().number,
+        held: 1064,
+        is_behind: false,
+        drops: Some(5),
+        lost: 2,
+    };
     let watched = |file, signals_of| Serves::Watched(WatchedFile { file, signals_of });
     let free = |uses| Handle { uses, serves: None };
     record.handles = vec![
@@ -96,13 +104,18 @@ pub fn add(record: &mut Record) {
             handles: vec![
                 handle(1, Serves::Listener(8)),
                 handle(4095, Serves::Connection(served)),
-                free(7),
+                handle(7, Serves::Datagrams(datagrams)),
             ],
         },
         Handles {
             queue: 1,
             first: 3,
-            handles: vec![handle(1, watched(6, 1)), handle(1, watched(0, 0)), free(0)],
+            handles: vec![
+                handle(1, watched(6, 1)),
+                handle(1, watched(0, 0)),
+                free(0),
+                free(9),
+            ],
         },
     ];
     record.queue_events = vec![
@@ -119,6 +132,12 @@ pub fn add(record: &mut Record) {
                     len: 48,
                     value: 1 << 20 | 7,
                     ..event(QueueEvent::ACCEPTED, 1 << 20)
+                },
+                QueueEvent {
+                    at: 0x800,
+                    len: 1000,
+                    value: 2,
+                    ..event(QueueEvent::RUN, 7 << 20 | 2)
                 },
             ],
         },
@@ -193,6 +212,13 @@ fn serves(record: &mut Record, at: usize) -> &mut Serves {
 fn connection_at(record: &mut Record, at: usize) -> &mut ServedConnection {
     match serves(record, at) {
         Serves::Connection(served) => served,
+        _ => unreachable!(),
+    }
+}
+
+fn datagrams_of(record: &mut Record) -> &mut ServedDatagrams {
+    match serves(record, 2) {
+        Serves::Datagrams(served) => served,
         _ => unreachable!(),
     }
 }
@@ -355,6 +381,17 @@ fn a_handle_names_what_is_there() {
                 signals_of: 0,
             })
         }),
+        (
+            "handles of a queue: datagrams of something else than a UDP socket",
+            |record| datagrams_of(record).file = 8,
+        ),
+        (
+            "handles of a queue: a socket of datagrams with two handles",
+            |record| {
+                let same = datagrams_of(record).clone();
+                *serves(record, 4) = Serves::Datagrams(same);
+            },
+        ),
         ("handles of a queue: a queue in a circle", |record| {
             let file = last_file(record).number;
             *serves(record, 4) = Serves::Watched(WatchedFile {
@@ -422,7 +459,7 @@ fn events_lend_what_is_lent() {
             of(record, 1, 1).kind = 0
         }),
         ("events of a queue: no such event", |record| {
-            of(record, 1, 1).kind = 10
+            of(record, 1, 1).kind = QueueEvent::LAST + 1
         }),
         (across, |record| of(record, 0, 0).len = 0),
         (across, |record| of(record, 0, 1).at += 1),
@@ -437,11 +474,42 @@ fn events_lend_what_is_lent() {
         ("events of a queue: more bytes than are held", |record| {
             connection_at(record, 1).held = 599
         }),
+        // The label counts too.
+        ("events of a queue: more bytes than are held", |record| {
+            datagrams_of(record).held = 1063
+        }),
+        (across, |record| of(record, 0, 2).at = 0x2000 - 1063),
+        ("events of a queue: bytes that no datagram has", |record| {
+            of(record, 0, 2).kind = QueueEvent::DATA
+        }),
+        ("events of a queue: datagrams of a connection", |record| {
+            of(record, 1, 0).kind = QueueEvent::RUN
+        }),
+        ("fits", |record| {
+            // An empty datagram has a label.
+            of(record, 0, 2).len = 0
+        }),
         ("fits", |record| {
             // Whoever took it in may close the listener.
-            of(record, 0, 1).handle = 7 << 20 | 2
+            of(record, 0, 1).handle = 9 << 20 | 6
         }),
     ]);
+}
+
+/// What a kernel that serves no datagrams can read has the version of it.
+#[test]
+fn only_datagrams_need_the_last_version() {
+    let mut record = sample::x86();
+    let versions = |record: &Record| -> [Vec<u16>; 2] {
+        let handles = record.handles.iter().map(Section::version);
+        let events = record.queue_events.iter().map(Section::version);
+        [handles.collect(), events.collect()]
+    };
+    assert_eq!(versions(&record), [[2, 1], [2, 2]]);
+    record.handles[0].handles.pop();
+    record.queue_events[0].events.pop();
+    record.queue_events[1].events[1].kind = 9;
+    assert_eq!(versions(&record), [[1, 1], [1, 1]]);
 }
 
 fn len_of(section: &impl Field) -> usize {
@@ -454,13 +522,18 @@ fn len_of(section: &impl Field) -> usize {
 #[test]
 fn a_section_has_room_for_the_most() {
     let mut record = sample::x86();
-    let handles = &mut record.handles[0];
+    let [handles, _] = &mut record.handles[..] else {
+        unreachable!()
+    };
+    let datagrams = handles.handles[2].clone();
     handles.handles = vec![handles.handles[1].clone(); Handles::MOST];
     let len = len_of(handles);
     assert!(len <= MOST_BYTES && len + len / Handles::MOST > MOST_BYTES);
+    handles.handles.fill(datagrams);
+    assert!(len_of(handles) <= len);
 
     let events = &mut record.queue_events[0];
-    events.events = vec![events.events[0].clone(); QueueEvents::MOST];
+    events.events = vec![events.events[2].clone(); QueueEvents::MOST];
     let len = len_of(events);
     assert!(len <= MOST_BYTES && len + len / QueueEvents::MOST > MOST_BYTES);
 }
@@ -472,7 +545,7 @@ fn what_a_queue_has_counts() {
     assert_eq!(count(|costs| costs.native_queue = 1), 2);
     // Up to the last that is lent.
     assert_eq!(count(|costs| costs.block = 1), 5);
-    assert_eq!(count(|costs| costs.place = 1), 6);
-    assert_eq!(count(|costs| costs.served = 1), 4);
-    assert_eq!(count(|costs| costs.queue_event = 1), 4);
+    assert_eq!(count(|costs| costs.place = 1), 7);
+    assert_eq!(count(|costs| costs.served = 1), 5);
+    assert_eq!(count(|costs| costs.queue_event = 1), 5);
 }
