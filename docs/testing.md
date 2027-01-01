@@ -1532,6 +1532,8 @@ cargo xtask test server::ip_accounting --arch aarch64 --kernel both --root disk 
 cargo xtask bench user::bench_ip_programs --arch aarch64 --rounds 5
 ```
 
+`user::datagrams_bench` passes datagrams on between clients and an origin with `epoll`, with `io_uring` and, on Epitaph, with a [queue](native.md#datagrams), and prints the answers per second and the CPU time of the forward for each. The forward is a process with the name of what it does, such as `queue_many`, for a profile. Before each measurement nothing happens for half a second, so a counter on the host can tell them apart. It needs four CPUs and runs only when a filter names it.
+
 `user::request_bench` times a request of 1 KiB with a TCP connection of its own, whose two ends are on one CPU: on one CPU (`request_alone`) and on up to four at once (`request_together`). All the sockets belong to one group, so the difference shows what connections of different CPUs share.
 
 The timing test runs only when named. It puts both endpoints in one group. Each sample sends and receives 8,000 32-byte datagrams on a connected socket (`udp`) and as many on an unconnected one (`send_to`). It transfers 32 MiB of TCP in 16 KiB writes, each read before the next. The three settings take turns going first over nine samples. Each boot reports median rates, nanoseconds per transfer and the median of the differences from the bare group within each sample. Separate loops report the packet and byte deltas of both hooks for UDP, one-way TCP and TCP request and reply, excluding TCP setup and close. The egress program's machine code size shows whether Linux compiled it. Run on an idle host.
