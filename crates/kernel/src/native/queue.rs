@@ -808,7 +808,9 @@ impl Queue {
     /// Writes the events that there are and returns how many.
     fn collect(&self, state: &mut State, call: &Call) -> Result<usize, Errno> {
         self.hear(state);
-        if call.most == 0 {
+        // A turn that only sends mostly finds nothing before it waits.
+        let is_quiet = !state.has_more() && state.wakers.is_empty();
+        if call.most == 0 || is_quiet {
             return Ok(0);
         }
         let mut batch = Batch::new(call.events, call.most);
