@@ -1,5 +1,6 @@
-//! What an installed machine takes of Epitaph: `kernel.elf`, `loader.efi`
-//! and the programs in `lib/epitaph`. See docs/installed.md.
+//! What an installed machine takes of Epitaph: `kernel`, an EFI program with
+//! the kernel in it, both apart as `loader.efi` and `kernel.elf`, and the
+//! programs in `lib/epitaph`. See docs/installed.md.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use super::build::{
     build_kernel, build_loader, build_service_manager, build_translator, helpers, Compilers,
 };
 use super::image::write_loadable;
-use crate::utils::copy_file;
+use crate::pe::with_section;
+use crate::utils::{copy_file, hold};
 
 /// A part of the package that builds without the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -33,6 +35,7 @@ pub(crate) fn package(compilers: &Compilers, parts: &[Part], dir: &Path) -> Resu
     if has(Part::Kernel) {
         let kernel = build_kernel(target, compilers.flavor)?;
         write_loadable(&kernel, &dir.join("kernel.elf"))?;
+        unite(&build_loader(target)?, dir)?;
     }
     if has(Part::Loader) {
         copy_file(&build_loader(target)?, &dir.join("loader.efi"))?;
@@ -50,4 +53,15 @@ pub(crate) fn package(compilers: &Compilers, parts: &[Part], dir: &Path) -> Resu
         }
     }
     Ok(())
+}
+
+/// Writes `loader` with the `kernel.elf` of `dir` in it to `kernel` there.
+pub(crate) fn unite(loader: &Path, dir: &Path) -> Result<(), String> {
+    let read = |file: &Path| {
+        fs::read(file).map_err(|err| format!("cannot read {}: {err}", file.display()))
+    };
+    let kernel = read(&dir.join("kernel.elf"))?;
+    let program = with_section(&read(loader)?, epitaph_boot::pe::KERNEL, &kernel)
+        .map_err(|err| format!("{}: {err}", loader.display()))?;
+    hold(&dir.join("kernel"), &program)
 }

@@ -207,7 +207,7 @@ The kernel sets up no LUKS or LVM volume by itself, so an encrypted root takes a
 
 ## Loader handoff
 
-The loader reads `/EFI/epitaph/kernel-<arch>.elf`, or the file of the boot volume that `epitaph.kernel=` in the entry's `options` names, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
+The loader takes the kernel from the file of the boot volume that `epitaph.kernel=` in the entry's `options` names. Without that option it takes the one in [its own file](#loader-and-kernel-in-one-file), and if that has none, `/EFI/epitaph/kernel-<arch>.elf`. It copies the kernel's `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
 
 - the kernel image at its link address, `0xffff_ffff_8000_0000`, with each segment's permissions;
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
@@ -246,6 +246,19 @@ The loader gathers a seed for the kernel's random number generator: 32 bytes fro
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 
 The kernel hands conventional, boot-services and loader memory to its frame allocator. Once it can allocate frames it removes the identity map and frees the identity tables; the kernel tables stay reserved.
+
+### Loader and kernel in one file
+
+`cargo xtask package` also writes `kernel`, an EFI program with both: the loader, with the kernel's ELF file in a section `.kernel` behind its own sections. The firmware loads the whole file, and the loader finds the section there. A boot entry starts it with `linux` and `initrd` as it does a Linux with an EFI stub, so a program that installs kernels needs to know nothing of Epitaph:
+
+```text
+title NixOS
+linux /EFI/nixos/…-kernel.efi
+initrd /EFI/nixos/…-initramfs.efi
+options init=/nix/store/…-nixos-system-machine/init root=/dev/disk/by-label/root
+```
+
+`kexec_file_load` takes the ELF file alone. `systemctl kexec` and `epitaph-next-kernel` get it out of the section.
 
 ## Starting another kernel
 

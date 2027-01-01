@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use crate::commands::{package, Compilers, Part};
+use crate::commands::{package, unite, Compilers, Part};
 use crate::disk::{add_esp, make_once, write_disk, write_file, Size, MIB};
 use crate::elf::change_build_id;
 use crate::image::surtr_path;
@@ -97,6 +97,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
         fs::write(&file, bytes)
             .map_err(|err| format!("failed to change {}: {err}", file.display()))?;
     }
+    unite(&release.join("loader.efi"), &release)?;
     let (programs, release, initrd) = (add(&programs)?, add(&release)?, add(&initrd)?);
 
     let arguments = [
