@@ -222,12 +222,12 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
 | `0x8000_0002` | `BootInfo`, the command line, the random seed, the SMBIOS table and the final memory map |
-| `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
+| `0x8000_0003` | The initramfs |
 | `0x8000_0004` | Tables that an interrupt controller goes on using, which a kernel leaves to [the next one](#starting-another-kernel). The loader makes none. |
 | `0x8000_0005` | The page that leads to what the last kernel left of its programs. The loader makes none, nor does any kernel. |
 | `0x8000_0006` | Where the last kernel had its notes on frames, beside `0x8000_0005` only |
 
-`epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there, and only the default initramfs may be missing.
+The initramfs is the file that `epitaph.initramfs=` names. Without that option it is what the boot manager has in memory for the `initrd` lines of the entry, which the loader gets as Linux does, by `LoadFile2` at the device path of `LINUX_EFI_INITRD_MEDIA_GUID`. Without either it is `/EFI/epitaph/initramfs-<arch>.cpio`, or none for a kernel in the loader's own file. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there, and only the default initramfs may be missing.
 
 `initrd_ranges_phys` and `initrd_ranges_count` list the pieces of memory that the initramfs lies in, of which there are none without one. The loader has one piece; a kernel that starts another may have several, and the kernel maps those side by side to read them. It hands their frames to the allocator once nothing reads the archive. The kernel image, too, is in one piece only at its link address: `kernel_phys_base` is where its first page is.
 

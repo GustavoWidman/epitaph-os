@@ -1,4 +1,5 @@
 mod firmware;
+mod initrd;
 mod options;
 mod screen;
 mod seed;
@@ -9,6 +10,8 @@ use core::slice;
 
 use epitaph_boot::{
     elf::{self, KernelImage, LoadSegment, Machine},
+    pe::{self, Place},
+    source::{self, Source},
     tables::{self, Access, Native, Tables},
     BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, COMMAND_LINE_MAX,
     MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET,
@@ -19,7 +22,7 @@ use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
-use uefi::{println, CStr16, Guid, Status};
+use uefi::{cstr16, println, CStr16, Guid, Status};
 
 use crate::{
     arch,
@@ -48,21 +51,34 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let cmdline_len = read_command_line(cmdline)?;
     let options = &cmdline[..cmdline_len];
 
+    let own = own_kernel();
+    let source = source::kernel(options, own.is_some());
     let mut path = [0; PATH_MAX];
-    let kernel_path = options::path(options, "epitaph.kernel", &mut path)?;
-    let kernel_path = kernel_path.unwrap_or(arch::KERNEL_PATH);
-    let file = read_kernel(kernel_path)?;
+    let (file, kernel_name) = match (source, own) {
+        (Source::Named(name), _) => {
+            let path = options::path(name, &mut path)?;
+            (read_kernel(path)?, path)
+        }
+        (Source::Given, Some(kernel)) => (kernel, cstr16!("The kernel in the loader's file")),
+        _ => (read_kernel(arch::KERNEL_PATH)?, arch::KERNEL_PATH),
+    };
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     if image.machine() != Machine::THIS {
         return Err(Status::LOAD_ERROR);
     }
-    check_version(&image, kernel_path)?;
+    check_version(&image, kernel_name)?;
     let kernel = load_kernel(&image)?;
     let mut path = [0; PATH_MAX];
-    let initramfs = MemoryType(MEMORY_TYPE_INITRD);
-    let initrd = match options::path(options, "epitaph.initramfs", &mut path)? {
-        Some(path) => read_file(path, initramfs)?.ok_or(Status::NOT_FOUND)?,
-        None => read_file(arch::INITRAMFS_PATH, initramfs)?.unwrap_or(&[]),
+    let memory_type = MemoryType(MEMORY_TYPE_INITRD);
+    let given = initrd::find();
+    let initrd = match (source::initramfs(options, source, given.is_some()), given) {
+        (Source::Named(name), _) => {
+            let path = options::path(name, &mut path)?;
+            read_file(path, memory_type)?.ok_or(Status::NOT_FOUND)?
+        }
+        (Source::Given, Some(owner)) => initrd::load(owner)?,
+        (Source::Default, _) => read_file(arch::INITRAMFS_PATH, memory_type)?.unwrap_or(&[]),
+        _ => &[],
     };
     // SAFETY: that part of the page is this structure's alone.
     unsafe {
@@ -176,6 +192,17 @@ fn read_command_line(buffer: &mut [u8]) -> Result<usize, Status> {
     })
 }
 
+/// The kernel in a section of the loader's own file, which the firmware has in
+/// memory as a whole.
+fn own_kernel() -> Option<&'static [u8]> {
+    let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
+    let (base, size) = image.info();
+    // SAFETY: the firmware put the image there, and nothing writes to the
+    // section that this is for.
+    let program = unsafe { slice::from_raw_parts(base.cast::<u8>(), size as usize) };
+    pe::section(program, pe::KERNEL, Place::Memory)
+}
+
 /// Opens a file of the boot volume and tells its length, or `None` when the
 /// file does not exist.
 fn open_file(path: &CStr16) -> Result<Option<(RegularFile, usize)>, Status> {
@@ -236,14 +263,14 @@ struct LoadedKernel {
 
 /// Refuses a kernel of another build that takes other boot information than
 /// there is. It would stop before it can say why on a screen.
-fn check_version(image: &KernelImage<'_>, path: &CStr16) -> Result<(), Status> {
+fn check_version(image: &KernelImage<'_>, name: &CStr16) -> Result<(), Status> {
     match image.boot_version() {
         Some(BOOT_INFO_VERSION) => return Ok(()),
         Some(version) => println!(
-            "{path} takes boot information of version {version}, but this loader has version \
+            "{name} takes boot information of version {version}, but this loader has version \
              {BOOT_INFO_VERSION}"
         ),
-        None => println!("{path} does not say which boot information it takes"),
+        None => println!("{name} does not say which boot information it takes"),
     }
     println!("Install a loader and a kernel of the same build");
     Err(Status::INCOMPATIBLE_VERSION)

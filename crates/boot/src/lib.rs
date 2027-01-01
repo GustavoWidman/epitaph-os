@@ -5,6 +5,8 @@ extern crate std;
 
 pub mod elf;
 pub mod map;
+pub mod pe;
+pub mod source;
 pub mod tables;
 
 pub const BOOT_INFO_VERSION: u32 = 9;

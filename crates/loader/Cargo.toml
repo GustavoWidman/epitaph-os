@@ -13,3 +13,4 @@ efi = { path = "../efi", default-features = false }
 epitaph-boot.workspace = true
 smbios.workspace = true
 uefi = { version = "0.33", features = ["panic_handler"] }
+uefi-raw = "0.9"
