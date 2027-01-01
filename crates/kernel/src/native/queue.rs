@@ -1058,7 +1058,7 @@ impl Queue {
             batch.add(of(ROOM, 0));
         }
         let (mut held, mut lost) = (datagrams.held, datagrams.lost);
-        let mut drops = datagrams.drops;
+        let (mut drops, mut own) = (datagrams.drops, datagrams.own);
         if held >= CREDIT {
             return;
         }
@@ -1066,7 +1066,6 @@ impl Queue {
         let mut has_more = socket.take_all(&mut taken);
         let mut is_starved = false;
         let mut told = 0;
-        let mut own = None;
         while held < CREDIT && told < most && batch.takes(LAST_EVENTS) {
             let (next, too_long) = taken.next_run();
             lost += too_long;
@@ -1083,14 +1082,8 @@ impl Queue {
             if lost != 0 {
                 batch.add(of(LOST, core::mem::take(&mut lost)));
             }
-            // Those to one address mostly follow each other.
-            let local = match own {
-                Some((to, local)) if to == next.to => local,
-                _ => socket.own_end(next.to),
-            };
-            own = Some((next.to, local));
             let label = Label {
-                names: Names::new(next.from, local),
+                names: Names::new(next.from, socket.own_end(next.to, &mut own)),
                 each: match next.run.count {
                     1 => 0,
                     _ => next.run.each as u32,
@@ -1127,7 +1120,7 @@ impl Queue {
         let datagrams = state.datagrams(handle).expect("as above");
         datagrams.taken = taken;
         (datagrams.held, datagrams.lost) = (held, lost);
-        datagrams.drops = drops;
+        (datagrams.drops, datagrams.own) = (drops, own);
         if is_starved {
             state.look_later(index);
         } else if has_more && held < CREDIT {

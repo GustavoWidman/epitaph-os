@@ -30,6 +30,15 @@ pub struct Taken {
     trouble: Option<Errno>,
 }
 
+/// What [`UdpSocket::own_end`] found last.
+#[derive(Clone, Copy)]
+pub struct OwnEnd {
+    to: SocketAddr,
+    local: SocketAddr,
+    /// That of the network's configuration.
+    generation: u64,
+}
+
 /// The datagrams that come next, as far as they are one run.
 pub struct Next {
     pub from: SocketAddr,
@@ -163,8 +172,27 @@ impl UdpSocket {
     }
 
     /// The address here of a datagram to `to`, which an answer can come from:
-    /// that of nobody if it went to a group or to everybody on a network.
-    pub fn own_end(&self, to: SocketAddr) -> SocketAddr {
+    /// that of nobody if it went to a group or to everybody on a network. Most
+    /// go to the same one, which `last` is for.
+    #[inline]
+    pub fn own_end(&self, to: SocketAddr, last: &mut Option<OwnEnd>) -> SocketAddr {
+        let generation = self.net.generation();
+        match last {
+            Some(last) if last.to == to && last.generation == generation => last.local,
+            _ => {
+                let local = self.find_own_end(to);
+                *last = Some(OwnEnd {
+                    to,
+                    local,
+                    generation,
+                });
+                local
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn find_own_end(&self, to: SocketAddr) -> SocketAddr {
         let (ip, port) = (to.ip(), to.port());
         if !ip.is_multicast() && !self.net.is_broadcast(ip) {
             return to;
