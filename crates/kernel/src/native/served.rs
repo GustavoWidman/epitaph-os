@@ -15,7 +15,10 @@ use super::pool::Pool;
 use crate::{
     inet::{
         tcp::TcpSocket,
-        udp::{turns::Taken, UdpSocket},
+        udp::{
+            turns::{OwnEnd, Taken},
+            UdpSocket,
+        },
     },
     poll::Head,
     sched::timer::{Expiry, TimerKey},
@@ -201,6 +204,8 @@ pub struct Datagrams {
     pub drops: Option<u32>,
     /// How many were dropped beside those, which the program does not know of.
     pub lost: u32,
+    /// The address here that the last label had.
+    pub own: Option<OwnEnd>,
     /// Empty, for what a look at the socket takes. Both exchange their room, so
     /// each handle has its own: what one of them once needed is not for all.
     pub taken: Taken,
@@ -215,6 +220,7 @@ impl Datagrams {
             is_behind: false,
             drops: None,
             lost: 0,
+            own: None,
             taken: Taken::default(),
         }
     }

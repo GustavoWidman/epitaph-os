@@ -264,6 +264,8 @@ impl Known<'_> {
                 is_behind,
                 drops,
                 lost,
+                // Found again.
+                own: _,
                 // Nothing is there between two looks.
                 taken: _,
             }) => Serves::Datagrams(ServedDatagrams {
