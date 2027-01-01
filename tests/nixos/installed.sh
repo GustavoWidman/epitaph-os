@@ -6,6 +6,7 @@ exec 2>&1
 test=/var/lib/installed-test
 profile=/nix/var/nix/profiles/system
 entries=/boot/loader/entries
+once=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 step=$(cat $test/step)
 # The trace of the trap itself must not have the line.
 ended() {
@@ -30,12 +31,19 @@ kernel=linux
 [ ! -e /proc/sys/kernel/epitaph_trial ] || kernel=epitaph
 echo "installed: $step runs on $kernel, generation $(cat /etc/test-generation)"
 
+# system_of GENERATION: what runs on Epitaph, which is a half of a generation that
+# has Linux too.
+system_of() {
+    system=$(readlink "$test/systems/$1")
+    readlink "$system/epitaph" || echo "$system"
+}
+
 # started KERNEL GENERATION: what this boot is to be, with the state of all
 # before it.
 started() {
     test "$kernel $(cat /etc/test-generation)" = "$1 $2"
     system=$(readlink "$test/systems/$2")
-    [ "$1" = linux ] || system=$(readlink "$system/epitaph")
+    [ "$1" = linux ] || system=$(system_of "$2")
     test "$(readlink /run/current-system)" = "$system"
     # Each boot adds itself to files of both systems.
     cmp $test/history $test/history.copy
@@ -59,6 +67,19 @@ confirmed() {
     test -e /run/host-check
     test "$(cat /var/lib/epitaph/counts)" = yes
     grep -q '^preferred epitaph-' /boot/loader/loader.conf
+    guarded
+}
+
+# entry_of GENERATION: the file of NixOS's boot entry for it.
+entry_of() {
+    grep -l "^options init=$(readlink "$test/systems/$1")/init " $entries/nixos-*.conf
+}
+
+# blessed GENERATION: that this boot was confirmed, and that systemd-boot starts
+# its generation from here on, if Epitaph is alone.
+blessed() {
+    test "$(cat /proc/sys/kernel/epitaph_trial)" = 0
+    until entry_of "$1" | grep -v '+'; do sleep 0.1; done
     guarded
 }
 
@@ -113,8 +134,7 @@ mains() {
 
 # has_kernel_of GENERATION: whether the kernel of its entry runs.
 has_kernel_of() {
-    system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
-    grep -qw "epitaph.system=$system" /proc/cmdline
+    grep -Eqw "epitaph.system=$(system_of "$1")|init=$(system_of "$1")/init" /proc/cmdline
 }
 
 # follower PROPERTY: what the unit has that starts the kernel of a switch.
@@ -145,9 +165,8 @@ onward() {
     mains | cmp - /tmp/mains
     test -s /tmp/area
     in_memory | cmp - /tmp/area
-    system=$(readlink "$(readlink "$test/systems/$1")/epitaph")
-    grep -qw "epitaph.system=$system" /proc/cmdline
-    test "$(readlink /run/booted-system)" = "$system"
+    has_kernel_of "$1"
+    test "$(readlink /run/booted-system)" = "$(system_of "$1")"
     # The service manager is still that of the first kernel, and the garbage
     # collector keeps its programs. Some versions of Nix put the name of a root
     # in quotes.
@@ -166,7 +185,7 @@ runs_already() {
     mains > /tmp/mains
     up > /tmp/up
     ls $entries > /tmp/entries
-    chosen=$(cat /var/lib/epitaph/chosen)
+    chosen=$(sed -n 's/^preferred //p' /boot/loader/loader.conf)
     {
         echo "The kernel of the boot entry $chosen runs already."
         [ $# = 0 ] || echo "The entry has other settings for it: $1. They need a restart of" \
@@ -313,9 +332,7 @@ remember() {
 # open to its administrator.
 runs() {
     test "$(cat /etc/test-generation)" = "$1"
-    system=$(readlink "$test/systems/$1")
-    [ "$1" = plain ] || system=$(readlink "$system/epitaph")
-    test "$(readlink /run/current-system)" = "$system"
+    test "$(readlink /run/current-system)" = "$(system_of "$1")"
     systemctl --failed --no-legend --plain | tee /tmp/failed
     test ! -s /tmp/failed
     systemctl is-active sshd nginx dhcpcd nscd dbus systemd-logind systemd-udevd multi-user.target
@@ -419,6 +436,12 @@ case $step in
     install)
         started linux plain
         rm $entries/plain.conf
+        if grep -qx enter /etc/installed-life; then
+            system=$(readlink $test/systems/alone)
+            fails "$system/bin/switch-to-configuration" switch > /tmp/switch 2>&1
+            grep 'the machine runs Linux' /tmp/switch
+            test "$(cat /etc/test-generation)" = plain
+        fi
         ssh-keygen -q -t ed25519 -N "" -f $test/key
         install -D -m 600 $test/key.pub /root/.ssh/authorized_keys
         with=one
@@ -428,7 +451,6 @@ case $step in
         # Nothing is known of the firmware yet, so NixOS stays the default.
         fails grep preferred /boot/loader/loader.conf
         # Epitaph starts once, unless the machine goes back before that.
-        once=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
         test -e $once
         if grep -qx first /etc/installed-life; then
             to plain switch
@@ -974,6 +996,99 @@ EOF
     unlocked)
         started linux strict
         answered
+        next end
+        away poweroff
+        ;;
+
+    # The life in which Epitaph gets the machine for itself.
+    enter)
+        started epitaph one
+        confirmed
+        remember
+        system=$(readlink $test/systems/alone)
+        # Nothing of Linux comes along.
+        for name in kernel initrd kernel-modules; do
+            readlink -f "$(readlink $test/systems/plain)/$name" | cut -d / -f 1-4
+        done | sort -u > /tmp/linux
+        grep -- '-linux-' /tmp/linux
+        nix-store --query --requisites "$system" | sort | comm -12 - /tmp/linux | tee /tmp/found
+        test ! -s /tmp/found
+        to alone switch
+        runs alone
+        entry_of alone | grep '+1\.conf$'
+        grep '^title .*(Epitaph 1\.2\.3)' "$(entry_of alone)"
+        # Nothing of the half is left.
+        test ! -e /boot/EFI/epitaph
+        test ! -e /var/lib/epitaph
+        fails ls $entries/epitaph-*
+        next lone
+        ;;
+    lone)
+        started epitaph alone
+        blessed alone
+        test -e /run/host-check
+        logged enter epitaph
+        grep -qx "preferred $(basename "$(entry_of alone)")" /boot/loader/loader.conf
+        runs_already
+        # The kernel is the same, so an upgrade does not restart the machine.
+        upgrade alone
+        test "$(paste -sd ' ' /run/upgraded)" = "boot switch"
+        test ! -e /run/systemd/shutdown/scheduled
+        next swaps
+        crash
+        ;;
+    swaps)
+        # The entry of a boot that was confirmed has no count any more, and its
+        # next boots need no check.
+        started epitaph alone
+        blessed alone
+        test ! -e /run/host-check
+        archived 'Epitaph panic: a crash'
+        remember
+        mains | tee /tmp/mains
+        to swapped switch
+        until has_kernel_of swapped; do sleep 0.1; done
+        until [ "$(follower ActiveState)" = inactive ]; do sleep 0.1; done
+        test "$(follower Result)" = success
+        mains | cmp - /tmp/mains
+        test "$(readlink /run/booted-system)" = "$(system_of swapped)"
+        until [ "$(cat /proc/sys/kernel/epitaph_trial)" = 0 ]; do sleep 0.1; done
+        until systemctl is-active epitaph-confirm; do sleep 0.1; done
+        test -e /run/host-check
+        systemctl --failed --no-legend --plain | tee /tmp/failed
+        test ! -s /tmp/failed
+        whole
+        runs_already
+        # The firmware has not started it yet.
+        entry_of swapped | grep '+1\.conf$'
+        to rejected boot
+        next spared
+        ;;
+    spared)
+        # The newest generation with a try left.
+        started epitaph swapped
+        answered
+        blessed swapped
+        test -e /run/host-check
+        logged swaps epitaph
+        entry_of rejected | grep '+0-1\.conf$'
+        # systemd-boot passes over the entry that comes first.
+        fails epitaph-next-kernel look > /tmp/said 2>&1
+        grep "set-oneshot $(basename "$(entry_of rejected)" +0-1.conf)\.conf" /tmp/said
+        # The same generation again gets no other try by itself.
+        to rejected boot
+        grep "bootctl set-oneshot $(basename "$(entry_of rejected)" +0-1.conf)\.conf" /tmp/switch
+        entry_of rejected | grep '+0-1\.conf$'
+        # Beside NixOS Epitaph begins as on the first day.
+        to one switch
+        test "$(cat /etc/test-generation)" = one
+        fails grep preferred /boot/loader/loader.conf
+        test -e $once
+        next beside
+        ;;
+    beside)
+        started epitaph one
+        confirmed
         next end
         away poweroff
         ;;

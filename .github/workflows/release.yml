@@ -155,6 +155,7 @@ jobs:
           - nixos-installed-confirmed nixos-installed-failed
           - nixos-installed-stuck nixos-installed-leave
           - nixos-installed-hang nixos-installed-onward
+          - nixos-installed-alone
           - crash::epitaph-epitaph::journal-1
     defaults: &shell
       run:
@@ -222,6 +223,7 @@ jobs:
           - nixos-installed-leave
           - nixos-installed-hang
           - nixos-installed-onward
+          - nixos-installed-alone
           - crash::epitaph-epitaph::journal-1
     defaults: *shell
     env:

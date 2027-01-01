@@ -2,7 +2,8 @@
 # `plain` is NixOS alone. `one`, `two`, `follows` and `overtakes` have Epitaph
 # beside it. Epitaph fails in each of the others in a way of its own, while NixOS
 # starts from all of them. `newer`, `overtakes`, `brief` and `hangs` have another
-# release of Epitaph. The boots are in crates/xtask/src/test/installed.rs.
+# release of Epitaph. `alone`, `swapped` and `rejected` have Epitaph and no Linux.
+# The boots are in crates/xtask/src/test/installed.rs.
 {
   target,
   # What `cargo xtask package` makes.
@@ -15,13 +16,18 @@
 let
   epitaph = builtins.getFlake "git+file://${toString ../..}";
   host = epitaph.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
-  machine = name: more: (epitaph.lib.nixos {
+  generation = module: name: more: (epitaph.lib.nixos {
     system = builtins.currentSystem;
     inherit target;
-    modules = [ ../../nixos/installed ../../nixos/register.nix base report more {
+    modules = [ module ../../nixos/register.nix base report more {
       environment.etc."test-generation".text = name;
     } ];
   }).config.system.build.toplevel;
+  machine = generation ../../nixos/installed;
+  alone = name: more: generation ../../nixos/installed/alone.nix name {
+    imports = [ more ];
+    zramSwap.enable = true;
+  };
 
   base = { config, lib, pkgs, ... }: {
     boot.epitaph = {
@@ -128,17 +134,18 @@ let
     };
   };
   installed = {
+    imports = [ checked ];
     boot.epitaph.enable = true;
     # The Linux of the test has no zram.
     boot.epitaph.configuration.zramSwap.enable = true;
-    # It comes after the module's own checks. The steps hold a boot back with
-    # either of the files.
-    boot.epitaph.confirm = ''
-      touch /run/host-check
-      [ ! -e /run/hold ]
-      [ ! -e /var/lib/installed-test/hold ]
-    '';
   };
+  # It comes after the module's own checks. The steps hold a boot back with
+  # either of the files.
+  checked.boot.epitaph.confirm = ''
+    touch /run/host-check
+    [ ! -e /run/hold ]
+    [ ! -e /var/lib/installed-test/hold ]
+  '';
   follows = {
     imports = [ installed ];
     boot.epitaph.nextKernelOnSwitch = true;
@@ -219,6 +226,16 @@ rec {
       imports = [ installed other ];
       boot.epitaph.deadline = lib.mkForce 30;
       boot.epitaph.configuration.system.systemBuilderCommands = lib.mkAfter (init pkgs "while :; do :; done");
+    });
+
+    alone = alone "alone" checked;
+    # A switch to it starts its kernel.
+    swapped = alone "swapped" {
+      imports = [ checked other ];
+      boot.epitaph.nextKernelOnSwitch = true;
+    };
+    rejected = alone "rejected" ({ lib, ... }: {
+      boot.epitaph = { confirm = "false"; deadline = lib.mkForce 30; };
     });
   };
 

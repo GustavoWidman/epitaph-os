@@ -128,7 +128,7 @@ x86_64 = [
     "nixos-mixed", "nixos-mixed-bash", "default", "crash", "exception",
     "nixos-installed-confirmed", "nixos-installed-failed",
     "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
-    "nixos-installed-onward",
+    "nixos-installed-onward", "nixos-installed-alone",
     "nixos-login", "xfstests", "mail-epitaph", "containers",
 ]
 # Emulated. It boots the server that x86_64 has no need to boot twice, and not
@@ -441,7 +441,7 @@ paths = [
 x86_64 = [
     "nixos-installed-confirmed", "nixos-installed-failed",
     "nixos-installed-stuck", "nixos-installed-leave", "nixos-installed-hang",
-    "nixos-installed-onward",
+    "nixos-installed-onward", "nixos-installed-alone",
 ]
 
 # How the service manager starts another kernel under its services, and what
@@ -453,7 +453,7 @@ paths = [
     "userspace/init/src/tools/kexec.rs",
     "userspace/init/src/tools/next_kernel.rs",
 ]
-x86_64 = ["nixos-installed-onward"]
+x86_64 = ["nixos-installed-onward", "nixos-installed-alone"]
 
 # The machines of which the module names what Epitaph lacks. Only the build of
 # this boot looks at them.

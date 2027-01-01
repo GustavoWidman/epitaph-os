@@ -114,16 +114,20 @@ pub(crate) enum Life {
     /// Other kernels start under its services, and the boot of the last one
     /// is never confirmed.
     Onward,
+    /// It leaves Linux, and returns from a generation that fails to the one
+    /// before, until Epitaph runs beside NixOS again.
+    Alone,
 }
 
 impl Life {
-    pub(crate) const ALL: [Life; 6] = [
+    pub(crate) const ALL: [Life; 7] = [
         Life::Confirmed,
         Life::Failed,
         Life::Stuck,
         Life::Leave,
         Life::Hang,
         Life::Onward,
+        Life::Alone,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -134,6 +138,7 @@ impl Life {
             Life::Leave => "nixos-installed-leave",
             Life::Hang => "nixos-installed-hang",
             Life::Onward => "nixos-installed-onward",
+            Life::Alone => "nixos-installed-alone",
         }
     }
 
@@ -146,13 +151,14 @@ impl Life {
             Life::Leave => "leave",
             Life::Hang => "strict",
             Life::Onward => "onward",
+            Life::Alone => "enter",
         }
     }
 
     /// Whether the firmware starts systemd-boot and not surtr, as on a machine
     /// that has no other boot loader than that of NixOS.
     fn has_systemd_boot(self) -> bool {
-        matches!(self, Life::Failed | Life::Stuck | Life::Hang)
+        matches!(self, Life::Failed | Life::Stuck | Life::Hang | Life::Alone)
     }
 
     /// The boots in order. Only the boot loader and the state of the machine say
@@ -221,6 +227,15 @@ impl Life {
                 End::Shutdown("last"),
                 End::Failure("a check that never passes", "epitaph-root: mounted", 60),
                 End::Shutdown("rejected"),
+            ],
+            Life::Alone => &[
+                End::Shutdown("install"),
+                End::Shutdown("enter"),
+                End::Crash("lone"),
+                End::Shutdown("swaps"),
+                End::Failure("a check that never passes", "epitaph-root: mounted", 30),
+                End::Shutdown("spared"),
+                End::Shutdown("beside"),
             ],
         }
     }
