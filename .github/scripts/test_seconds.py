@@ -83,9 +83,9 @@ class Table(unittest.TestCase):
         self.assertEqual({name: row[0] for name, row in rows.items()}, {"boot::nixos-login": 9})
 
     def test_a_boot_without_tests_of_its_name_has_its_own_time(self):
-        rows = seconds.table([[result("boot::nixos-installed-hang", 200), result("kexec::pids", 9)]])
+        rows = seconds.table([[result("boot::nixos-installed", 200), result("kexec::pids", 9)]])
         self.assertEqual({name: row[0] for name, row in rows.items()},
-                         {"boot::nixos-installed-hang": 200, "kexec::pids": 9})
+                         {"boot::nixos-installed": 200, "kexec::pids": 9})
 
     def test_what_the_runs_did_not_have_stays(self):
         old = {

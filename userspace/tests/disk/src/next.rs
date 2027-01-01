@@ -4,6 +4,7 @@
 //! there on each loads the next kernel to keep programs. The kernels are two builds in
 //! turn, which differ in what they keep for themselves.
 
+use std::env::consts::ARCH;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::thread::sleep;
@@ -24,7 +25,12 @@ const BUILDS: [&str; 2] = ["/kernel", "/other-kernel"];
 pub const INIT: &str = "/init";
 const INITRAMFS: &str = "/next";
 /// Where the files of a boot loader are, for whoever starts its default entry.
-pub const BOOT: &str = "/boot";
+const BOOT: &str = "/boot";
+
+/// Where the loader of such an entry has its kernel.
+pub fn kernel_of_entry() -> String {
+    format!("{BOOT}/EFI/epitaph/kernel-{ARCH}.elf")
+}
 
 pub fn say(line: &str) {
     println!("kexec: {line}");
@@ -128,22 +134,21 @@ impl Next {
 
     /// The same, with `options` for that kernel alone.
     pub fn install_with(&self, number: u32, options: &str) {
-        let write = |path: &str, bytes: &[u8]| {
-            let path = format!("{BOOT}/{path}");
-            must(fs::write(&path, bytes), &path);
-        };
-        let entries = format!("{BOOT}/loader/entries");
-        must(fs::create_dir_all(&entries), &entries);
+        for directory in ["EFI/epitaph", "loader/entries"] {
+            let directory = format!("{BOOT}/{directory}");
+            must(fs::create_dir_all(&directory), &directory);
+        }
+        let write = |path: &str, bytes: &[u8]| must(fs::write(path, bytes), path);
         let kernel = self.builds[number as usize % 2];
-        write("kernel", &must(fs::read(kernel), kernel));
-        write("initramfs", &self.archive);
-        write("loader/loader.conf", b"default next.conf\n");
-        let files = "epitaph.kernel=/kernel epitaph.initramfs=/initramfs";
-        let entry = format!(
-            "efi /EFI/epitaph/loader.efi\noptions {files} {} {options}\n",
-            self.line.trim()
-        );
-        write("loader/entries/next.conf", entry.as_bytes());
+        write(&kernel_of_entry(), &must(fs::read(kernel), kernel));
+        let initramfs = format!("{BOOT}/EFI/epitaph/initramfs-{ARCH}.cpio");
+        write(&initramfs, &self.archive);
+        let config = format!("{BOOT}/loader/loader.conf");
+        write(&config, b"default next.conf\n");
+        let line = self.line.trim();
+        let entry = format!("efi /EFI/epitaph/loader.efi\noptions {line} {options}\n");
+        let file = format!("{BOOT}/loader/entries/next.conf");
+        write(&file, entry.as_bytes());
     }
 
     /// Loads the `number`th, which programs go on under.

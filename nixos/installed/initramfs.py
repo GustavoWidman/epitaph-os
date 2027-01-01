@@ -102,6 +102,8 @@ def main(init, checker, out):
     archive.entry("dev/console", 0o020600, device=(5, 1))
     archive.entry("dev/null", 0o020666, device=(1, 3))
     archive.file("epitaph-root", Path(init).read_bytes())
+    # What the kernel starts without `rdinit=`. The program goes by its name.
+    archive.file("init", b"#!/epitaph-root\n")
     checker = Path(checker).resolve()
     archive.file("e2fsck", checker.read_bytes())
     for name, path in sorted(closure(checker).items()):

@@ -58,7 +58,7 @@
     in
     {
       lib = { inherit nixos; };
-      # Runs a machine on Epitaph beside NixOS. See docs/installed.md.
+      # Has a machine run Epitaph. See docs/installed.md.
       nixosModules.default = { lib, pkgs, ... }: {
         # Imported twice, it still counts once.
         key = "epitaph-os#nixosModules.default";

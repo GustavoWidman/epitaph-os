@@ -1,7 +1,5 @@
 # What a machine may have that Epitaph has not. A boot that cannot work is an
-# assertion, and what would be missing from one that works is a warning. This
-# looks at Epitaph's half of the machine, so boot.epitaph.configuration can
-# leave out there what only NixOS has.
+# assertion, and what would be missing from one that works is a warning.
 { config, lib, ... }:
 let
   types = [
@@ -42,8 +40,14 @@ let
     (lib.optional hasZfs config.boot.zfs.modulePackage)
     config.boot.extraModulePackages;
 
+  # LUKS devices of which nothing says what is on them, which may be the root.
+  used = map (it: toString it.device) (filesystems ++ config.swapDevices);
+  unnamed = lib.filter
+    (name: !lib.any (path: lib.elem path used) [ "/dev/mapper/${name}" "/dev/disk/by-id/dm-name-${name}" ])
+    (lib.attrNames config.boot.initrd.luks.devices);
+
   refuse = found: message: map (fs: { assertion = false; message = message fs; }) found;
-  optional = "Give it the option nofail or noauto, or leave it out in boot.epitaph.configuration.";
+  optional = "Give it the option nofail or noauto.";
 in
 {
   assertions =
@@ -58,7 +62,9 @@ in
     ++ refuse (lib.filter (fs: !isBound fs && !isKnown fs.fsType) required) (fs:
       "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}")
     ++ refuse loops (it:
-      "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.");
+      "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.")
+    ++ refuse unnamed (name:
+      "Epitaph cannot open the LUKS device ${name} of boot.initrd.luks.devices, and no file system or swap of this machine says that it is on /dev/mapper/${name}. If it holds nothing that Epitaph needs, name what is on it by that path in fileSystems or swapDevices.");
 
   warnings =
     lib.concatMap (fs: map

@@ -5,7 +5,7 @@ use unit::mount::READ_ONLY;
 
 use unit::root::{verdict, Extension, Root, Verdict};
 
-const SYSTEM: &str = "epitaph.system=/nix/store/x-system";
+const SYSTEM: &str = "init=/nix/store/x-system/init";
 
 fn parse(line: &str) -> Root {
     Root::parse(&format!("{line} {SYSTEM}")).unwrap()
@@ -48,7 +48,10 @@ fn options_and_system() {
     assert!(!read_only("root=/dev/vda2 ro rw"));
     assert!(read_only("root=/dev/vda2 rootflags=ro"));
     assert!(Root::parse("root=/dev/vda2").is_err());
-    assert!(Root::parse("root=/dev/vda2 epitaph.system=x").is_err());
+    // As systemd-boot starts an entry that NixOS wrote.
+    let line = "initrd=\\EFI\\nixos\\x.efi init=/nix/store/x-system/init root=/dev/vda2";
+    assert_eq!(Root::parse(line).unwrap().system, "/nix/store/x-system");
+    assert!(Root::parse("root=/dev/vda2 init=/bin/sh").is_err());
 }
 
 #[test]

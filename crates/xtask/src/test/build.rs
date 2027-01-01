@@ -11,7 +11,6 @@ use super::catalog::{
     userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest, CONTAINER_TEST, DATABASES_TEST,
     MARIADB_TEST, TAILNET_TEST,
 };
-use super::installed::Life;
 use crate::commands::build::{
     build_kernel_with, build_loader, build_service_manager, build_translator, helpers, Compilers,
     Flavor, Made,
@@ -139,7 +138,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
         )
         | BootKind::Crash(_)
         | BootKind::Replay(_) => (KernelBuild::Default, Initramfs::Disk),
-        BootKind::Installed(_) => unreachable!("its disk holds its kernels"),
+        BootKind::Installed => unreachable!("its disk holds its kernels"),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
     }
@@ -334,7 +333,7 @@ pub(crate) fn compile(
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
             .filter(|boot| boot.target == target)
-            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
+            .partition(|boot| matches!(boot.kind, BootKind::Installed));
         let installed = !installed.is_empty();
         let needs = Needs::of(target, &boots, suites);
         let mut made = needs.made();
@@ -414,13 +413,10 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
             .filter(|boot| boot.target == target)
-            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
+            .partition(|boot| matches!(boot.kind, BootKind::Installed));
         if !installed.is_empty() {
             let compilers = Compilers::only(target, flavor, INSTALLED.to_vec());
-            // The others may be in other jobs of the same run.
-            let confirmed = BootKind::Installed(Life::Confirmed);
-            let checks_all = installed.iter().any(|boot| boot.kind == confirmed);
-            installed::build(&compilers, checks_all)?;
+            installed::build(&compilers)?;
         }
         let mut epitaph: Vec<BootKind> = boots
             .iter()
@@ -466,7 +462,7 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
         BootKind::Image(_) => boot.disk_path().as_deref() == Some(disk),
         BootKind::Crash(crash) => disk == crash.root.image_path(target),
         BootKind::Replay(_) => Image::Xfstests.disk_path(target).as_deref() == Some(disk),
-        BootKind::Exception(_) | BootKind::Installed(_) => false,
+        BootKind::Exception(_) | BootKind::Installed => false,
     })
 }
 
@@ -548,7 +544,7 @@ fn build_kernels(target: Target, kernels: &[KernelBuild], flavor: Flavor) -> Res
     })
 }
 
-/// What the compilers make for the disk of the installed machines, beside the
+/// What the compilers make for the disk of the installed machine, beside the
 /// kernel and the loader.
 const INSTALLED: [Made; 2] = [Made::Manager, Made::Translator];
 

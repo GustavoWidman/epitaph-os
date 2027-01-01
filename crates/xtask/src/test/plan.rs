@@ -54,8 +54,8 @@ fn the_plan_names_what_the_catalog_has() {
             }
         }
         for boot in select(all(), &[]) {
-            // Ten minutes each, emulated: a release boots them.
-            if matches!(boot.kind, BootKind::Installed(_)) && target == Target::Aarch64 {
+            // Ten minutes, emulated: a release boots it.
+            if boot.kind == BootKind::Installed && target == Target::Aarch64 {
                 continue;
             }
             let is_reached = |name: String| whole.iter().any(|filter| matches(&name, filter));

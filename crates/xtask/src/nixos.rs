@@ -300,19 +300,3 @@ fn root_of(
     let size = Size::of(&tree, room, disk_size)?;
     Ok((tree, size))
 }
-
-#[cfg(test)]
-mod tests {
-    /// Against a simulated systemd-boot.
-    #[test]
-    fn boot_entries_of_an_installed_machine() {
-        let root = crate::utils::workspace_root();
-        let status = std::process::Command::new("python3")
-            .current_dir(root.join("tests/nixos"))
-            .env("PYTHONPATH", root.join("nixos/installed"))
-            .args(["-B", "-m", "unittest", "test_entries"])
-            .status()
-            .expect("python3 is in the dev shell");
-        assert!(status.success());
-    }
-}

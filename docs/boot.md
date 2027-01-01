@@ -207,7 +207,7 @@ The kernel sets up no LUKS or LVM volume by itself, so an encrypted root takes a
 
 ## Loader handoff
 
-The loader reads `/EFI/epitaph/kernel-<arch>.elf`, or the file of the boot volume that `epitaph.kernel=` in the entry's `options` names, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
+The loader takes the kernel in [its own file](#loader-and-kernel-in-one-file), or `/EFI/epitaph/kernel-<arch>.elf` of the boot volume if it has none. It copies the kernel's `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
 
 - the kernel image at its link address, `0xffff_ffff_8000_0000`, with each segment's permissions;
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
@@ -222,12 +222,12 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
 | `0x8000_0002` | `BootInfo`, the command line, the random seed, the SMBIOS table and the final memory map |
-| `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
+| `0x8000_0003` | The initramfs |
 | `0x8000_0004` | Tables that an interrupt controller goes on using, which a kernel leaves to [the next one](#starting-another-kernel). The loader makes none. |
 | `0x8000_0005` | The page that leads to what the last kernel left of its programs. The loader makes none, nor does any kernel. |
 | `0x8000_0006` | Where the last kernel had its notes on frames, beside `0x8000_0005` only |
 
-`epitaph.initramfs=` names another initramfs. With both options, entries with different kernels fit on one boot volume. A file that an option names has to be there, and only the default initramfs may be missing.
+The initramfs is what the boot manager has in memory for the `initrd` lines of the entry, which the loader gets as Linux does, by `LoadFile2` at the device path of `LINUX_EFI_INITRD_MEDIA_GUID`. Without such lines it is `/EFI/epitaph/initramfs-<arch>.cpio` if that is there, or none for a kernel in the loader's own file.
 
 `initrd_ranges_phys` and `initrd_ranges_count` list the pieces of memory that the initramfs lies in, of which there are none without one. The loader has one piece; a kernel that starts another may have several, and the kernel maps those side by side to read them. It hands their frames to the allocator once nothing reads the archive. The kernel image, too, is in one piece only at its link address: `kernel_phys_base` is where its first page is.
 
@@ -246,6 +246,19 @@ The loader gathers a seed for the kernel's random number generator: 32 bytes fro
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 
 The kernel hands conventional, boot-services and loader memory to its frame allocator. Once it can allocate frames it removes the identity map and frees the identity tables; the kernel tables stay reserved.
+
+### Loader and kernel in one file
+
+`cargo xtask package` also writes `kernel`, an EFI program with both: the loader, with the kernel's ELF file in a section `.kernel` behind its own sections. The firmware loads the whole file, and the loader finds the section there. A boot entry starts it with `linux` and `initrd` as it does a Linux with an EFI stub, so a program that installs kernels needs to know nothing of Epitaph:
+
+```text
+title NixOS
+linux /EFI/nixos/…-kernel.efi
+initrd /EFI/nixos/…-initramfs.efi
+options init=/nix/store/…-nixos-system-machine/init root=/dev/disk/by-label/root
+```
+
+`kexec_file_load` takes the ELF file alone. `systemctl kexec` and `epitaph-next-kernel` get it out of the section.
 
 ## Starting another kernel
 
@@ -466,7 +479,7 @@ If the kernel of that entry is the one that runs, `start` says so, stops nothing
 `/sys/kernel/epitaph_handover` has a line for all that stands in the way of a start. The tool gives each line to the unit of its process. A kernel under which a network namespace cannot go on says of PID 1 that it holds those of units with `PrivateNetwork=`, so a line about that is the unit's. What stops along with such a unit by its dependencies is named as well. A line about a swap area belongs to the swap unit that leads to it, and the one about a disk that is there for such an area to the service that makes the disk before that unit starts. So both stop, the area first, and are back after the start. An encrypted area, as with `randomEncryption` or in `/etc/crypttab`, is in the way only under a kernel that leaves no mapped disks to the next, and then has a new key afterwards. That holds for one from `/etc/fstab` or with a file of its own, but not for one that the service manager made up for an area that somebody else switched on, as nothing would switch that on again. Before anything stops, `start` refuses for all of these reasons at once, and the look tells the same ones:
 
 - Nobody has confirmed yet that the running kernel works. Wait for the confirmation, or give it.
-- The boot entry starts another system (`epitaph.system=`) than the one whose units run, `/run/current-system`. The boot of the next kernel would be confirmed for units that never ran. Switch to that system first.
+- The boot entry starts another system (`init=`) than the one whose units run, `/run/current-system`. The boot of the next kernel would be confirmed for units that never ran. Switch to that system first.
 - The entry or a file of it cannot be read.
 - A swap area has to go off, and what is in it needs more room than there is in memory and in the areas that stay on.
 - Something in the way belongs to no unit, or to one that a start does not bring back: a session, the manager of a user with all that runs in it, a transient unit, one that may not be stopped or started by hand. End that program or that session, and switch off a swap area of no unit with `swapoff`.
@@ -480,7 +493,7 @@ The tool has one line for each process and reason, and says how many more like i
 
 A restart of the machine with `systemctl reboot` needs none of this. Only `start` finds out whether the kernel in the file takes the programs, and says what the kernel's log has on it.
 
-`start` has `epitaph-next-kernel.service` do the work, prints what that says and ends with its status. It first waits for the end of a [switch to another generation](installed.md#generations) that runs, for up to 10 minutes, and then starts what that has made the default. A switch that begins meanwhile waits for the unit. Only one of a system without `boot.epitaph.enable` ends at once and says that it could not acquire the lock. Whoever types it over SSH may lose the connection or press Ctrl-C, and the unit goes on. A session is in the way only if a program in it is. The unit loads the kernel, stops units, and starts the kernel, up to four times if a unit is back or something else came up. Swap units stop first. What is in their areas has to go back into memory, which may take long, and if there is no room for it the change ends there, while all other units still run. A connection that all programs have closed may take a minute to end if the other end does not answer, and it waits for that. If the change fails, all that it stopped starts again. The same happens if the unit is killed, under either kernel, as its `ExecStopPost=` finds the list of them in `/run/epitaph/next-kernel`.
+`start` has `epitaph-next-kernel.service` do the work, prints what that says and ends with its status. It first waits for the end of a [switch to another generation](installed.md#generations) that runs, for up to 10 minutes, and then starts what that has made the default. A switch that begins meanwhile ends at once and says that it could not acquire the lock. Whoever types it over SSH may lose the connection or press Ctrl-C, and the unit goes on. A session is in the way only if a program in it is. The unit loads the kernel, stops units, and starts the kernel, up to four times if a unit is back or something else came up. Swap units stop first. What is in their areas has to go back into memory, which may take long, and if there is no room for it the change ends there, while all other units still run. A connection that all programs have closed may take a minute to end if the other end does not answer, and it waits for that. If the change fails, all that it stopped starts again. The same happens if the unit is killed, under either kernel, as its `ExecStopPost=` finds the list of them in `/run/epitaph/next-kernel`.
 
 At the end it says for how long programs stood still, by a thread that sleeps for a millisecond at a time, and for each unit that it stopped how long that was away, which is longer. Epitaph's manager does not kill a service whose `WatchdogSec=` ran out meanwhile. It looks halfway to the end and at the end, and if a look comes more than 100 ms late, it gives the service its whole time again.
 

@@ -56,13 +56,10 @@ const TOLD: &str = "/run/epitaph/next-kernel.log";
 /// Has the unit start a kernel that runs already. It takes this away.
 const AGAIN: &str = "/run/epitaph/next-kernel-again";
 const SERVICE: &str = "epitaph-next-kernel.service";
-/// What a switch to another system holds, and a change of the kernel as well, so
-/// that neither runs into the other. The first is that of an installed machine,
-/// for the whole of a switch. NixOS has the second, and gives up if it is taken.
-const LOCKS: [&str; 2] = [
-    "/run/epitaph/switch.lock",
-    "/run/nixos/switch-to-configuration.lock",
-];
+/// What NixOS holds while it switches to another system, and a change of the
+/// kernel as well, so that neither runs into the other. A switch gives up if it
+/// is taken.
+const LOCK: &str = "/run/nixos/switch-to-configuration.lock";
 /// How long a switch may take that a change waits for.
 const SWITCH: Duration = Duration::from_secs(600);
 /// How long whoever ran a switch has to see that it is over. The machine may be
@@ -549,38 +546,29 @@ fn change() -> Result<(), String> {
 
 /// Waits for the end of a switch to another system or of another change, and
 /// keeps the next one from starting for as long as the result is there.
-fn alone() -> Result<Vec<File>, String> {
+fn alone() -> Result<File, String> {
     let since = Instant::now();
-    let mut held = Vec::new();
+    let lock = fs::create_dir_all("/run/nixos")
+        .and_then(|()| OpenOptions::new().create(true).append(true).open(LOCK))
+        .map_err(|error| format!("cannot open {LOCK}: {error}"))?;
     let mut has_waited = false;
-    for path in LOCKS {
-        // Whoever can open it can hold everybody up.
-        let mut lock = OpenOptions::new();
-        let lock = lock.create(true).append(true).mode(0o600).open(path);
-        let lock = match lock {
-            // No system of NixOS was switched to since the boot.
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            lock => lock.map_err(|error| format!("cannot open {path}: {error}"))?,
-        };
-        while let Err(why) = lock.try_lock() {
-            if let TryLockError::Error(error) = why {
-                return Err(format!("cannot lock {path}: {error}"));
-            }
-            if since.elapsed() > SWITCH {
-                return Err("a switch to another system or another change does not end".into());
-            }
-            if !has_waited {
-                say("Waiting for the end of a switch to another system or of another change.");
-                has_waited = true;
-            }
-            thread::sleep(TURN);
+    while let Err(why) = lock.try_lock() {
+        if let TryLockError::Error(error) = why {
+            return Err(format!("cannot lock {LOCK}: {error}"));
         }
-        held.push(lock);
+        if since.elapsed() > SWITCH {
+            return Err("a switch to another system or another change does not end".into());
+        }
+        if !has_waited {
+            say("Waiting for the end of a switch to another system or of another change.");
+            has_waited = true;
+        }
+        thread::sleep(TURN);
     }
     if has_waited {
         thread::sleep(SEEN);
     }
-    Ok(held)
+    Ok(lock)
 }
 
 /// Ends what a change that was killed has left, which may be under either of

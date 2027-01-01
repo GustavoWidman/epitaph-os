@@ -24,12 +24,6 @@ boot::net                                         3           -       4         
 boot::nix                                         4           -       8            -            4            15
 boot::nixos                                      14           -      56            -           30            94
 boot::nixos-fallback                              9           -      20            -           10           183
-boot::nixos-installed-confirmed                 143           -       -            -            -             -
-boot::nixos-installed-failed                    153           -       -            -            -             -
-boot::nixos-installed-hang                      194           -       -            -            -             -
-boot::nixos-installed-leave                     215           -       -            -            -             -
-boot::nixos-installed-onward                    193           -       -            -            -             -
-boot::nixos-installed-stuck                     131           -       -            -            -             -
 boot::nixos-login                                 4           -       -            -            -             -
 boot::nixos-mixed                                13           -      84            -           27           128
 boot::nixos-mixed-bash                            3           -      18            -            4            83

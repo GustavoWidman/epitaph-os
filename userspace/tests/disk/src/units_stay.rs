@@ -34,7 +34,7 @@ use cases::{emulated, fail};
 use disk::manager::{
     self, is_active, is_over, look, run, seen, systemctl, until, LIST, NEXT, SURVEY, TOLD,
 };
-use disk::next::{say, Next, BOOT};
+use disk::next::{kernel_of_entry, say, Next};
 use disk::stay::{disk, make};
 
 /// How many kernels they go on under.
@@ -691,9 +691,9 @@ impl Seen {
 /// Nothing stops while anything stands in the way that a look finds. All of it
 /// is told at once, by the look and by the start.
 fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
-    next.install_with(1, "epitaph.system=/system-of-the-entry");
+    next.install_with(1, "init=/nix/store/system-of-the-entry/init");
     must(symlink("/system-of-the-units", SYSTEM), SYSTEM);
-    let kernel = format!("{BOOT}/kernel");
+    let kernel = kernel_of_entry();
     must(fs::rename(&kernel, "/kernel"), "taking the kernel away");
     systemctl(&["start", "--no-block", "job.service"]);
     log(2, "other");
@@ -707,8 +707,9 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let whys = [
         "session-1.scope: nothing starts a scope again",
         "job.service: it is in the middle of its work",
-        "next.conf starts /system-of-the-entry, and the units that run are of /system-of-the-units",
-        "Cannot open /boot/kernel",
+        "next.conf starts /nix/store/system-of-the-entry, and the units that run are of \
+         /system-of-the-units",
+        &format!("Cannot open {kernel}"),
         "it is traced",
         &format!("{node} is a swap area that is on a disk that does not go on"),
         &format!("disks: {} is made of ", node.trim_start_matches("/dev/")),

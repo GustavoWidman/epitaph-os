@@ -139,8 +139,8 @@ jobs:
       path: ${{ steps.build.outputs.path }}
     steps: *package
 
-  # The machine that the `nixos-installed` boots of check.yml take through its
-  # lives with a kernel for debugging, here with what a machine downloads.
+  # The machine that the `nixos-installed` boot of check.yml takes to Epitaph
+  # with a kernel for debugging, here with what a machine downloads.
   boot-x86_64:
     name: Boots on x86_64 (${{ matrix.tests }})
     needs: package-x86_64
@@ -152,9 +152,7 @@ jobs:
         # An installed machine's initramfs mounts its root, and in the crash
         # test the kernel does, which replays the journal.
         tests:
-          - nixos-installed-confirmed nixos-installed-failed
-          - nixos-installed-stuck nixos-installed-leave
-          - nixos-installed-hang nixos-installed-onward
+          - nixos-installed
           - crash::epitaph-epitaph::journal-1
     defaults: &shell
       run:
@@ -205,8 +203,7 @@ jobs:
           path: build/test-logs/
           if-no-files-found: ignore
 
-  # Emulated, which is faster on a runner of its own kind. Each machine has one
-  # for itself, and takes up to 16 minutes there.
+  # Emulated, which is faster on a runner of its own kind.
   boot-aarch64:
     name: Boots on aarch64 (${{ matrix.tests }})
     needs: package-aarch64
@@ -216,12 +213,7 @@ jobs:
       fail-fast: false
       matrix:
         tests:
-          - nixos-installed-confirmed
-          - nixos-installed-failed
-          - nixos-installed-stuck
-          - nixos-installed-leave
-          - nixos-installed-hang
-          - nixos-installed-onward
+          - nixos-installed
           - crash::epitaph-epitaph::journal-1
     defaults: *shell
     env:
