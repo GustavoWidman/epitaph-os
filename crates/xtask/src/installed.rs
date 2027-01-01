@@ -69,7 +69,7 @@ pub(crate) fn build(compilers: &Compilers, checks_all: bool) -> Result<(), Strin
     match env::var_os("EPITAPH_PACKAGE") {
         Some(given) => copy(Path::new(&given), &programs)?,
         None => side_by_side(vec![
-            Box::new(|| package(compilers, &[Part::Kernel, Part::Loader], &programs)),
+            Box::new(|| package(compilers, &[Part::Kernel], &programs)),
             Box::new(|| package(compilers, &[Part::Init], &programs)),
         ])?,
     }
