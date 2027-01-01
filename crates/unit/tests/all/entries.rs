@@ -9,6 +9,10 @@ const EPITAPH: &str = "title Epitaph (NixOS)\nversion 3\nsort-key epitaph\n\
     epitaph.trial=300 panic=5\n";
 const NIXOS: &str = "title NixOS\nlinux /EFI/nixos/linux.efi\ninitrd /EFI/nixos/initrd.efi\n\
     options init=/nix/store/x/init quiet\n";
+/// What NixOS's installer writes for a generation that runs Epitaph alone.
+const ALONE: &str = "title NixOS\nsort-key nixos\nversion Generation 2 NixOS (Epitaph 1.2.3)\n\
+    linux /EFI/nixos/aa-epitaph-1.2.3-kernel.efi\ninitrd /EFI/nixos/bb-epitaph-initramfs.efi\n\
+    options init=/nix/store/x/init root=/dev/vda2 epitaph.trial=300\nmachine-id 1\n";
 const CONFIG: &str = "timeout 5\ndefault nixos-1.conf\npreferred epitaph-one.conf\n";
 
 fn chosen(config: &str, files: &[(&str, &str)]) -> Result<String, String> {
@@ -52,7 +56,11 @@ fn an_entry_names_the_system_that_it_starts() {
     let system = |options: &str| {
         let text = format!("efi /EFI/epitaph/loader.efi\noptions {options}\n");
         let entry = Entry::parse("a.conf", &text).unwrap();
-        let system = entry.kernel("x86_64").unwrap().system().map(String::from);
+        let system = entry
+            .kernel("x86_64", |_| false)
+            .unwrap()
+            .system()
+            .map(String::from);
         system
     };
     assert_eq!(system("ro epitaph.system=/a").as_deref(), Some("/a"));
@@ -131,7 +139,7 @@ fn nothing_is_guessed() {
 fn an_entry_of_an_installed_machine() {
     let entry = Entry::parse("epitaph-one+1.conf", EPITAPH).unwrap();
     assert_eq!(
-        entry.kernel("x86_64"),
+        entry.kernel("x86_64", |_| false),
         Ok(Kernel {
             kernel: "/EFI/epitaph/bb-kernel.elf".into(),
             initramfs: "/EFI/epitaph/cc-initramfs.cpio".into(),
@@ -148,7 +156,9 @@ fn an_entry_of_an_installed_machine() {
 fn an_entry_without_names_has_the_default_files() {
     let text = "efi \\EFI\\epitaph\\loader-aarch64.efi\noptions root=/dev/vda1\n\
         options ro -- epitaph.kernel=/x a\n";
-    let kernel = Entry::parse("e.conf", text).unwrap().kernel("aarch64");
+    let kernel = Entry::parse("e.conf", text)
+        .unwrap()
+        .kernel("aarch64", |_| false);
     assert_eq!(
         kernel,
         Ok(Kernel {
@@ -161,11 +171,47 @@ fn an_entry_without_names_has_the_default_files() {
 }
 
 #[test]
+fn an_entry_of_nixos_has_the_kernel_in_its_program() {
+    let has_kernel = |path: &str| path == "/EFI/nixos/aa-epitaph-1.2.3-kernel.efi";
+    for file in ["nixos-a+1.conf", "nixos-a+0-1.conf", "nixos-a.conf"] {
+        let entry = Entry::parse(file, ALONE).unwrap();
+        assert_eq!(entry.id, "nixos-a.conf");
+        let kernel = entry.kernel("x86_64", has_kernel).unwrap();
+        assert_eq!(kernel.system(), Some("/nix/store/x"));
+        assert_eq!(
+            kernel,
+            Kernel {
+                kernel: "/EFI/nixos/aa-epitaph-1.2.3-kernel.efi".into(),
+                initramfs: "/EFI/nixos/bb-epitaph-initramfs.efi".into(),
+                needs_initramfs: true,
+                command_line: "init=/nix/store/x/init root=/dev/vda2 epitaph.trial=300 \
+                    epitaph.kexec"
+                    .into(),
+            }
+        );
+    }
+    // A Linux of NixOS has its kernel elsewhere.
+    let linux = Entry::parse("nixos-a.conf", NIXOS).unwrap();
+    assert!(linux.kernel("x86_64", has_kernel).is_err());
+    for initrds in ["", "initrd /a\ninitrd /b\n"] {
+        let text = ALONE.replace("initrd /EFI/nixos/bb-epitaph-initramfs.efi\n", initrds);
+        let entry = Entry::parse("nixos-a.conf", &text).unwrap();
+        assert!(entry
+            .kernel("x86_64", has_kernel)
+            .unwrap_err()
+            .contains("initrd"));
+    }
+}
+
+#[test]
 fn another_system_is_refused() {
     let entry = Entry::parse("nixos-1.conf", NIXOS).unwrap();
-    assert!(entry.kernel("x86_64").unwrap_err().contains("nixos-1.conf"));
+    assert!(entry
+        .kernel("x86_64", |_| false)
+        .unwrap_err()
+        .contains("nixos-1.conf"));
     // The installed machine keeps the one to return to beside Epitaph's files.
     let kept = "linux /EFI/epitaph/aa-linux\ninitrd /EFI/epitaph/bb-initrd\noptions quiet\n";
     let entry = Entry::parse("epitaph-nixos-1.conf", kept).unwrap();
-    assert!(entry.kernel("x86_64").is_err());
+    assert!(entry.kernel("x86_64", |_| false).is_err());
 }

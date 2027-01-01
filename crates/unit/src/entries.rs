@@ -27,6 +27,8 @@ pub struct Entry {
     tries: Option<u32>,
     /// The program that it starts.
     program: String,
+    /// The files that systemd-boot has in memory for the program.
+    initrds: Vec<String>,
     options: String,
 }
 
@@ -34,6 +36,7 @@ pub struct Entry {
 /// partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
+    /// The kernel's file, or an EFI program that has the kernel in it.
     pub kernel: String,
     pub initramfs: String,
     /// Whether the entry names the initramfs, which must be there then.
@@ -77,22 +80,28 @@ impl Entry {
     pub fn parse(file: &str, text: &str) -> Option<Entry> {
         let (id, tries) = id(file)?;
         let program = settings(text).find(|(key, _)| matches!(*key, "linux" | "efi" | "uki"))?;
-        let options: Vec<&str> = settings(text)
-            .filter(|(key, _)| *key == "options")
-            .map(|(_, value)| value)
-            .collect();
+        let all = |key| {
+            let settings = settings(text).filter(move |(name, _)| *name == key);
+            settings.map(|(_, value)| value)
+        };
         Some(Entry {
             id,
             tries,
             program: program.1.to_string(),
-            options: options.join(" "),
+            initrds: all("initrd").map(String::from).collect(),
+            options: all("options").collect::<Vec<_>>().join(" "),
         })
     }
 
     /// The files that Epitaph's loader would read for the entry on `arch`, and
-    /// the command line that it would pass. Fails for an entry of another
-    /// system, which this kernel cannot start.
-    pub fn kernel(&self, arch: &str) -> Result<Kernel, String> {
+    /// the command line that it would pass. `has_kernel` tells whether the EFI
+    /// program at a path has Epitaph's kernel in it. Fails for an entry of
+    /// another system, which this kernel cannot start.
+    pub fn kernel(
+        &self,
+        arch: &str,
+        has_kernel: impl FnOnce(&str) -> bool,
+    ) -> Result<Kernel, String> {
         let own = || self.options.split(' ').take_while(|&word| word != "--");
         let path = |key: &str| {
             own()
@@ -100,24 +109,42 @@ impl Entry {
                 .last()
                 .map(|path| path.replace('\\', "/"))
         };
-        let program = self.program.replace('\\', "/").to_lowercase();
-        let kernel = path("epitaph.kernel");
+        let program = self.program.replace('\\', "/");
         // The kernel of the NixOS to return to is in the same directory.
-        let is_loader = program.starts_with("/efi/epitaph/") && program.ends_with(".efi");
-        if kernel.is_none() && !is_loader {
-            return Err(format!(
-                "The default boot entry {} does not start Epitaph, and only the firmware can \
-                 start another system. Use systemctl reboot.",
-                self.id
-            ));
-        }
-        let initramfs = path("epitaph.initramfs");
+        let is_loader = {
+            let program = program.to_lowercase();
+            program.starts_with("/efi/epitaph/") && program.ends_with(".efi")
+        };
+        let (kernel, default) = match path("epitaph.kernel") {
+            Some(kernel) => (kernel, true),
+            None if is_loader => (format!("/EFI/epitaph/kernel-{arch}.elf"), true),
+            None if has_kernel(&program) => (program, false),
+            None => {
+                return Err(format!(
+                    "The default boot entry {} does not start Epitaph, and only the firmware can \
+                     start another system. Use systemctl reboot.",
+                    self.id
+                ));
+            }
+        };
+        let (initramfs, needs_initramfs) = match (path("epitaph.initramfs"), &self.initrds[..]) {
+            (Some(path), _) => (path, true),
+            (None, [path]) => (path.replace('\\', "/"), true),
+            (None, []) if default => (format!("/EFI/epitaph/initramfs-{arch}.cpio"), false),
+            (None, _) => {
+                return Err(format!(
+                    "The boot entry {} does not name one initrd, and only the firmware can start \
+                     it. Use systemctl reboot.",
+                    self.id
+                ));
+            }
+        };
         let mut words: Vec<&str> = self.options.split(' ').collect();
         words.insert(own().count(), MARK);
         Ok(Kernel {
-            kernel: kernel.unwrap_or_else(|| format!("/EFI/epitaph/kernel-{arch}.elf")),
-            needs_initramfs: initramfs.is_some(),
-            initramfs: initramfs.unwrap_or_else(|| format!("/EFI/epitaph/initramfs-{arch}.cpio")),
+            kernel,
+            initramfs,
+            needs_initramfs,
             command_line: words.join(" "),
         })
     }
