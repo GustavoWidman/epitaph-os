@@ -20,7 +20,7 @@ use abi::{
 use handover::{
     parts::{
         self, Contents, Handle, Handles, LentBlock, NativeQueue, Object, QueueEvent, QueueEvents,
-        ServedConnection, Serves, WatchedFile,
+        ServedConnection, ServedDatagrams, Serves, WatchedFile,
     },
     Record, Why,
 };
@@ -28,14 +28,14 @@ use vfs::{OpenFile, PollHead};
 
 use super::{Lent, Queue, Slot, State, BLOCKS, CREDIT, SOMEBODY};
 use crate::{
-    inet::{errors::record::error_again, tcp::TcpSocket},
+    inet::{errors::record::error_again, tcp::TcpSocket, udp::UdpSocket},
     kexec::{
         memory::{list_of, push},
         programs::refused,
     },
     native::{
         pool::Pool,
-        served::{Connection, Served, What},
+        served::{Connection, Datagrams, Served, What},
         REVISION,
     },
     process::{leave::shared::Shared, Process},
@@ -70,13 +70,6 @@ impl Queue {
             file.map_or(Ok(()), |file| push(all, file.clone()))?;
         }
         Ok(())
-    }
-
-    /// What the record has no place for in the queue.
-    pub fn why_not_kept(&self) -> Option<&'static str> {
-        let is_one = |served: &Served| matches!(served.what, What::Datagrams(_));
-        let serves_datagrams = self.state.lock().all().any(is_one);
-        serves_datagrams.then_some("serves datagrams")
     }
 
     /// Adds the sockets of the connections that it serves to `all`.
@@ -264,7 +257,22 @@ impl Known<'_> {
                 socket: _,
                 _file: file,
             } => Serves::Listener(self.files.number_of(file)?),
-            What::Datagrams(_) => return Err(refused(&"a queue that serves datagrams")),
+            What::Datagrams(Datagrams {
+                socket: _,
+                file,
+                held,
+                is_behind,
+                drops,
+                lost,
+                // Nothing is there between two looks.
+                taken: _,
+            }) => Serves::Datagrams(ServedDatagrams {
+                file: self.files.number_of(file)?,
+                held: *held as u32,
+                is_behind: *is_behind,
+                drops: *drops,
+                lost: *lost,
+            }),
             What::Watched { file, head } => Serves::Watched(self.watched(file, head)?),
         })
     }
@@ -322,6 +330,26 @@ pub fn connection_again(
         has_ended,
         unsaid: error_again(error)?,
         has_failed,
+    })
+}
+
+/// The socket of datagrams that is open as `file`, as the last kernel had it.
+pub fn datagrams_again(left: &ServedDatagrams, file: Arc<OpenFile>) -> Result<Datagrams, Why> {
+    let ServedDatagrams {
+        file: _,
+        held,
+        is_behind,
+        drops,
+        lost,
+    } = *left;
+    let socket = file.ops_as::<UdpSocket>();
+    let socket = socket.ok_or(Why::Value("datagrams of something else than a UDP socket"))?;
+    Ok(Datagrams {
+        held: held as usize,
+        is_behind,
+        drops,
+        lost,
+        ..Datagrams::new(socket, file)
     })
 }
 
@@ -402,23 +430,29 @@ pub fn check(left: &NativeQueue) -> Result<(), Why> {
     }
 }
 
-/// Whether this kernel can go on with the connections in `left`.
+/// Whether this kernel can go on with the connections and the sockets in `left`.
 pub fn check_handles(left: &Handles) -> Result<(), Why> {
+    let check = |held: u32, most: usize| match held as usize > most {
+        true => Err(Why::Value("more bytes than a program may have at a time")),
+        false => Ok(()),
+    };
     left.handles.iter().try_for_each(|handle| {
-        let Some(Serves::Connection(served)) = &handle.serves else {
-            return Ok(());
-        };
-        if served.held as usize > CREDIT {
-            return Err(Why::Value("more bytes than a program may have at a time"));
+        match &handle.serves {
+            Some(Serves::Connection(served)) => {
+                check(served.held, CREDIT)?;
+                error_again(served.error).map(drop)
+            }
+            // The last run may go past that.
+            Some(Serves::Datagrams(served)) => check(served.held, CREDIT + BLOCK),
+            _ => Ok(()),
         }
-        error_again(served.error).map(drop)
     })
 }
 
 fn why(error: Errno) -> Why {
     match error {
         Errno::ENOMEM => Why::NoMemory,
-        Errno::EBUSY => Why::Value("a connection that two queues serve"),
+        Errno::EBUSY => Why::Value("a connection or a socket that two queues serve"),
         _ => Why::Value("other blocks than those that are lent"),
     }
 }

@@ -121,7 +121,7 @@ A turn that looks at several sockets takes up to a block from each before it goe
 
 A socket can go from one process to another while others send to it. The old one asks for a `descriptor`, closes the handle and passes the descriptor on, and the new one attaches it. Until the old one closed the handle that fails with `EBUSY`. `sendmsg` on the descriptor of the old process goes on to work for late answers. What the queue has not told of by then stays in the socket for whoever reads it next.
 
-A [next kernel](boot.md#programs-that-go-on-under-the-next-kernel) cannot go on with a queue that serves datagrams.
+Under a [next kernel](boot.md#programs-that-go-on-under-the-next-kernel) all of this goes on: what is lent stays where it is, what has not been told of waits in the socket or comes first, and what was dropped is counted.
 
 ## An echo server
 

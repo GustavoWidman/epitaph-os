@@ -132,7 +132,7 @@ impl RawSocket {
             buffer: _,
         } = self;
         let holder = Holder::raw(number);
-        let waiting = inbox.record(&holder, record)?;
+        let waiting = inbox.record(&holder, true, record)?;
         let (error, path) = errors.record(&holder, record)?;
         let joined = self.net.inet.groups.recorded(inode.ino)?;
         let mut other_groups = list_of(groups.as_deref().map_or(0, <[u32]>::len))?;

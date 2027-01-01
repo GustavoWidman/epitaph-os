@@ -44,7 +44,10 @@ use crate::{
     log::kmsg::Kmsg,
     mm::user::arrive::Objects,
     native::{
-        queue::{record::connection_again, Queue},
+        queue::{
+            record::{connection_again, datagrams_again},
+            Queue,
+        },
         served::What,
     },
     netdev::{
@@ -384,7 +387,7 @@ impl Needs<'_> {
         Ok(())
     }
 
-    /// Has the queues of connections serve what they did, some of it by
+    /// Has the queues of programs serve what they did, some of it by
     /// `files`, and say what their programs have yet to hear.
     fn serve(&self, files: &Numbered<Arc<OpenFile>>) -> Made<()> {
         let queues = &self.behind.native_queues;
@@ -419,6 +422,9 @@ impl Needs<'_> {
                     socket: file.ops_as().ok_or(wrong("a listener that is no socket"))?,
                     _file: file,
                 }
+            }
+            Serves::Datagrams(left) => {
+                What::Datagrams(datagrams_again(left, files.get(left.file)?)?)
             }
             Serves::Watched(WatchedFile { file: 0, .. }) => What::Watched {
                 file: Weak::new(),

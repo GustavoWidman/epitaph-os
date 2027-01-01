@@ -105,7 +105,9 @@ impl UdpSocket {
             is_served: _,
         } = self;
         let holder = parts::Holder::udp(number);
-        let waiting = inbox.record(&holder, record)?;
+        // A program that did not ask for batches reads each datagram by itself.
+        let together = self.state.lock().batches;
+        let waiting = inbox.record(&holder, together, record)?;
         let (error, path) = errors.record(&holder, record)?;
         let joined = self.net.inet.groups.recorded(inode.ino)?;
         let mut other_groups = list_of(groups.as_deref().map_or(0, <[u32]>::len))?;
@@ -322,15 +324,22 @@ pub fn go_on(record: &Record, sockets: &Numbered) {
 
 impl Inbox {
     /// Adds the datagrams to `record` as those of `holder`, and returns how many
-    /// bytes they have.
-    pub fn record(&self, holder: &parts::Holder, record: &mut Record) -> Result<u64, Errno> {
+    /// bytes they have. Several that came as one stay one if they are to stay
+    /// `together`.
+    pub fn record(
+        &self,
+        holder: &parts::Holder,
+        together: bool,
+        record: &mut Record,
+    ) -> Result<u64, Errno> {
         // The next kernel has all of them in one row.
         let Self {
             first: _,
             others: _,
         } = self;
         let mut writer = Writer::new(&mut record.waiting, holder.clone());
-        for (at, message) in self.messages().enumerate() {
+        let messages = self.messages().flat_map(|all| all.parts(together));
+        for (at, message) in messages.enumerate() {
             let Message {
                 from,
                 arrival,
@@ -349,7 +358,7 @@ impl Inbox {
             let some = record.datagrams.last_mut().expect("it has just been added");
             let datagram = Datagram {
                 len: data.len() as u32,
-                from: address(*from),
+                from: address(from),
                 arrival: arrival.recorded(),
             };
             push(&mut some.datagrams, datagram)?;
@@ -376,6 +385,26 @@ impl Inbox {
 }
 
 impl Message {
+    /// All of its datagrams, each by itself, or as the one message that they are
+    /// if they stay `together`.
+    fn parts(&self, together: bool) -> impl Iterator<Item = Message> + '_ {
+        let Self { data, arrival, .. } = self;
+        let each = match together {
+            true => data.len(),
+            false => self.run().each,
+        };
+        // An empty one is a datagram too.
+        let starts = (0..data.len().max(1)).step_by(each.max(1));
+        starts.map(move |start| Self {
+            data: data.part(start..start + each),
+            arrival: Arrival {
+                segment: arrival.segment.filter(|_| together),
+                ..*arrival
+            },
+            ..*self
+        })
+    }
+
     fn arrived(left: &Datagram, bytes: &mut Reader<'_>) -> Result<Self, Why> {
         let Datagram { len, from, arrival } = left;
         Ok(Self {

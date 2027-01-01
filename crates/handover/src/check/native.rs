@@ -8,7 +8,7 @@ use crate::{
     order::sort_by_key,
     parts::{
         Contents, File, Handle, Handles, NativeQueue, Object, Owner, Pool, QueueEvent, QueueEvents,
-        ServedConnection, Serves, TcpLife, To, WatchedFile,
+        ServedConnection, ServedDatagrams, Serves, TcpLife, To, WatchedFile,
     },
     section::Section,
     Error, Record, Why, PAGE_SIZE,
@@ -159,6 +159,10 @@ fn check_handle(record: &Record, handle: &Handle) -> Checked {
             _ => Err("a listener that is no socket"),
         },
         Some(Serves::Watched(watched)) => check_watched(record, watched),
+        Some(Serves::Datagrams(served)) => match leads_to(record, served.file)? {
+            To::UdpSocket(_) => Ok(()),
+            _ => Err("datagrams of something else than a UDP socket"),
+        },
     }
 }
 
@@ -194,15 +198,23 @@ fn check_watched(record: &Record, watched: &WatchedFile) -> Checked {
     }
 }
 
-/// A connection has one handle at the most.
+/// A connection has one handle at the most, and so has a socket of datagrams,
+/// which is known by its one file.
 fn check_sockets(record: &Record) -> Result<(), Error> {
-    let served = || record.served_connections().map(|served| served.socket);
-    let mut sockets = list_of(served().count()).map_err(|why| why.of(Handles::NAME))?;
-    sockets.extend(served());
-    sort_by_key(&mut sockets, |socket| *socket);
-    match sockets.is_sorted_by(|one, next| one < next) {
+    let connections = record.served_connections().map(|served| served.socket);
+    let datagrams = record.served_datagrams().map(|served| served.file);
+    check_once(connections, "a connection with two handles")
+        .and_then(|()| check_once(datagrams, "a socket of datagrams with two handles"))
+        .map_err(|why| why.of(Handles::NAME))
+}
+
+fn check_once(numbers: impl Iterator<Item = u32> + Clone, wrong: &'static str) -> Result<(), Why> {
+    let mut all = list_of(numbers.clone().count())?;
+    all.extend(numbers);
+    sort_by_key(&mut all, |number| *number);
+    match all.is_sorted_by(|one, next| one < next) {
         true => Ok(()),
-        false => Err(Why::Value("a connection with two handles").of(Handles::NAME)),
+        false => Err(Why::Value(wrong)),
     }
 }
 
@@ -226,7 +238,7 @@ fn check_events(record: &Record) -> Result<(), Error> {
 }
 
 /// Whether what the events of a queue lend is lent, and is some of what their
-/// connections count as held.
+/// connections and sockets count as held.
 fn check_events_of(record: &Record, own: &NativeQueue, all: &[QueueEvents]) -> Result<(), Why> {
     let events = || all.iter().flat_map(|some| &some.events);
     if events().any(|event| !(1..=QueueEvent::LAST).contains(&event.kind)) {
@@ -237,10 +249,10 @@ fn check_events_of(record: &Record, own: &NativeQueue, all: &[QueueEvents]) -> R
         return Err(Why::Value("no such memory"));
     };
     let block = u64::from(pool.block);
-    let lending = || events().filter(|event| event.lends());
+    let lending = || events().filter_map(|event| Some((event, event.lends()?)));
     let mut blocks: Vec<u64> = list_of(lending().count())?;
-    for event in lending() {
-        if event.len == 0 || event.at % block + u64::from(event.len) > block {
+    for (event, len) in lending() {
+        if len == 0 || event.at % block + len > block {
             return Err(Why::Value("bytes across the end of a block"));
         }
         blocks.push(event.at / block);
@@ -253,15 +265,26 @@ fn check_events_of(record: &Record, own: &NativeQueue, all: &[QueueEvents]) -> R
             return Err(Why::Value("bytes that are not lent"));
         }
     }
-    let of_connections = || events().filter(|event| event.kind == QueueEvent::DATA);
-    let mut held: Vec<(u32, u32)> = list_of(of_connections().count())?;
-    held.extend(of_connections().map(|event| (event.handle, event.len)));
-    sort_by_key(&mut held, |(handle, _)| *handle);
-    for same in held.chunk_by(|(one, _), (next, _)| one == next) {
-        let served = record.connection_of(own.number, same[0].0);
-        let served = served.ok_or(Why::Value("bytes of no connection"))?;
-        let bytes: u64 = same.iter().map(|(_, len)| u64::from(*len)).sum();
-        if bytes > served.held.into() {
+    // Who took somebody in holds nothing of it.
+    let with_credit = || lending().filter(|(event, _)| event.kind != QueueEvent::ACCEPTED);
+    let mut held: Vec<(u32, u32, u64)> = list_of(with_credit().count())?;
+    held.extend(with_credit().map(|(event, len)| (event.handle, event.kind, len)));
+    sort_by_key(&mut held, |(handle, ..)| *handle);
+    for same in held.chunk_by(|(one, ..), (next, ..)| one == next) {
+        let served = record.served_as(own.number, same[0].0);
+        let (kind, count, wrong) = match served {
+            Some(Serves::Datagrams(served)) => {
+                (QueueEvent::RUN, served.held, "bytes that no datagram has")
+            }
+            Some(Serves::Connection(served)) => {
+                (QueueEvent::DATA, served.held, "datagrams of a connection")
+            }
+            _ => return Err(Why::Value("bytes of no connection")),
+        };
+        if same.iter().any(|(_, of, _)| *of != kind) {
+            return Err(Why::Value(wrong));
+        }
+        if same.iter().map(|(.., len)| len).sum::<u64>() > count.into() {
             return Err(Why::Value("more bytes than are held"));
         }
     }
@@ -269,18 +292,30 @@ fn check_events_of(record: &Record, own: &NativeQueue, all: &[QueueEvents]) -> R
 }
 
 impl Record {
+    /// What queues serve.
+    fn served(&self) -> impl Iterator<Item = &Serves> + Clone {
+        let handles = self.handles.iter().flat_map(|some| &some.handles);
+        handles.filter_map(|handle| handle.serves.as_ref())
+    }
+
     /// The connections that queues serve.
     pub fn served_connections(&self) -> impl Iterator<Item = &ServedConnection> + Clone {
-        let handles = self.handles.iter().flat_map(|some| &some.handles);
-        handles.filter_map(|handle| match &handle.serves {
-            Some(Serves::Connection(served)) => Some(served),
+        self.served().filter_map(|serves| match serves {
+            Serves::Connection(served) => Some(served),
             _ => None,
         })
     }
 
-    /// What `handle` of a queue names, if that is a connection. The handles are
-    /// in order.
-    fn connection_of(&self, queue: u32, handle: u32) -> Option<&ServedConnection> {
+    /// The sockets of datagrams that queues serve.
+    fn served_datagrams(&self) -> impl Iterator<Item = &ServedDatagrams> + Clone {
+        self.served().filter_map(|serves| match serves {
+            Serves::Datagrams(served) => Some(served),
+            _ => None,
+        })
+    }
+
+    /// What `handle` of a queue names. The handles are in order.
+    fn served_as(&self, queue: u32, handle: u32) -> Option<&Serves> {
         let index = handle % PLACES;
         let after = self
             .handles
@@ -288,13 +323,7 @@ impl Record {
         let some = &self.handles[after.checked_sub(1)?];
         let at = index - some.first;
         let found = some.handles.get(at as usize)?;
-        match &found.serves {
-            Some(Serves::Connection(served))
-                if some.queue == queue && found.uses == handle >> INDEX_BITS =>
-            {
-                Some(served)
-            }
-            _ => None,
-        }
+        let is_it = some.queue == queue && found.uses == handle >> INDEX_BITS;
+        found.serves.as_ref().filter(|_| is_it)
     }
 }

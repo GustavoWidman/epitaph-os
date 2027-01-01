@@ -12,7 +12,7 @@ use std::{
 
 use super::{parse, sample, with_runs, written};
 use crate::{
-    parts::{CryptKey, Group, MemoryDisk, Payload, Runs, TargetKind, READS},
+    parts::{CryptKey, Group, Handles, MemoryDisk, Payload, QueueEvents, Runs, TargetKind, READS},
     section::{Found, Section, Sink, Source},
     Record, Why,
 };
@@ -128,6 +128,8 @@ fn rewritten(record: &[u8]) -> Vec<u8> {
             let version = match kind {
                 MemoryDisk::KIND => version_of::<MemoryDisk>(section),
                 Group::KIND => version_of::<Group>(section),
+                Handles::KIND => version_of::<Handles>(section),
+                QueueEvents::KIND => version_of::<QueueEvents>(section),
                 _ => reads.newest,
             };
             rewritten.extend_from_slice(&version.to_le_bytes());
