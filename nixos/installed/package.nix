@@ -1,6 +1,6 @@
-# Epitaph for an installed machine, built from source: the packages `kernel`,
-# `loader` and `init`, and `epitaph`, which has all three and is what
-# `boot.epitaph.package` takes. `rust` is the toolchain with every target.
+# Epitaph for an installed machine, built from source: the packages `kernel` and
+# `init`, and `epitaph`, which has both and is what `boot.epitaph.package` takes.
+# `rust` is the toolchain with every target.
 { pkgs, rust }:
 let
   inherit (pkgs) lib;
@@ -63,12 +63,11 @@ let
   };
 in
 rec {
-  kernel = part "kernel" "The kernel of Epitaph";
-  loader = part "loader" "The EFI program that starts the kernel of Epitaph";
+  kernel = part "kernel" "The kernel of Epitaph and its loader";
   init = part "init" "The service manager of Epitaph and the programs beside it";
   epitaph = pkgs.symlinkJoin {
     name = "epitaph-${version}";
-    paths = [ kernel loader init ];
+    paths = [ kernel init ];
     # A machine can fetch all of it, and needs no builder even for the links.
     allowSubstitutes = true;
   };

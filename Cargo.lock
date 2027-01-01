@@ -2861,6 +2861,7 @@ dependencies = [
  "cairn-tools",
  "clap",
  "cpio",
+ "epitaph-boot",
  "gpt 4.1.0",
  "jobserver",
  "libc",
