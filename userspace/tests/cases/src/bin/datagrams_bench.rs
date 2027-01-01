@@ -3,9 +3,9 @@
 //! socket, and each has a socket of its own to the origin. The forward has a CPU
 //! for itself and works with `epoll` and calls for many messages at once, with a
 //! ring, or with a queue of Epitaph's. The clients wait for each answer, wait
-//! for many long ones, or are new ones all the time. Printed are the answers
-//! per second and the CPU time of the forward for each. The numbers are not
-//! judged: the test passes whenever it runs to the end.
+//! for many long ones, or are new ones all the time, or there is a single one.
+//! Printed are the answers per second and the CPU time of the forward for each.
+//! The numbers are not judged: the test passes whenever it runs to the end.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_int;
@@ -32,7 +32,7 @@ const IP_PKTINFO: c_int = 8;
 const PR_SET_NAME: u64 = 15;
 
 /// How long is measured, and how long before that nothing is.
-const WHILE: Duration = Duration::from_secs(2);
+const WHILE: Duration = Duration::from_secs(1);
 const BEFORE: Duration = Duration::from_millis(300);
 /// Between two measurements, for who counts from outside.
 const REST: Duration = Duration::from_millis(500);
@@ -845,13 +845,17 @@ fn under(load: &Load, serve: Serve, name: &str) -> (f64, f64) {
         i32::from((&said).write_all(&bytes).is_err())
     }));
     let fd = front.as_raw_fd();
-    for cpu in [cpus[1], cpus[3]] {
+    for (at, cpu) in [cpus[1], cpus[3]].into_iter().enumerate() {
+        let clients = (load.clients + 1 - at) / 2;
+        if clients == 0 {
+            continue;
+        }
         children.push(sys::spawn(move || {
             cpu::pin(cpu);
             must(call(Sys::close, [fd as u64]), "close");
             match load.fresh {
                 Some(rate) => ask_and_leave(to, rate / 2),
-                None => ask(to, load.clients / 2, load),
+                None => ask(to, clients, load),
             }
         }));
     }
@@ -871,6 +875,11 @@ fn main() {
     if cpu::usable().len() < 4 {
         cases::skip("the forward, the origin and the clients need four CPUs");
     }
+    // A forward that is late has more sockets than the thousand of its flows.
+    const RLIMIT_NOFILE: u64 = 7;
+    let limit = [1u64 << 14; 2];
+    let args = [0, RLIMIT_NOFILE, limit.as_ptr() as u64, 0];
+    must(call(Sys::prlimit64, args), "RLIMIT_NOFILE");
     let mut report = bench::report();
     let mut ways: Vec<(&str, Serve)> = vec![("epoll", epoll::serve), ("ring", ring::serve)];
     if turns::is_epitaph() {
@@ -895,7 +904,12 @@ fn main() {
         fresh: Some(4000),
         ..many
     };
-    for load in [many, long, new] {
+    let one = Load {
+        name: "one",
+        clients: 1,
+        ..many
+    };
+    for load in [one, many, long, new] {
         for (name, serve) in &ways {
             thread::sleep(REST);
             let name = format!("{name}_{}", load.name);
