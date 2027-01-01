@@ -286,23 +286,26 @@ impl IoStats {
                     .fold(0, u64::wrapping_add)
             }),
         ];
-        let sent = [0, 1].map(|way| self.sum(|part| part.sent[way].load(Relaxed)));
+        let sent = [0, 1].map(|way| self.sum(|part| part.sent[way].load(Acquire)));
         [0, 1].map(|way| sent[way].wrapping_sub(ended[way]))
     }
 
     /// Counts the time up to `now` as busy if a request `ended` just now or
-    /// others are under way. Only the first to come in a millisecond looks, so
-    /// the line of the stamp and those of the other CPUs are rarely asked for.
+    /// others are under way. Those that come after the first in a millisecond
+    /// do not look, so the line of the stamp and those of the other CPUs are
+    /// rarely asked for.
     fn advance(&self, now: u64, ended: bool) {
         let now = now / NS_PER_MS;
         let last = self.stamp.load(Relaxed);
-        if last < now
-            && self
-                .stamp
-                .compare_exchange(last, now, Relaxed, Relaxed)
-                .is_ok()
-            && (ended || self.inflight() != [0, 0])
-        {
+        if last >= now {
+            return;
+        }
+        // Whoever sends a request moves the stamp before it counts it. If one
+        // that is seen here was sent after `last`, the exchange fails, and the
+        // time that the disk was idle until then is nobody's.
+        let is_busy = ended || self.inflight() != [0, 0];
+        let moved = self.stamp.compare_exchange(last, now, Relaxed, Relaxed);
+        if moved.is_ok() && is_busy {
             self.part().busy.fetch_add(now - last, Relaxed);
         }
     }
@@ -402,7 +405,7 @@ impl Ticket {
         for stats in self.accounts() {
             stats.advance(self.start, false);
             let part = stats.part();
-            part.sent[usize::from(self.op != Op::Read)].fetch_add(1, Relaxed);
+            part.sent[usize::from(self.op != Op::Read)].fetch_add(1, Release);
             if self.merges != 0 {
                 let merged = &part.operations(self.op).merged;
                 merged.fetch_add(self.merges, Relaxed);
