@@ -77,7 +77,7 @@ An op that cannot be carried out gives `REFUSED`, and the others go on. A `SEND`
 | `BEHIND`, `ROOM` | The other end does not read what it is sent; it has read some. |
 | `ACCEPTED` | Somebody connected to a listener. The connection has the handle `value` and is served already. `Names` with both addresses are lent. |
 | `READY` | What is watched is ready for the bits of `poll` in `value`. It comes once each time that something happens, as with `EPOLLET`. |
-| `REFUSED` | The op at index `at` of the turn failed with `value`. |
+| `REFUSED` | The op at index `at` of the turn failed with `value`. For a `SEND` of [datagrams](#datagrams) that is in the lower 32 bits of `at`. |
 | `RUN`, `LOST`, `TROUBLE` | Of [datagrams](#datagrams) only. |
 | `WOKEN` | Somebody sent `WAKE`. |
 
@@ -113,7 +113,7 @@ There is no `ERROR` and no `END`. A run has up to 512 datagrams (`MOST_RUN`), an
 
 So the label that came with a run is right for an answer as it is, but for `each` and `ecn`. What was sent to a multicast or broadcast address has that as its `local`, which nothing can be sent from: an answer to it needs zeros there. A program passes a run on by a label of its own in `data` and the bytes at `at + 64` in `lent`, and nobody copies them.
 
-A run is sent whole or refused whole, before any of it goes out. `REFUSED` has the error that `sendmsg` would fail with. For `EMSGSIZE`, `len` is the longest IP packet that the path takes. A run whose datagrams are too long for the path goes out as if each of them had been sent alone: in fragments, or refused, as `IP_MTU_DISCOVER` says. What cannot leave yet waits in the send buffer. Past the size of that `BEHIND` asks the program to stop, and past twice the size a run is refused with `ENOBUFS` and gone. An error that an ICMP message brought never keeps anything from being sent, as it does with `sendmsg`.
+A run is sent whole or refused whole, before any of it goes out. `REFUSED` has the error that `sendmsg` would fail with, and in the upper 32 bits of `at` how many datagrams the run has, or 0 if the kernel could not read its label. For `EMSGSIZE`, `len` is the longest IP packet that the path takes. A run whose datagrams are too long for the path goes out as if each of them had been sent alone: in fragments, or refused, as `IP_MTU_DISCOVER` says. What cannot leave yet waits in the send buffer. Past the size of that `BEHIND` asks the program to stop, and past twice the size a run is refused with `ENOBUFS` and gone. An error that an ICMP message brought never keeps anything from being sent, as it does with `sendmsg`.
 
 `RELEASE`, `GIVES`, `from` and `credit` are as with a connection. A run counts for its bytes and the 64 of the label (`Event::credit`). Once 512 KiB of a handle are lent, what arrives waits in the socket, and is dropped there when that is full.
 

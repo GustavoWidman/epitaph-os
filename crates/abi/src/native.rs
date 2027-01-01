@@ -177,9 +177,10 @@ pub const ROOM: u32 = 5;
 pub const ACCEPTED: u32 = 6;
 /// A descriptor is ready for what `value` says, in the bits of `poll`.
 pub const READY: u32 = 7;
-/// The op at index `at` was not carried out, with the error `value`. If that is
-/// `EMSGSIZE` for a datagram, `len` is the longest IP packet that the path
-/// takes.
+/// The op at index `at` was not carried out, with the error `value`. If it was
+/// to send datagrams, the upper 32 bits of `at` say how many, or 0 if the
+/// kernel could not read that, and with `EMSGSIZE`, `len` is the longest IP
+/// packet that the path takes.
 pub const REFUSED: u32 = 8;
 /// Somebody wants the program to look around.
 pub const WOKEN: u32 = 9;
