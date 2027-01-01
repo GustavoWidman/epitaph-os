@@ -9,10 +9,10 @@ use unit::manager::Event;
 use unit::name::Name;
 use unit::value::{scale_from_permyriad, Exit, SEC};
 use unit::varlink::{
-    Decoder, Dispatch, ProtocolError, Request, ERROR_INTERFACE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_METHOD_NOT_FOUND, ERROR_PERMISSION_DENIED, ERROR_SUBSCRIPTION_TAKEN, GET_INFO_METHOD,
-    GET_INTERFACE_DESCRIPTION_METHOD, MANAGED_OOM_INTERFACE, OOMD_UNIT, SERVICE_INTERFACE,
-    SUBSCRIBE_METHOD,
+    describe, Decoder, Dispatch, ProtocolError, Request, ERROR_INTERFACE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_METHOD_NOT_FOUND, ERROR_PERMISSION_DENIED,
+    ERROR_SUBSCRIPTION_TAKEN, GET_INFO_METHOD, GET_INTERFACE_DESCRIPTION_METHOD,
+    MANAGED_OOM_INTERFACE, OOMD_UNIT, SERVICE_INTERFACE, SUBSCRIBE_METHOD,
 };
 use unit::words::Environment;
 
@@ -610,4 +610,38 @@ fn a_dynamic_user_is_found_by_name_and_number() {
         let reply = ask(&users, "GetUserRecord", &parameters, false);
         assert!(reply.contains(ERROR_INVALID_PARAMETER), "{wrong}: {reply}");
     }
+}
+
+#[test]
+fn the_manager_says_whether_a_kernel_started_this_one() {
+    let call = |more: &str, is_from_a_kernel| {
+        let raw = format!(r#"{{"method":"io.systemd.Manager.Describe"{more}}}"#);
+        let request = Request::parse(raw.as_bytes()).unwrap();
+        describe::dispatch(&request, is_from_a_kernel).unwrap()
+    };
+    let count = |is_from_a_kernel| {
+        let Dispatch::Reply(reply) = call("", is_from_a_kernel) else {
+            panic!("no reply");
+        };
+        assert!(!reply.subscribe);
+        String::from_utf8(reply.bytes).unwrap()
+    };
+    let reply = |count| {
+        let runtime = format!(r#"{{"KExecCount":{count}}}"#);
+        format!("{{\"parameters\":{{\"context\":{{}},\"runtime\":{runtime}}}}}\0")
+    };
+    assert_eq!(count(false), reply(0));
+    assert_eq!(count(true), reply(1));
+    assert!(matches!(
+        call(r#","oneway":true"#, false),
+        Dispatch::NoReply
+    ));
+    let Dispatch::Reply(refusal) = call(r#","parameters":{"x":1}"#, false) else {
+        panic!("no reply");
+    };
+    let refusal = String::from_utf8(refusal.bytes).unwrap();
+    assert!(refusal.contains(ERROR_INVALID_PARAMETER), "{refusal}");
+
+    let other = Request::parse(br#"{"method":"io.systemd.Manager.Reload"}"#).unwrap();
+    assert!(describe::dispatch(&other, false).is_none());
 }
