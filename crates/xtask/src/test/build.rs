@@ -126,7 +126,6 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Debug
             | Image::Firmware
             | Image::Nixos
-            | Image::NixosBeside
             | Image::NixosFallback
             | Image::NixosMixed
             | Image::NixosMixedBash
