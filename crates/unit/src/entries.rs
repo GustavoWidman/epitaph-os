@@ -29,11 +29,9 @@ pub struct Entry {
 /// partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kernel {
-    /// The kernel's file, or an EFI program that has the kernel in it.
+    /// The EFI program that has the kernel in it.
     pub kernel: String,
-    pub initramfs: String,
-    /// Whether the entry names the initramfs, which must be there then.
-    pub needs_initramfs: bool,
+    pub initramfs: Option<String>,
     pub command_line: String,
 }
 
@@ -86,34 +84,25 @@ impl Entry {
         })
     }
 
-    /// The files that Epitaph's loader would read for the entry on `arch`, and
-    /// the command line that it would pass. `has_kernel` tells whether the EFI
-    /// program at a path has Epitaph's kernel in it. Fails for an entry of
-    /// another system, which this kernel cannot start.
-    pub fn kernel(
-        &self,
-        arch: &str,
-        has_kernel: impl FnOnce(&str) -> bool,
-    ) -> Result<Kernel, String> {
-        let program = self.program.replace('\\', "/");
-        let is_loader = program.to_lowercase().starts_with("/efi/epitaph/");
-        let kernel = if is_loader {
-            format!("/EFI/epitaph/kernel-{arch}.elf")
-        } else if has_kernel(&program) {
-            program
-        } else {
+    /// The files of the entry, and the command line that the kernel gets.
+    /// `has_kernel` tells whether the EFI program at a path has Epitaph's kernel
+    /// in it. Fails for an entry of another system, which this kernel cannot
+    /// start.
+    pub fn kernel(&self, has_kernel: impl FnOnce(&str) -> bool) -> Result<Kernel, String> {
+        let kernel = self.program.replace('\\', "/");
+        if !has_kernel(&kernel) {
             return Err(format!(
                 "The default boot entry {} does not start Epitaph, and only the firmware can \
                  start another system. Use systemctl reboot.",
                 self.id
             ));
         };
-        let (initramfs, needs_initramfs) = match &self.initrds[..] {
-            [path] => (path.replace('\\', "/"), true),
-            [] if is_loader => (format!("/EFI/epitaph/initramfs-{arch}.cpio"), false),
+        let initramfs = match &self.initrds[..] {
+            [] => None,
+            [path] => Some(path.replace('\\', "/")),
             _ => {
                 return Err(format!(
-                    "The boot entry {} does not name one initrd, and only the firmware can start \
+                    "The boot entry {} names several initrds, and only the firmware can start \
                      it. Use systemctl reboot.",
                     self.id
                 ));
@@ -125,7 +114,6 @@ impl Entry {
         Ok(Kernel {
             kernel,
             initramfs,
-            needs_initramfs,
             command_line: words.join(" "),
         })
     }

@@ -1,12 +1,9 @@
 use core::arch::{asm, global_asm};
 
 use epitaph_boot::tables::{aarch64_tcr, AARCH64_MAIR};
-use uefi::{cstr16, println, CStr16, Status};
+use uefi::{println, Status};
 
 use crate::paging::allocate_table;
-
-pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
-pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-aarch64.cpio");
 
 const TGRAN4_UNSUPPORTED: u64 = 0xf;
 

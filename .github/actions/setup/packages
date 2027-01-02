@@ -42,7 +42,7 @@ installed() {
   files=$(mktemp -d)
   programs=$files/epitaph-1.2.3
   mkdir -p "$programs/lib/epitaph"
-  touch "$programs"/{kernel,kernel.elf,loader.efi,lib/epitaph/init,initrd}
+  touch "$programs"/{kernel,lib/epitaph/init,initrd}
   programs=$(nix-store --add "$programs")
   system=$(nix build --no-link --print-out-paths --impure --file tests/nixos/installed.nix \
     --argstr target "$arch-linux" --argstr package "$programs" \

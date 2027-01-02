@@ -236,6 +236,8 @@ impl Lints {
     fn run(&self, name: String, dir: &Path, program: &str, args: &[&str]) {
         let mut command = Command::new(program);
         let action = format!("check {name}");
+        // The loader has the kernel in it, whatever that is.
+        command.env("EPITAPH_KERNEL", "/dev/null");
         if let Err(err) = run_command(command.current_dir(dir).args(args), &action) {
             println!("{err}");
             self.failed.lock().unwrap().push(name);

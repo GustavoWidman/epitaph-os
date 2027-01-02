@@ -37,7 +37,7 @@ pub(crate) fn run_exception_test(
         let firmware_vars = prepare_firmware_vars(machine.target, work_dir)?;
         let runtime_image = prepare_runtime_image(work_dir, image)?;
         let options = format!("{} probe", machine.target.serial_console());
-        set_kernel_options(machine.target, &runtime_image, &options, work_dir)?;
+        set_kernel_options(&runtime_image, &options, work_dir)?;
         let picture = work_dir.join("screen.ppm");
         test_qemu_gdbstub_exception(
             case,

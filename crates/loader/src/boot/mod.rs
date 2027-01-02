@@ -8,24 +8,28 @@ use core::convert::Infallible;
 use core::slice;
 
 use epitaph_boot::{
-    elf::{self, KernelImage, LoadSegment, Machine},
-    pe::{self, Place},
+    elf::{KernelImage, LoadSegment, Machine},
     tables::{self, Access, Native, Tables},
     BootInfo, BootRange, EfiMemoryDescriptor, BOOT_INFO_VERSION, COMMAND_LINE_MAX,
-    MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET,
-    RAM_END, SEED_MAX,
+    MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_KERNEL_IMAGE, PAGE_SIZE, PHYS_OFFSET, RAM_END, SEED_MAX,
 };
 use uefi::boot::{self, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::loaded_image::LoadedImage;
-use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
-use uefi::{cstr16, println, CStr16, Guid, Status};
+use uefi::{println, Guid, Status};
 
 use crate::{
     arch,
     paging::{allocate_table, FirmwareFrames, IN_REACH},
 };
+
+/// The kernel's ELF file, in a section of its own, where programs find it that
+/// start the kernel without the firmware.
+#[used]
+#[link_section = ".kernel"]
+static KERNEL: [u8; include_bytes!(env!("EPITAPH_KERNEL")).len()] =
+    *include_bytes!(env!("EPITAPH_KERNEL"));
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let gib_blocks = arch::prepare()?;
@@ -45,24 +49,20 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let cmdline = unsafe { slice::from_raw_parts_mut(cmdline_phys as *mut u8, COMMAND_LINE_MAX) };
     let cmdline_len = read_command_line(cmdline)?;
 
-    let own = own_kernel();
-    let (file, kernel_name) = match own {
-        Some(kernel) => (kernel, cstr16!("The kernel in the loader's file")),
-        None => (read_kernel(arch::KERNEL_PATH)?, arch::KERNEL_PATH),
-    };
-    let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
+    let image = KernelImage::parse(&KERNEL).map_err(|_| Status::LOAD_ERROR)?;
     if image.machine() != Machine::THIS {
         return Err(Status::LOAD_ERROR);
     }
-    check_version(&image, kernel_name)?;
+    if image.boot_version() != Some(BOOT_INFO_VERSION) {
+        println!(
+            "The kernel takes another version of the boot information than {BOOT_INFO_VERSION}"
+        );
+        return Err(Status::INCOMPATIBLE_VERSION);
+    }
     let kernel = load_kernel(&image)?;
-    let initrd = match (initrd::find(), own) {
-        (Some(owner), _) => initrd::load(owner)?,
-        // The one at the loader's own path is not for a kernel in its file.
-        (None, Some(_)) => &[],
-        (None, None) => {
-            read_file(arch::INITRAMFS_PATH, MemoryType(MEMORY_TYPE_INITRD))?.unwrap_or(&[])
-        }
+    let initrd = match initrd::find() {
+        Some(owner) => initrd::load(owner)?,
+        None => &[],
     };
     // SAFETY: that part of the page is this structure's alone.
     unsafe {
@@ -176,88 +176,12 @@ fn read_command_line(buffer: &mut [u8]) -> Result<usize, Status> {
     })
 }
 
-/// The kernel in a section of the loader's own file, which the firmware has in
-/// memory as a whole.
-fn own_kernel() -> Option<&'static [u8]> {
-    let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
-    let (base, size) = image.info();
-    // SAFETY: the firmware put the image there, and nothing writes to the
-    // section that this is for.
-    let program = unsafe { slice::from_raw_parts(base.cast::<u8>(), size as usize) };
-    pe::section(program, pe::KERNEL, Place::Memory)
-}
-
-/// Opens a file of the boot volume and tells its length, or `None` when the
-/// file does not exist.
-fn open_file(path: &CStr16) -> Result<Option<(RegularFile, usize)>, Status> {
-    let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|err| err.status())?;
-    let mut root = fs.open_volume().map_err(|err| err.status())?;
-    let handle = match root.open(path, FileMode::Read, FileAttribute::empty()) {
-        Ok(handle) => handle,
-        Err(err) if err.status() == Status::NOT_FOUND => return Ok(None),
-        Err(err) => return Err(err.status()),
-    };
-    let mut file = handle.into_regular_file().ok_or(Status::UNSUPPORTED)?;
-
-    let mut info_buf = [0_u8; 512];
-    let info = file
-        .get_info::<FileInfo>(&mut info_buf)
-        .map_err(|err| err.status())?;
-    let len = usize::try_from(info.file_size()).map_err(|_| Status::LOAD_ERROR)?;
-    Ok(Some((file, len)))
-}
-
-/// Reads a file of the boot volume into pages of `memory_type`, or `None`
-/// when the file does not exist.
-fn read_file(path: &CStr16, memory_type: MemoryType) -> Result<Option<&'static [u8]>, Status> {
-    let Some((mut file, len)) = open_file(path)? else {
-        return Ok(None);
-    };
-    if len == 0 {
-        return Ok(Some(&[]));
-    }
-    let bytes = allocate_bytes(memory_type, len)?;
-    read_exact(&mut file, bytes)?;
-    Ok(Some(bytes))
-}
-
-/// Reads the kernel's file as far as its segments go. The debug information
-/// behind them is many times their size, more than a small machine has in
-/// one piece.
-fn read_kernel(path: &CStr16) -> Result<&'static [u8], Status> {
-    let (mut file, len) = open_file(path)?.ok_or(Status::NOT_FOUND)?;
-    let mut head = [0; PAGE_SIZE as usize];
-    let head = &mut head[..len.min(PAGE_SIZE as usize)];
-    read_exact(&mut file, head)?;
-    let end = elf::segments_end(head).unwrap_or(len);
-    let bytes = allocate_bytes(MemoryType::LOADER_DATA, end.clamp(head.len(), len))?;
-    let (start, rest) = bytes.split_at_mut(head.len());
-    start.copy_from_slice(head);
-    read_exact(&mut file, rest)?;
-    Ok(bytes)
-}
-
 /// The kernel image copied into one physically contiguous allocation, laid
 /// out exactly as its link addresses are.
 struct LoadedKernel {
     phys_base: u64,
     virt_base: u64,
     size: u64,
-}
-
-/// Refuses a kernel of another build that takes other boot information than
-/// there is. It would stop before it can say why on a screen.
-fn check_version(image: &KernelImage<'_>, name: &CStr16) -> Result<(), Status> {
-    match image.boot_version() {
-        Some(BOOT_INFO_VERSION) => return Ok(()),
-        Some(version) => println!(
-            "{name} takes boot information of version {version}, but this loader has version \
-             {BOOT_INFO_VERSION}"
-        ),
-        None => println!("{name} does not say which boot information it takes"),
-    }
-    println!("Install a loader and a kernel of the same build");
-    Err(Status::INCOMPATIBLE_VERSION)
 }
 
 fn load_kernel(image: &KernelImage<'_>) -> Result<LoadedKernel, Status> {
@@ -331,17 +255,6 @@ fn allocate_bytes(memory_type: MemoryType, len: usize) -> Result<&'static mut [u
     let buffer = allocate(memory_type, page_count(len as u64))?;
     // SAFETY: the pages are this slice's alone, and nothing frees them.
     Ok(unsafe { slice::from_raw_parts_mut(buffer as *mut u8, len) })
-}
-
-fn read_exact(file: &mut RegularFile, mut buffer: &mut [u8]) -> Result<(), Status> {
-    while !buffer.is_empty() {
-        let read = file.read(buffer).map_err(|err| err.status())?;
-        if read == 0 {
-            return Err(Status::LOAD_ERROR);
-        }
-        buffer = &mut buffer[read..];
-    }
-    Ok(())
 }
 
 const fn page_count(len: u64) -> u64 {

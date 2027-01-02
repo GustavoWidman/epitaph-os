@@ -34,7 +34,7 @@ use cases::{emulated, fail};
 use disk::manager::{
     self, is_active, is_over, look, run, seen, systemctl, until, LIST, NEXT, SURVEY, TOLD,
 };
-use disk::next::{kernel_of_entry, say, Next};
+use disk::next::{say, Next, PROGRAM};
 use disk::stay::{disk, make};
 
 /// How many kernels they go on under.
@@ -693,8 +693,7 @@ impl Seen {
 fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     next.install_with(1, "init=/nix/store/system-of-the-entry/init");
     must(symlink("/system-of-the-units", SYSTEM), SYSTEM);
-    let kernel = kernel_of_entry();
-    must(fs::rename(&kernel, "/kernel"), "taking the kernel away");
+    must(fs::rename(PROGRAM, "/kernel"), "taking the kernel away");
     systemctl(&["start", "--no-block", "job.service"]);
     log(2, "other");
     let node = node(OTHER_AREA);
@@ -709,7 +708,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
         "job.service: it is in the middle of its work",
         "next.conf starts /nix/store/system-of-the-entry, and the units that run are of \
          /system-of-the-units",
-        &format!("Cannot open {kernel}"),
+        &format!("Cannot open {PROGRAM}"),
         "it is traced",
         &format!("{node} is a swap area that is on a disk that does not go on"),
         &format!("disks: {} is made of ", node.trim_start_matches("/dev/")),
@@ -748,7 +747,7 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     must(call(Sys::swapoff, [at(&other)]), "swapoff");
     done(DMSETUP, &["remove", "other", "other-log"]);
     must(fs::remove_file(SYSTEM), SYSTEM);
-    must(fs::rename("/kernel", &kernel), "bringing it back");
+    must(fs::rename("/kernel", PROGRAM), "bringing it back");
 
     // One alone, which it waits for.
     fails(
@@ -760,7 +759,12 @@ fn is_refused(shell: &Shell, next: &Next, before: &Seen) {
     let _ = run("systemctl", &["stop", "job.service"]);
 
     // Only the kernel knows what is wrong with this one, and its log says so.
-    must(fs::write(&kernel, [7; 5000]), &kernel);
+    let mut program = must(fs::read(PROGRAM), PROGRAM);
+    // The sections of a program are in whole blocks of its file.
+    let mut blocks = program.chunks_mut(512);
+    let kernel = blocks.find(|block| block.starts_with(b"\x7fELF"));
+    kernel.expect("the program has a kernel in it")[0] = 0;
+    must(fs::write(PROGRAM, program), PROGRAM);
     // The manager starts no other unit so often in ten seconds.
     for _ in 0..7 {
         fails(

@@ -1,6 +1,5 @@
-//! What an installed machine takes of Epitaph: `kernel`, an EFI program with
-//! the kernel in it, both apart as `loader.efi` and `kernel.elf`, and the
-//! programs in `lib/epitaph`. See docs/installed.md.
+//! What an installed machine takes of Epitaph: `kernel`, an EFI program with the
+//! kernel in it, and the programs in `lib/epitaph`. See docs/installed.md.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,16 +7,13 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use super::build::{
-    build_kernel, build_loader, build_service_manager, build_translator, helpers, Compilers,
+    build_kernel, build_service_manager, build_translator, helpers, program_of, Compilers,
 };
-use super::image::write_loadable;
-use crate::pe::with_section;
-use crate::utils::{copy_file, hold};
+use crate::utils::copy_file;
 
 /// A part of the package that builds without the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Part {
-    /// With the loader.
     Kernel,
     Init,
 }
@@ -34,9 +30,7 @@ pub(crate) fn package(compilers: &Compilers, parts: &[Part], dir: &Path) -> Resu
     let has = |part| parts.is_empty() || parts.contains(&part);
     if has(Part::Kernel) {
         let kernel = build_kernel(target, compilers.flavor)?;
-        write_loadable(&kernel, &dir.join("kernel.elf"))?;
-        copy_file(&build_loader(target)?, &dir.join("loader.efi"))?;
-        unite(dir)?;
+        copy_file(&program_of(&kernel), &dir.join("kernel"))?;
     }
     if has(Part::Init) {
         let init = build_service_manager(compilers, &[])?;
@@ -51,16 +45,4 @@ pub(crate) fn package(compilers: &Compilers, parts: &[Part], dir: &Path) -> Resu
         }
     }
     Ok(())
-}
-
-/// Makes `kernel` of the `loader.efi` and the `kernel.elf` in `dir`.
-pub(crate) fn unite(dir: &Path) -> Result<(), String> {
-    let read =
-        |name: &str| fs::read(dir.join(name)).map_err(|err| format!("cannot read {name}: {err}"));
-    let program = with_section(
-        &read("loader.efi")?,
-        epitaph_boot::pe::KERNEL,
-        &read("kernel.elf")?,
-    )?;
-    hold(&dir.join("kernel"), &program)
 }

@@ -40,7 +40,7 @@ prepare() {
     mcopy -s -i /dev/vdb1 ::/EFI ::/loader /boot/
     echo 'default next.conf' > /boot/loader/loader.conf
     echo "title next
-efi /EFI/epitaph/loader.efi
+linux /EFI/epitaph/kernel.efi
 options $(cat /proc/cmdline)" > /boot/loader/entries/next.conf
 
     docker load -q -i $files/image.tar

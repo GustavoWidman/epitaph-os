@@ -46,14 +46,10 @@ fn a_preferred_entry_without_a_try_is_passed_over() {
 #[test]
 fn an_entry_names_the_system_that_it_starts() {
     let system = |options: &str| {
-        let text = format!("efi /EFI/epitaph/loader.efi\noptions {options}\n");
+        let text = format!("linux /EFI/epitaph/kernel.efi\noptions {options}\n");
         let entry = Entry::parse("a.conf", &text).unwrap();
-        let system = entry
-            .kernel("x86_64", |_| false)
-            .unwrap()
-            .system()
-            .map(String::from);
-        system
+        let kernel = entry.kernel(|_| true).unwrap();
+        kernel.system().map(String::from)
     };
     let nixos = "init=/nix/store/a-system/init ro";
     assert_eq!(system(nixos).as_deref(), Some("/nix/store/a-system"));
@@ -125,18 +121,14 @@ fn nothing_is_guessed() {
 }
 
 #[test]
-fn the_loader_has_files_of_its_own() {
-    let text = "efi \\EFI\\epitaph\\loader-aarch64.efi\noptions root=/dev/vda1\n\
-        options ro -- a\n";
-    let kernel = Entry::parse("e.conf", text)
-        .unwrap()
-        .kernel("aarch64", |_| false);
+fn an_entry_may_have_no_initrd() {
+    let text = "efi \\EFI\\epitaph\\kernel.efi\noptions root=/dev/vda1\noptions ro -- a\n";
+    let entry = Entry::parse("e.conf", text).unwrap();
     assert_eq!(
-        kernel,
+        entry.kernel(|_| true),
         Ok(Kernel {
-            kernel: "/EFI/epitaph/kernel-aarch64.elf".into(),
-            initramfs: "/EFI/epitaph/initramfs-aarch64.cpio".into(),
-            needs_initramfs: false,
+            kernel: "/EFI/epitaph/kernel.efi".into(),
+            initramfs: None,
             command_line: "root=/dev/vda1 ro epitaph.kexec -- a".into(),
         })
     );
@@ -148,14 +140,13 @@ fn an_entry_of_nixos_has_the_kernel_in_its_program() {
     for file in ["nixos-a+1.conf", "nixos-a+0-1.conf", "nixos-a.conf"] {
         let entry = Entry::parse(file, EPITAPH).unwrap();
         assert_eq!(entry.id, "nixos-a.conf");
-        let kernel = entry.kernel("x86_64", has_kernel).unwrap();
+        let kernel = entry.kernel(has_kernel).unwrap();
         assert_eq!(kernel.system(), Some("/nix/store/x"));
         assert_eq!(
             kernel,
             Kernel {
                 kernel: "/EFI/nixos/aa-epitaph-1.2.3-kernel.efi".into(),
-                initramfs: "/EFI/nixos/bb-epitaph-initramfs.efi".into(),
-                needs_initramfs: true,
+                initramfs: Some("/EFI/nixos/bb-epitaph-initramfs.efi".into()),
                 command_line: "init=/nix/store/x/init root=/dev/vda2 epitaph.trial=300 \
                     epitaph.kexec"
                     .into(),
@@ -164,22 +155,17 @@ fn an_entry_of_nixos_has_the_kernel_in_its_program() {
     }
     // A Linux of NixOS has its kernel elsewhere.
     let linux = Entry::parse("nixos-a.conf", LINUX).unwrap();
-    assert!(linux.kernel("x86_64", has_kernel).is_err());
-    for initrds in ["", "initrd /a\ninitrd /b\n"] {
-        let text = EPITAPH.replace("initrd /EFI/nixos/bb-epitaph-initramfs.efi\n", initrds);
-        let entry = Entry::parse("nixos-a.conf", &text).unwrap();
-        assert!(entry
-            .kernel("x86_64", has_kernel)
-            .unwrap_err()
-            .contains("initrd"));
-    }
+    assert!(linux.kernel(has_kernel).is_err());
+    let several = EPITAPH.replace("options", "initrd /b\noptions");
+    let entry = Entry::parse("nixos-a.conf", &several).unwrap();
+    assert!(entry.kernel(has_kernel).unwrap_err().contains("initrds"));
 }
 
 #[test]
 fn another_system_is_refused() {
     let entry = Entry::parse("nixos-1.conf", LINUX).unwrap();
     assert!(entry
-        .kernel("x86_64", |_| false)
+        .kernel(|_| false)
         .unwrap_err()
         .contains("nixos-1.conf"));
 }

@@ -38,13 +38,6 @@ impl Target {
         }
     }
 
-    pub(crate) fn loader_binary_name(self) -> &'static str {
-        match self {
-            Self::X86_64 => "loader-x86_64.efi",
-            Self::Aarch64 => "loader-aarch64.efi",
-        }
-    }
-
     pub(crate) fn linux_target(self) -> &'static str {
         match self {
             Self::X86_64 => "x86_64-unknown-linux-musl",

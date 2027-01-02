@@ -4,7 +4,6 @@
 //! there on each loads the next kernel to keep programs. The kernels are two builds in
 //! turn, which differ in what they keep for themselves.
 
-use std::env::consts::ARCH;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::thread::sleep;
@@ -19,7 +18,9 @@ use crate::kexec::{self, CMD_KEXEC, KEEP_PROGRAMS};
 
 /// Where the root of the first kernel has the two builds.
 const INSTALLED: [&str; 2] = ["/etc/kexec-kernel", "/etc/kexec-other-kernel"];
-/// Where the initramfs has them. The first is that of the even numbers.
+/// Where that root has the EFI programs with them.
+const PROGRAMS: [&str; 2] = ["/etc/kexec-program", "/etc/kexec-other-program"];
+/// Where the initramfs has the builds. The first is that of the even numbers.
 const BUILDS: [&str; 2] = ["/kernel", "/other-kernel"];
 /// Where this program is there.
 pub const INIT: &str = "/init";
@@ -27,10 +28,8 @@ const INITRAMFS: &str = "/next";
 /// Where the files of a boot loader are, for whoever starts its default entry.
 const BOOT: &str = "/boot";
 
-/// Where the loader of such an entry has its kernel.
-pub fn kernel_of_entry() -> String {
-    format!("{BOOT}/EFI/epitaph/kernel-{ARCH}.elf")
-}
+/// The program of such an entry, with the kernel in it.
+pub const PROGRAM: &str = "/boot/EFI/epitaph/kernel.efi";
 
 pub fn say(line: &str) {
     println!("kexec: {line}");
@@ -139,14 +138,17 @@ impl Next {
             must(fs::create_dir_all(&directory), &directory);
         }
         let write = |path: &str, bytes: &[u8]| must(fs::write(path, bytes), path);
-        let kernel = self.builds[number as usize % 2];
-        write(&kernel_of_entry(), &must(fs::read(kernel), kernel));
-        let initramfs = format!("{BOOT}/EFI/epitaph/initramfs-{ARCH}.cpio");
+        let program = PROGRAMS[number as usize % 2];
+        write(PROGRAM, &must(fs::read(program), program));
+        let initramfs = format!("{BOOT}/EFI/epitaph/initramfs.cpio");
         write(&initramfs, &self.archive);
         let config = format!("{BOOT}/loader/loader.conf");
         write(&config, b"default next.conf\n");
         let line = self.line.trim();
-        let entry = format!("efi /EFI/epitaph/loader.efi\noptions {line} {options}\n");
+        let entry = format!(
+            "linux /EFI/epitaph/kernel.efi\ninitrd /EFI/epitaph/initramfs.cpio\n\
+             options {line} {options}\n"
+        );
         let file = format!("{BOOT}/loader/entries/next.conf");
         write(&file, entry.as_bytes());
     }
