@@ -52,17 +52,17 @@ in
 {
   assertions =
     refuse (lib.filter (fs: lib.elem fs.mountPoint early || fs.neededForBoot) others) (fs:
-      "Epitaph mounts ${at fs} only after activation, which needs it. It has to be a part of the root filesystem.")
+      "Epitaph mounts ${at fs} only after the system's activation, which needs it. Keep ${fs.mountPoint} on the root filesystem.")
     ++ refuse (lib.filter (fs: fs.mountPoint == "/" && isMapped fs) filesystems) (fs:
-      "Nothing in Epitaph's initramfs sets up LVM, RAID or LUKS volumes, so it cannot mount ${at fs} from ${fs.device}.")
+      "Epitaph cannot have its root filesystem on LVM, RAID or LUKS: nothing sets up ${fs.device} before ${at fs} is mounted.")
     ++ refuse (lib.filter isMapped required) (fs:
       "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so it cannot mount ${at fs} from ${fs.device}. ${optional}")
     ++ refuse (lib.filter (it: isMapped it && isRequired it) config.swapDevices) (it:
-      "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, which would wait for the swap on ${it.device}. ${optional}")
+      "Nothing on Epitaph sets up LVM, RAID or LUKS volumes at boot, so the boot would wait in vain for the swap on ${it.device}. ${optional}")
     ++ refuse (lib.filter (fs: !isBound fs && !isKnown fs.fsType) required) (fs:
-      "Epitaph cannot mount ${at fs}, as it has no ${fs.fsType}. ${optional}")
+      "Epitaph cannot mount ${at fs}, as it has no driver for ${fs.fsType}. ${optional}")
     ++ refuse loops (it:
-      "Epitaph takes no swap on a loop disk, which the encrypted swap file ${it.device} needs. Leave out its randomEncryption, or give a partition without size.")
+      "Epitaph cannot swap to the encrypted file ${it.device}. Turn its randomEncryption off, or use a partition, which can be encrypted.")
     ++ refuse unnamed (name:
       "Epitaph cannot open the LUKS device ${name} of boot.initrd.luks.devices, and no file system or swap of this machine says that it is on /dev/mapper/${name}. If it holds nothing that Epitaph needs, name what is on it by that path in fileSystems or swapDevices.");
 
@@ -70,22 +70,22 @@ in
     lib.concatMap (fs: map
       (option: "The option ${option} of ${at fs} has no effect on Epitaph.")
       (lib.filter isLeft fs.options)) filesystems
-    ++ map (fs: "Epitaph grows no mounted ${fs.fsType}: x-systemd.growfs of ${at fs} has no effect on it.")
+    ++ map (fs: "Epitaph cannot grow a mounted ${fs.fsType}, so x-systemd.growfs of ${at fs} has no effect on it.")
       (lib.filter (fs: has fs "x-systemd.growfs" && !lib.elem fs.fsType [ "auto" "ext4" ]) filesystems)
     ++ lib.optional hasZfs
-      "Epitaph has no ZFS: the datasets of the pools are not mounted on it."
+      "Epitaph has no ZFS, so the filesystems of the pools are not mounted on it."
     ++ lib.optional (config.environment.etc ? crypttab)
       "Epitaph does not read /etc/crypttab: its volumes stay closed."
     ++ map (table: "Epitaph does not read /etc/${table}: its volumes are not set up.")
       (lib.filter (table: config.environment.etc ? ${table}) [ "veritytab" "integritytab" "clonetab" ])
     ++ lib.optional (config.zramSwap.enable && config.zramSwap.writebackDevice != null)
-      "Epitaph moves no pages of swap in memory to a disk: zramSwap.writebackDevice has no effect on it."
+      "Epitaph keeps compressed swap in memory, so zramSwap.writebackDevice has no effect on it."
     ++ lib.optional (config.networking.bonds != { })
       "Epitaph has no bonded network links: networking.bonds has no effect on it."
     ++ lib.optional config.services.nfs.server.enable
       "Epitaph serves NFS over versions 4.1 and 4.2 alone, without Kerberos."
     ++ lib.optional config.virtualisation.libvirtd.enable
-      "Epitaph has no KVM: the machines of virtualisation.libvirtd are emulated on it, or do not start."
+      "Epitaph has no KVM: the virtual machines of virtualisation.libvirtd run without the CPU's help and so much slower, or do not start."
     ++ lib.optional (modules != [ ])
-      "Epitaph loads no modules: the drivers of boot.extraModulePackages are missing on it.";
+      "Epitaph cannot load modules of Linux, so the drivers of boot.extraModulePackages are missing on it.";
 }
