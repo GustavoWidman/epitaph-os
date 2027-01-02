@@ -101,6 +101,13 @@
           {
             x86_64 = program "surtrx64.efi" "sha256-6NnB1XMWALCho2jjfpIQaJ1BVC0Ltbosx+XpLsfZbYY=";
             aarch64 = program "surtraa64.efi" "sha256-aazGTv405M1U8vIpVImLsyRcSHZqz+tEbXSknnD5DsU=";
+            # Its NixOS module.
+            source = pkgs.fetchFromGitHub {
+              owner = "GustavoWidman";
+              repo = "surtr";
+              tag = "v${version}";
+              hash = "sha256-F60KuZxUay2fw162Fw9YDXU9KujfuQVrIKCYM5PPRJQ=";
+            };
           };
         busybox = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
@@ -315,6 +322,7 @@
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
+          export EPITAPH_OVMF_SECURE_CODE="${pkgs.qemu}/share/qemu/edk2-x86_64-secure-code.fd"
           # The build of AAVMF in nixpkgs never hears its timer on a GICv3 under
           # Apple's hypervisor.
           export EPITAPH_AAVMF_CODE="${pkgs.qemu}/share/qemu/edk2-aarch64-code.fd"
@@ -322,6 +330,7 @@
           export EPITAPH_SBSA_FIRMWARE="${sbsaFirmware}"
           export EPITAPH_SURTR_X64="${surtr.x86_64}"
           export EPITAPH_SURTR_AA64="${surtr.aarch64}"
+          export EPITAPH_SURTR_SOURCE="${surtr.source}"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
           export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"

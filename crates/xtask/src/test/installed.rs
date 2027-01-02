@@ -1,9 +1,9 @@
-//! A machine that gets Epitaph, from the day it runs NixOS on Linux on: one
-//! disk and one set of firmware variables through all boots, each of which the
-//! boot loader chooses. A service of the machine, `tests/nixos/installed.sh`,
-//! checks what started and leads to the next step. After each boot the host
-//! checks the root with `e2fsck`, whose journal it first replays on a copy if
-//! the boot crashed.
+//! A machine that gets Epitaph, from the day it runs NixOS on Linux on, or one
+//! that turns Secure Boot on: one disk and one set of firmware variables through
+//! all boots, each of which the boot loader chooses. A service of the machine,
+//! `tests/nixos/installed.sh`, checks what started and leads to the next step.
+//! After each boot the host checks the root with `e2fsck`, whose journal it first
+//! replays on a copy if the boot crashed.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -25,7 +25,7 @@ use crate::commands::{
     drive_args, prepare_firmware_vars, qemu_command, scaled, Drive, HEADLESS, RNG_ARGS,
 };
 use crate::disk;
-use crate::installed::disk_path;
+use crate::installed::Installation;
 use crate::monitor::Monitor;
 use crate::net::{free_port, Card};
 use crate::utils::copy_file;
@@ -60,7 +60,14 @@ enum End {
 
 /// The boots in order. Only the boot loader and the state of the machine say
 /// which system each one starts; the steps check it.
-const BOOTS: [End; 7] = [
+fn order(which: Installation) -> &'static [End] {
+    match which {
+        Installation::Upgrades => &UPGRADES,
+        Installation::SecureBoot => &SECURE_BOOT,
+    }
+}
+
+const UPGRADES: [End; 7] = [
     End::Shutdown("install"),
     // The kernel resets the machine.
     End::Failure("an init that hangs", "epitaph-root: mounted", 30),
@@ -72,10 +79,19 @@ const BOOTS: [End; 7] = [
     End::Shutdown("spared"),
 ];
 
-pub(super) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+const SECURE_BOOT: [End; 6] = [
+    End::Shutdown("enroll"),
+    End::Shutdown("signed"),
+    End::Shutdown("other-kernel"),
+    End::Shutdown("other-entry"),
+    End::Shutdown("other-initramfs"),
+    End::Shutdown("whole"),
+];
+
+pub(super) fn run(boot: &Boot, which: Installation, work_dir: &Path, log: &Path) -> Report {
     let start = Instant::now();
     let mut output = String::new();
-    let result = boots(boot, work_dir, &mut output);
+    let result = boots(boot, which, work_dir, &mut output);
     let _ = fs::write(log, &output);
     let interrupted = super::soak::interrupted();
     let (results, tail) = match result {
@@ -93,15 +109,20 @@ pub(super) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     }
 }
 
-fn boots(boot: &Boot, work_dir: &Path, output: &mut String) -> Result<(), String> {
+fn boots(
+    boot: &Boot,
+    which: Installation,
+    work_dir: &Path,
+    output: &mut String,
+) -> Result<(), String> {
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
     let image = work_dir.join("disk.img");
-    copy_file(&disk_path(boot.target), &image)?;
+    copy_file(&which.disk_path(boot.target), &image)?;
     let vars = prepare_firmware_vars(boot.target, work_dir)?;
     // How long the machine was away already, and since when.
     let mut away: Option<(String, Duration)> = None;
-    for end in BOOTS {
+    for &end in order(which) {
         let start = Instant::now();
         let name = match end {
             End::Shutdown(name) | End::Crash(name) | End::Failure(name, ..) => name,

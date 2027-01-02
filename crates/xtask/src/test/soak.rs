@@ -630,7 +630,7 @@ fn save_failure(
 
     let mut copied_kernel = None;
     // An installed machine starts the kernels on its disk.
-    let is_installed = archive.boot.kind == BootKind::Installed;
+    let is_installed = matches!(archive.boot.kind, BootKind::Installed(_));
     if archive.boot.kernels().contains(&Kernel::Epitaph) && !is_installed {
         let source = build::kernel_path(archive.boot.target, archive.boot.kind);
         if source.exists() {
@@ -1039,6 +1039,7 @@ mod tests {
 
     use super::*;
     use crate::commands::DiskDevice;
+    use crate::installed::Installation;
     use crate::test::catalog::{self, Image, Variant};
     use crate::test::report::{Raw, Status};
 
@@ -1135,7 +1136,7 @@ mod tests {
             accel: Accel::Kvm,
             cpus: 4,
             disk: DiskDevice::VirtioBlk,
-            kind: BootKind::Installed,
+            kind: BootKind::Installed(Installation::Upgrades),
             scripts: vec![],
             expected: vec![],
             only: vec![],

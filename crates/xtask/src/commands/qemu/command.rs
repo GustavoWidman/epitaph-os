@@ -445,12 +445,16 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
 
 /// The firmware of a machine, which keeps its variables in `vars`.
 pub(crate) fn firmware_args(target: Target, vars: &Path) -> Result<Vec<String>, String> {
-    let code = required_env(target.firmware_code_env())?;
+    flash_args(&required_env(target.firmware_code_env())?, vars)
+}
+
+/// The two flash chips of a machine, with its firmware and its variables.
+pub(crate) fn flash_args(code: &Path, vars: &Path) -> Result<Vec<String>, String> {
     Ok(vec![
         "-drive".into(),
         format!(
             "if=pflash,format=raw,readonly=on,file={}",
-            path_as_str(&code)?
+            path_as_str(code)?
         ),
         "-drive".into(),
         format!("if=pflash,format=raw,file={}", path_as_str(vars)?),
