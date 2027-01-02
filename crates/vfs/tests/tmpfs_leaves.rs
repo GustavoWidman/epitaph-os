@@ -1,6 +1,7 @@
 //! A tmpfs that another kernel builds again from what this one left of it is
 //! the same to every program.
 
+#[path = "all/record/mod.rs"]
 mod record;
 #[path = "../../asked/tests/scarce/mod.rs"]
 mod scarce;

@@ -2,6 +2,7 @@
 //! Each allocation of some length fails in turn, and the transaction is as it
 //! was. One that cannot fail ends the test, as it would end the kernel.
 
+#[path = "all/rw/mod.rs"]
 mod rw;
 
 use std::alloc::{GlobalAlloc, Layout, System};

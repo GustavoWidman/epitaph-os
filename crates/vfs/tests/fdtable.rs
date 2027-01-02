@@ -1,3 +1,4 @@
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::alloc;

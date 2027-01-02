@@ -1,6 +1,7 @@
 //! Mount namespaces: what a copy has, and how mounts pass between mounts
 //! that share them.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::alloc;

@@ -1,5 +1,6 @@
 //! Batches for which there is no memory at one point or another.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::{alloc::Layout, ptr::NonNull};

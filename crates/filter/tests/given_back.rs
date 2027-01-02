@@ -1,5 +1,6 @@
 //! What the table of connections still takes once most of them are gone.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::{

@@ -98,7 +98,7 @@ pub(super) const TESTS: &[Test] = &[("heap_churn", heap_churn)];
 
 The tests run one after another on one thread. A test that waits for a limit of the kernel holds a `skip::idle_time()`, with which the clock leaves out the time in which all CPUs are idle. It must not hold one while it waits for a device.
 
-**A test of a crate.** In the crate's own code or in a file `crates/<crate>/tests/<name>.rs`. Where there is a directory `tests/all`, its files are one program, and `main.rs` there has to name each. A test that takes longer than some ten seconds has a name that begins with `long_` and is `#[ignore]`d: the night runs it, and so does `cargo xtask host --long`.
+**A test of a crate.** In the crate's own code, or in `crates/<crate>/tests/all/<name>.rs`, which `main.rs` beside it has to name. All files there are one program, as each program takes seconds to link. Only a file that sets something for its whole program, such as a `#[global_allocator]` or `vfs::set_pause`, is a program of its own, beside `all`. `cargo xtask lint` finds a file that would not run. A test that takes longer than some ten seconds has a name that begins with `long_` and is `#[ignore]`d: the night runs it, and so does `cargo xtask host --long`.
 
 **A console script.** `tests/console/<name>.expect` is `console::<name>`. It types into the serial console and waits for what comes:
 
