@@ -131,12 +131,12 @@ pub(super) fn write(net: &Net, family: Family, whose: Whose, at: usize, text: &[
         check_forwarder(net)?;
     }
     let value = parse(text)?;
-    net.between_sweeps(|| {
-        net.change(|draft| match family {
-            Family::V4 => draft.configure_v4(whose, V4::ALL[at], value),
-            Family::V6 => draft.configure_v6(whose, V6::ALL[at], value),
-        })
-    })
+    match family {
+        Family::V4 => {
+            net.between_sweeps(|| net.change(|draft| draft.configure_v4(whose, V4::ALL[at], value)))
+        }
+        Family::V6 => net.configure_v6(whose, V6::ALL[at], value),
+    }
 }
 
 /// Whether the caller may have IPv4 forwarded. Unlike for other settings, it
