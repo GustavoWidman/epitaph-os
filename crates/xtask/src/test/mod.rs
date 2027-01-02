@@ -893,7 +893,7 @@ const OPT_IN: [&str; 16] = [
 /// Tests that take too long where the CPUs are emulated, most of them because
 /// they time a kernel, which such a machine says nothing about. There they run
 /// only when a filter names them.
-const OPT_IN_EMULATED: [&str; 7] = [
+const OPT_IN_EMULATED: [&str; 8] = [
     "swap::crowd",
     "swap::crowd_beside_server",
     "disk::bench_direct_reads",
@@ -901,6 +901,7 @@ const OPT_IN_EMULATED: [&str; 7] = [
     "disk::bench_synced_writes",
     "disk::bench_syncs_beside_names",
     "disk::bench_syncs_beside_stream",
+    "files_give_way",
 ];
 
 /// Exercise both DMA directions, carrier and the driver's public settings.
