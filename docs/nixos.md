@@ -179,16 +179,6 @@ The kernel has to be that of the generation whose services run. After `nixos-reb
 
 The service manager and the tools that come with it stay those that the machine booted with until it restarts. The link `epitaph-programs` in `/nix/var/nix/gcroots` keeps them in the store, also once their generation is gone. On an [installed machine](installed.md) the command `epitaph-next-kernel` is that of the generation whose services run, so what it looks at is up to date without a restart. Only the unit that it starts, which stops units and starts the kernel, runs the program of the boot.
 
-### DHCP at boot
-
-dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` and `noarp` hold for the last of those interfaces only.
-
-NixOS keeps dhcpcd off an interface that has a static address, unless that interface sets `useDHCP = true;`. With `networking.useDHCP` still on, as in a generated hardware configuration, and no other interface, dhcpcd gets no lease and holds `network-online.target` back for 30 seconds. `nixos/network.nix` sets `networking.dhcpcd.wait` to `"background"` when an interface has a static IPv4 address, `networking.defaultGateway` and `networking.nameservers` are set and no interface asks for DHCP. The target then waits for the address and the gateway alone. Set `networking.dhcpcd.wait = "any";` if a service needs the lease of another interface.
-
-At boot dhcpcd asks the server to confirm the lease it had before. By default it then asks the network with ARP for about five seconds whether another machine has the address, even if the server has just confirmed it. `nixos/network.nix` adds `noarp`, so the address is in use as soon as the server answers. systemd-networkd leaves this check out by default too. Without it dhcpcd does not notice that another machine uses the address, and it does not fall back to a link-local address when no server answers. Set `boot.epitaph.dhcpAddressCheck = true;` to get both back.
-
-To get dhcpcd's defaults back, set `networking.dhcpcd.extraConfig = lib.mkForce "";`.
-
 ## Compiled activation
 
 Set `boot.epitaph.compiled.enable = true;` on a machine that imports `nixos/epitaph.nix`. The build writes a manifest, `epitaph-activation`, and a table, `epitaph-activation-report`, in the system profile. To see how the current generation boots, run
