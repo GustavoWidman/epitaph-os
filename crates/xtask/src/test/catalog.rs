@@ -375,8 +375,10 @@ impl Image {
     /// or a test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::User | Self::Disk | Self::Services | Self::Nixos => Duration::from_secs(180),
-            Self::Ktest | Self::Pressure => Duration::from_secs(90),
+            Self::Ktest | Self::User | Self::Disk | Self::Services | Self::Nixos => {
+                Duration::from_secs(180)
+            }
+            Self::Pressure => Duration::from_secs(90),
             Self::Cairn | Self::Kexec | Self::Store | Self::Firmware | Self::NixosSystemd => {
                 Duration::from_secs(120)
             }

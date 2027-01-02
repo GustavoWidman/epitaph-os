@@ -1,122 +1,104 @@
+# Builds on `main` what the jobs of pull requests start from, and keeps it in
+# GitHub's cache. Each merge that changes something that is built replaces it.
+# See docs/testing.md.
 name: caches
 
-# Builds from nothing what the jobs of a pull request begin from, and keeps it
-# for them. It boots no machine and runs no test, and nothing waits for it. The
-# job `due` says which entries are far enough behind `main`, or by any means in
-# the night. A run that somebody starts by hand makes all of them. See
-# docs/testing.md.
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.*
-      - crates/**
-      - flake.*
-      - nixos/**
-      - tests/nixos/**
-      - toolchain/**
-      - userspace/**
-      - .github/actions/**
-      - .github/caches.toml
-      - .github/workflows/caches.yml
+    paths-ignore: ["docs/**", "**.md"]
+  # GitHub drops what nobody asked for in a week.
   schedule:
-    # 20:07 in Brasília, an hour before the nightly run. GitHub starts it hours
-    # later, see nightly.yml.
-    - cron: "7 23 * * *"
+    - cron: "7 23 * * 0,3"
   workflow_dispatch:
 
-# One that runs is not cancelled, or merges in a row would leave no build at all.
-# Of those that wait for it, GitHub keeps the newest.
+# The newest commit is built once the run before it ends.
 concurrency:
-  group: caches-${{ github.ref }}
+  group: caches
 
 permissions:
   contents: read
-  # To delete what a new entry replaces.
   actions: write
 
 env:
-  # As in boots.yml.
-  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   # As in check.yml.
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
   run:
-    # A dev shell of the flake, from .github/actions/setup.
     shell: /tmp/enter {0}
 
 jobs:
-  due:
-    name: What is behind
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      builds: ${{ steps.due.outputs.builds }}
-      shells: ${{ steps.due.outputs.shells }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # What changed since the commits that the entries are from.
-          fetch-depth: 0
-          filter: blob:none
-      - name: Compare what is kept with this commit
-        id: due
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # As in the keys of .github/actions/setup.
-          SHELLS: ${{ hashFiles('flake.nix', 'flake.lock', '.github/actions/setup/shell') }}
-        run: .github/scripts/caches.py "$GITHUB_REPOSITORY"
-
-  builds:
-    name: ${{ matrix.cache || format('kernels of {0}', matrix.kernel) }}
-    needs: due
-    if: ${{ needs.due.outputs.builds != '[]' }}
-    runs-on: ${{ matrix.runner }}
+  crates:
+    name: ${{ matrix.cache }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.due.outputs.builds) }}
+        include:
+          - cache: lint
+            shell: ci
+            build: cargo xtask lint
+          - cache: unit-crates
+            shell: ci-unit
+            build: cargo xtask host --part crates --no-run
+          - cache: unit-services
+            shell: ci-unit
+            build: cargo xtask host --part services --no-run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           shell: ${{ matrix.shell }}
-      - name: Build
-        run: ${{ matrix.build }}
+      - run: ${{ matrix.build }}
       - uses: ./.github/actions/save
         with:
           cache: ${{ matrix.cache }}
-          kernel: ${{ matrix.kernel }}
+          shell: ${{ matrix.shell }}
 
-  # The dev shells, each in a job that has nothing else of the Nix store, and what
-  # the boots take from the flake.
-  shells:
-    name: ${{ matrix.shell }} on ${{ matrix.runner }}
-    needs: due
-    if: ${{ needs.due.outputs.shells != '[]' }}
+  kernels:
+    name: kernels for ${{ matrix.arch }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, named: "apps::commands" }
+          - { arch: aarch64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          arch: ${{ matrix.arch }}
+          named: ${{ matrix.named }}
+      - uses: ./.github/actions/save
+        with:
+          cache: ${{ matrix.arch }}
+          shell: ci
+
+  # The dev shell of the jobs that boot, and the NixOS systems.
+  packages:
+    name: packages on ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     env:
       # Nix takes 3 GB for the largest of the NixOS systems. Told so from the
       # start, it collects no garbage on the way there.
       GC_INITIAL_HEAP_SIZE: 4G
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.due.outputs.shells) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          shell: ${{ matrix.shell }}
-          packages: ${{ matrix.shell == 'ci-boot' }}
+          shell: ci-boot
+          packages: "true"
       - uses: ./.github/actions/save
         with:
-          shell: ${{ matrix.shell }}
-          packages: ${{ matrix.shell == 'ci-boot' }}
+          shell: ci-boot
+          packages: "true"

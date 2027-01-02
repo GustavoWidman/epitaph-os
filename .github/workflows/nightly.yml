@@ -1,242 +1,203 @@
+# What takes too long for a pull request: one CPU, all of aarch64, power cuts,
+# whole servers, the long host tests, and the same tests on Linux, which says
+# whether a test is right. See docs/testing.md.
 name: nightly
 
-# Everything that a pull request does not wait for: the whole of check.yml, the
-# tests on Linux for aarch64, a kernel as a release has it, and the package from
-# source. Each part runs if `main` changed what it looks at since it last ended.
-# See docs/testing.md.
 on:
   schedule:
-    # 21:07 in Brasília. GitHub starts a scheduled run when it has room, mostly
-    # six to ten hours later, which is the early morning. Pull requests need the
-    # machines by day.
     - cron: "7 0 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: nightly
+  group: nightly-${{ github.ref }}
 
 permissions:
   contents: read
 
 env:
-  CARGO_INCREMENTAL: "0"
-  # Enough to name the functions and lines of a backtrace, and a third less to
-  # compile.
+  # As in check.yml.
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
   run:
-    # A dev shell of the flake, from .github/actions/setup.
     shell: /tmp/enter {0}
 
 jobs:
-  due:
-    name: What is due
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      check: ${{ steps.due.outputs.check }}
-      reference: ${{ steps.due.outputs.reference }}
-      release_kernel: ${{ steps.due.outputs.release_kernel }}
-      package: ${{ steps.due.outputs.package }}
-      failed: ${{ steps.due.outputs.failed }}
+  build:
+    name: build for ${{ matrix.arch }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            named: containers mail-epitaph nixos-login rust server-epitaph xfstests
+          - arch: aarch64
+            named: rust server-epitaph
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
         with:
-          # What changed since a commit of another night.
-          fetch-depth: 0
-          filter: blob:none
-      - name: Look at the runs before this one
-        id: due
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/nightly.py "$GITHUB_REPOSITORY"
+          arch: ${{ matrix.arch }}
+          named: ${{ matrix.named }}
 
-  # A night without these parts would look as if they passed.
-  failed:
-    name: What still fails
-    needs: due
-    if: ${{ needs.due.outputs.failed != '' }}
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    steps:
-      - shell: bash
-        env:
-          FAILED: ${{ needs.due.outputs.failed }}
-        run: |
-          echo "::error::Not run again, as no file that they look at has changed since they failed: $FAILED"
-          exit 1
-
-  check:
-    needs: due
-    if: ${{ needs.due.outputs.check == 'true' }}
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: ./.github/workflows/check.yml
-
-  # The same tests on Linux for aarch64, which say whether a test is right rather
-  # than whether Epitaph is. The runners emulate aarch64, those for ARM faster.
-  reference:
-    needs: due
-    if: ${{ needs.due.outputs.reference == 'true' }}
-    name: Linux for aarch64 on ${{ matrix.root }}${{ matrix.suffix }}
-    runs-on: ubuntu-24.04-arm
-    # Some runners take twice the time of others.
+  one-cpu:
+    name: one CPU (${{ matrix.part }}/2)
+    needs: build
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - root: initramfs
-            suffix: " (1/4)"
-            filters: --shard 1/4
-            artifact: -1
-          - root: initramfs
-            suffix: " (2/4)"
-            filters: --shard 2/4
-            artifact: -2
-          - root: initramfs
-            suffix: " (3/4)"
-            filters: --shard 3/4
-            artifact: -3
-          - root: initramfs
-            suffix: " (4/4)"
-            filters: --shard 4/4
-            artifact: -4
-          - root: disk
-            suffix: " (other boots)"
-            filters: >-
-              --skip boot::swap --skip boot::store --skip boot::disk
-              --skip boot::nixos --skip boot::nixos-mixed
-              --skip boot::nixos-mixed-bash --skip boot::nixos-fallback
-            artifact: -other
-          # Two NixOS systems on one runner take more time than their tests have.
-          - root: disk
-            suffix: " (nixos 1/2)"
-            filters: >-
-              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
-              --skip boot::nixos-fallback --shard 1/2
-            artifact: -nixos-1
-          - root: disk
-            suffix: " (nixos 2/2)"
-            filters: >-
-              nixos --skip boot::nixos-mixed --skip boot::nixos-mixed-bash
-              --skip boot::nixos-fallback --shard 2/2
-            artifact: -nixos-2
-          - root: disk
-            suffix: " (nixos-mixed)"
-            filters: >-
-              nixos nixos-mixed --skip boot::nixos --skip boot::nixos-mixed-bash
-              --skip boot::nixos-fallback
-            artifact: -nixos-mixed
-          - root: disk
-            suffix: " (other nixos)"
-            filters: >-
-              nixos nixos-mixed-bash nixos-fallback
-              --skip boot::nixos --skip boot::nixos-mixed --jobs 1
-            artifact: -other-nixos
-          - root: disk
-            suffix: " (store and disk)"
-            filters: store disk
-            artifact: -store-and-disk
-          - root: disk
-            suffix: " (server 1/2)"
-            filters: server --shard 1/2
-            artifact: -server-1
-          - root: disk
-            suffix: " (server 2/2)"
-            filters: server --shard 2/2
-            artifact: -server-2
-          # The swap boot needs the runner's CPUs to itself under emulation.
-          - root: disk
-            suffix: " (swap)"
-            filters: swap
-            artifact: -swap
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: x86_64
+          logs: one-cpu-${{ matrix.part }}
+          tests: --kernel epitaph --cpus 1 --no-benches --shard ${{ matrix.part }}/2
+
+  servers:
+    name: disks and servers (${{ matrix.part }}/3)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: x86_64
+          logs: servers-${{ matrix.part }}
+          tests: >-
+            --kernel epitaph --skip mail-epitaph::bench --skip kexec --shard ${{ matrix.part }}/3
+            crash store containers mail-epitaph server-epitaph xfstests
+            nixos-installed nixos-login rust
+
+  linux:
+    name: Linux on x86_64 (${{ matrix.part }}/4)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: x86_64
+          logs: linux-${{ matrix.part }}
+          tests: --kernel linux --no-benches --shard ${{ matrix.part }}/4
+
+  aarch64:
+    name: aarch64 (${{ matrix.part }}/6)
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: aarch64
+          logs: aarch64-${{ matrix.part }}
+          # The boots of an installed machine take ten minutes there, and each
+          # release has them.
+          tests: >-
+            --kernel epitaph --cpus 4 --no-benches --shard ${{ matrix.part }}/6
+            --skip kexec --skip nixos-installed
+
+  servers-aarch64:
+    name: servers on aarch64
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: aarch64
+          logs: servers-aarch64
+          tests: --kernel epitaph --skip kexec rust server-epitaph
+
+  # An emulated CPU is no measure of time, so Linux has there what differs by the
+  # architecture alone.
+  linux-aarch64:
+    name: Linux on aarch64
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: aarch64
+          logs: linux-aarch64
+          tests: >-
+            --kernel linux
+            user::bad_user_pc user::core_dump user::failed_sigreturn
+            user::fault_signals user::kept_registers user::ptrace_new_vectors
+            user::ptrace_registers user::ptrace_signals user::ptrace_step
+            user::rseq user::vectors
+
+  release-kernel:
+    name: release kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      # It has neither debug assertions nor overflow checks.
+      - name: Boot the user and disk tests
+        env:
+          EPITAPH_TIMEOUT_SCALE: "2"
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test user disk --arch x86_64 --kernel epitaph --cpus 4 --no-benches --release
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-release-kernel
+          path: build/test-logs/
+          if-no-files-found: ignore
+
+  long:
+    name: long unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          shell: ci-unit
+      - run: TMPDIR=/dev/shm cargo xtask host --long
+
+  nix:
+    name: what Nix builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GC_INITIAL_HEAP_SIZE: 4G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           packages: "true"
-      - name: Boot the selected tests on Linux
-        env:
-          EPITAPH_TIMEOUT_SCALE: "20"
-          EPITAPH_SHARED_HOST: "1"
+      - name: Compare what the cache has of the flake's packages with the flake
+        run: .github/actions/setup/packages check
+      - name: Lint a program for Epitaph
         run: >-
-          cargo xtask test --arch aarch64 --root ${{ matrix.root }}
-          --kernel linux --no-benches --json build/test-results.json ${{ matrix.filters }}
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-logs-linux-${{ matrix.root }}${{ matrix.artifact }}
-          path: |
-            build/test-logs/
-            build/test-results.json
-          if-no-files-found: ignore
-
-  # The kernel of a release has neither the debug assertions nor the overflow
-  # checks of the one that check.yml boots.
-  release-kernel:
-    needs: due
-    if: ${{ needs.due.outputs.release_kernel == 'true' }}
-    name: Release kernel for x86_64
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - name: Boot the user and disk tests
-        # Ten on a common runner. Each test has a limit of its own.
-        timeout-minutes: 20
-        env:
-          EPITAPH_TIMEOUT_SCALE: "2"
-          EPITAPH_SHARED_HOST: "1"
-        run: >-
-          cargo xtask test user disk --arch x86_64 --kernel epitaph --release
-          --json build/test-results.json
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-kernel-logs
-          path: |
-            build/test-logs/
-            build/test-results.json
-          if-no-files-found: ignore
-
-  # Nothing else tries the flake's package before a release.
-  package:
-    needs: due
-    if: ${{ needs.due.outputs.package == 'true' }}
-    name: Package from source for x86_64
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - name: Build it in the sandbox of Nix
-        run: nix build --keep-going --no-link --print-build-logs .#epitaph
-
-  # The table that divides the tests into jobs is refreshed by hand. A test that
-  # failed says nothing of its time, and all others do.
-  seconds:
-    name: How long the tests took
-    needs: [check, reference]
-    if: ${{ !cancelled() && needs.check.result != 'skipped' }}
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Compare them with crates/xtask/src/test/seconds.txt
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/seconds.py compare "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          nix develop .#epitaph --command cargo clippy --locked
+          --manifest-path userspace/tests/rust/Cargo.toml --target-dir userspace/tests/target
+          --target x86_64-unknown-epitaph -- --deny warnings
+      - name: Build a program for Epitaph
+        run: nix build --no-link --print-build-logs .#rust-vendored

@@ -1,12 +1,6 @@
 # actionlint 1.7.12 does not know `queue`, which GitHub has:
 # https://docs.github.com/actions/concepts/workflows-and-actions/concurrency
-# Nor does it know a group of steps that run at once, `parallel`, and so checks
-# nothing in one:
-# https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax
 paths:
-  .github/{workflows/check,workflows/release,proof}.yml:
+  .github/workflows/release.yml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section'
-  .github/workflows/check.yml:
-    ignore:
-      - '^step must run script with "run" section or run action with "uses" section$'

@@ -50,34 +50,20 @@ jobs:
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
           fi
 
-  checked:
-    name: Checks that passed for this tree
+  # It runs nothing if a pull request passed it with the same files.
+  check:
     needs: version
     if: ${{ needs.version.outputs.tag != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 70
     permissions:
-      # It may have to start that run.
-      actions: write
+      actions: read
       contents: read
-    outputs:
-      run: ${{ steps.wait.outputs.run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Wait for a whole run of check that passed
-        id: wait
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run=$(.github/scripts/checked.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')")
-          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+    uses: ./.github/workflows/check.yml
 
   # Each architecture has jobs of its own, so that its machines boot as soon as
   # its package is there.
   package-x86_64:
     name: Package for x86_64
-    needs: checked
-    if: ${{ needs.checked.outputs.run != '' }}
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -126,8 +112,7 @@ jobs:
 
   package-aarch64:
     name: Package for aarch64
-    needs: checked
-    if: ${{ needs.checked.outputs.run != '' }}
+    needs: check
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
