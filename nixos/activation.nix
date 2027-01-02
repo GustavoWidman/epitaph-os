@@ -17,7 +17,7 @@ let
   groups = lib.attrValues config.users.groups;
   scripts = removeAttrs config.system.activationScripts [ "script" ];
 
-  # Check the defining module too. An addition to a familiar snippet is
+  # Look at the defining module too. An addition to a familiar snippet is
   # just as much new code as a snippet with a new name. agenix comes from
   # outside nixpkgs: its snippets count when the module that declares its
   # options defines them.
@@ -59,14 +59,12 @@ let
         (lib.filter (dep: additional ? ${dep}) (deps.type.merge deps.loc [ d ]))
     ) (deps.definitionsWithLocations or [ ]);
 
-  # Follow only anchors. Stop at other compiled steps (checked separately)
-  # and at the first additional snippet that needs to run.
+  # Follow only anchors. Stop at other compiled steps and at the first
+  # additional snippet that needs to run.
   prerequisites = name: lib.filter (edge: !(anchors ? ${edge.key})) (builtins.genericClosure {
     startSet = edges name;
     operator = edge: lib.optionals (anchors ? ${edge.key}) (edges edge.key);
   });
-  conflicts = lib.concatMap (name: map (edge: edge // { inherit name; })
-    (prerequisites name)) compiled;
 
   # The user activation builder shares NixOS's snippet wrappers and ERR
   # trap without updating /run/current-system. It visits names in lexical
@@ -144,38 +142,13 @@ let
       }
     ];
   stageReasons = map (a: a.message) (lib.filter (a: !a.assertion) stageChecks);
-  checks = home.assertions ++ [
-      {
-        assertion = !config.users.mutableUsers;
-        message = "Compiled activation requires users.mutableUsers = false.";
-      }
-    ] ++ stageChecks ++ map (u: {
-      assertion = u.uid != null;
-      message = "Compiled activation requires a fixed UID for ${u.name}.";
-    }) users ++ map (g: {
-      assertion = g.gid != null;
-      message = "Compiled activation requires a fixed GID for ${g.name}.";
-    }) groups ++ lib.concatMap (s: lib.optional (s.uid == null) {
-      assertion = false;
-      message = "Compiled activation can't find the owner '${s.owner}' of agenix secret '${s.name}'. Declare the user or give a numeric ID.";
-    } ++ lib.optional (s.gid == null) {
-      assertion = false;
-      message = "Compiled activation can't find the group '${s.group}' of agenix secret '${s.name}'. Declare the group or give a numeric ID.";
-    }) (lib.optionals agenix secrets) ++ lib.concatMap (name: map (d: {
-      assertion = builtins.elem d.file known.${name} || !hasCode d.value;
-      message = "${d.file} added code to compiled activation snippet '${name}'. Remove the added code or disable compiled activation.";
-    }) (textDefinitions name)) compiled ++ map (edge: {
-      assertion = false;
-      message = "Compiled activation snippet '${edge.name}' depends on '${edge.key}' "
-        + "(declared in ${edge.file}), which compiled activation can't run before it. "
-        + "Drop the dependency or provide its result before activation.";
-    }) conflicts ++ map (identity: {
+  checks = map (identity: {
       assertion = builtins.elem identity.path (map toString (config.age.identityPaths or [ ]));
       message = "boot.epitaph.compiled.agenix.createIdentities: ${identity.path} is not in age.identityPaths. "
         + "Add it there so that agenix decrypts with it.";
     }) cfg.agenix.createIdentities ++ map (name: {
       assertion = builtins.hasAttr name scripts && !(builtins.hasAttr name known);
-      message = "afterBoot expects an additional activation snippet, got '${name}'.";
+      message = "boot.epitaph.compiled.afterBoot names '${name}', which is no activation script that this configuration adds.";
     }) cfg.afterBoot;
 
   # Ask the system builder itself for the prologue and individual
@@ -233,7 +206,6 @@ let
     }).script;
   }) (lib.filter (name: hasCode (textOf scripts.${name}) && !(builtins.elem name deferredNames)) names);
   common = {
-    inherit (cfg) strict;
     inherit stageReasons snippets;
     afterBoot = deferredNames;
     anchors = lib.filter (name: !hasCode (textOf scripts.${name})) (lib.attrNames scripts);
@@ -260,7 +232,6 @@ let
     inherit usersSpec legacyBinsh;
     users = map (u: { inherit (u) name home createHome; }) users;
     groups = map (g: { inherit (g) name; }) groups;
-    inherit (cfg) runtimeTmpfiles runtimeSysctl;
     vendorSysctl = "${config.systemd.package}/lib/sysctl.d";
     sysctl = "${config.systemd.package}/lib/systemd/systemd-sysctl";
     vendorTmpfiles = "${pkgs.systemd}/lib/tmpfiles.d";
@@ -301,17 +272,8 @@ let
   };
   # Retain the upstream unit ordering and its two create-only device
   # passes. The real systemd tool can interpret rules outside our subset.
-  residual = flags: let
-    filtered = cfg.runtimeTmpfiles != [ ];
-    files = if cfg.strict then lib.concatStringsSep " " cfg.runtimeTmpfiles else "$EPITAPH_TMPFILES";
-  in lib.mkIf (!cfg.stage2 && (!cfg.strict || filtered)) {
-    # When the rest could not be compiled, omit the filter so the
-    # service handles all files. The unit is itself an input to /etc.
-    serviceConfig.EnvironmentFile = lib.mkIf (filtered && !cfg.strict) "-/run/epitaph-tmpfiles.env";
-    serviceConfig.ExecStart = [
-      ""
-      "${pkgs.systemd}/bin/systemd-tmpfiles ${flags}${lib.optionalString filtered (" " + files)}"
-    ];
+  residual = flags: lib.mkIf (!cfg.stage2) {
+    serviceConfig.ExecStart = [ "" "${pkgs.systemd}/bin/systemd-tmpfiles ${flags}" ];
   };
   spec = pkgs.writeText "activation.json" (builtins.toJSON inputs);
   manifest = pkgs.runCommandLocal "epitaph-activation" {
@@ -332,7 +294,6 @@ in
 {
   options.boot.epitaph.compiled = {
     enable = lib.mkEnableOption "booting directly into the manager with compiled activation";
-    strict = lib.mkEnableOption "rejecting activation work which needs Bash";
     stage2 = lib.mkOption {
       type = lib.types.bool;
       internal = true;
@@ -348,16 +309,6 @@ in
       type = lib.types.either (lib.types.enum [ "all" ]) (lib.types.listOf lib.types.str);
       default = [ ];
       description = "Home Manager users to activate with their regular service, or all.";
-    };
-    runtimeSysctl = lib.mkOption {
-      type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
-      default = [ ];
-      description = "Sysctl files to leave uncompiled. Any exception runs systemd-sysctl on the full set at boot.";
-    };
-    runtimeTmpfiles = lib.mkOption {
-      type = lib.types.listOf (lib.types.strMatching "[a-zA-Z0-9_.][a-zA-Z0-9_.+-]*[.]conf");
-      default = [ ];
-      description = "Names of tmpfiles.d files for systemd-tmpfiles to process at boot.";
     };
     afterBoot = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -389,7 +340,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.optionals cfg.strict checks;
+    assertions = checks;
     boot.epitaph.compiled.stage2 = stageReasons != [ ];
     system.build.epitaphActivation = manifest;
     system.systemBuilderCommands = ''

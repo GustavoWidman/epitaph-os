@@ -455,7 +455,7 @@ impl Init {
             sysctl = activation.sysctl.take();
             if let Some(rules) = activation.tmpfiles.take() {
                 crate::tools::tmpfiles::boot(rules.items, &host, &mut problems);
-                tmpfiles_done = !rules.residual;
+                tmpfiles_done = true;
             }
         }
         if let Err(error) = setup::install_translator(&host) {

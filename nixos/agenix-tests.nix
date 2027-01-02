@@ -1,7 +1,7 @@
 # agenix with secrets of every kind it installs, for the nixos disks under
 # both service managers. The identities are throwaway keys in the store,
 # but for one that the compiled disk makes for itself at its first boot.
-{ config, extendModules, lib, options, pkgs, ... }:
+{ config, lib, options, pkgs, ... }:
 let
   agenix = import ./test-agenix-source.nix;
   fixtures = pkgs.runCommandLocal "agenix-test-secrets" {
@@ -25,52 +25,9 @@ let
   secret = name: extra: { file = "${fixtures}/${name}.age"; } // extra;
 
   compiled = config.boot.epitaph.compiled.enable or false;
-  expectFailures = modules: expected: {
-    inherit expected;
-    expr = map (a: a.message)
-      (lib.filter (a: !a.assertion) (extendModules {
-        modules = modules ++ [ { boot.epitaph.compiled.strict = true; } ];
-      }).config.assertions);
-  };
-  tests = lib.debug.throwTestFailures {
-    description = "compiled agenix tests";
-    failures = lib.runTests {
-      testAddedCode = expectFailures [
-        { _file = "extra.nix"; system.activationScripts.agenixInstall.text = lib.mkAfter "echo extra"; }
-      ] [ "extra.nix added code to compiled activation snippet 'agenixInstall'. Remove the added code or disable compiled activation." ];
-      testDependencyOnly = expectFailures [
-        { system.activationScripts.agenixInstall.deps = [ "keysReady" ]; }
-        { system.activationScripts.keysReady = ""; }
-      ] [ ];
-      testLateIdentity = expectFailures [
-        { _file = "keys.nix"; system.activationScripts.agenixInstall.deps = [ "makeKey" ]; }
-        { system.activationScripts.makeKey = "echo key"; }
-      ] [
-        ("Compiled activation snippet 'agenixInstall' depends on 'makeKey' (declared in keys.nix), "
-          + "which compiled activation can't run before it. Drop the dependency or provide its result before activation.")
-      ];
-      testMissingFixedIds = expectFailures [
-        {
-          users.users.agenix-owner.uid = lib.mkForce null;
-          users.groups.agenix-test.gid = lib.mkForce null;
-        }
-      ] [
-        "Compiled activation requires a fixed UID for agenix-owner."
-        "Compiled activation requires a fixed GID for agenix-test."
-      ];
-      testUnknownOwner = expectFailures [
-        { age.secrets.default = { owner = "nobody-here"; group = "nogroup-here"; }; }
-      ] [
-        "Compiled activation can't find the owner 'nobody-here' of agenix secret 'default'. Declare the user or give a numeric ID."
-        "Compiled activation can't find the group 'nogroup-here' of agenix secret 'default'. Declare the group or give a numeric ID."
-      ];
-    };
-  };
 in
 {
   imports = [ "${agenix}/modules/age.nix" ];
-
-  system.checks = lib.mkIf compiled (builtins.seq tests [ ]);
 
   age.identityPaths = [ "${fixtures}/empty" "${fixtures}/x25519" "${fixtures}/pq" "${fixtures}/ssh" ]
     ++ lib.optional compiled "/etc/age/test_key";

@@ -18,17 +18,16 @@ class Tmpfiles(unittest.TestCase):
             directory.mkdir(parents=True)
         (self.root / "etc/os-release").write_text('ID=nixos\nVERSION_ID="27.05"\n')
 
-    def compile(self, runtime=(), mounts=(), **options):
-        return compile_rules(self.root, self.vendor, runtime, "arm64", {"alice": 70}, {"staff": 80}, mounts, **options)
+    def compile(self, mounts=()):
+        return compile_rules(self.root, self.vendor, "arm64", {"alice": 70}, {"staff": 80}, mounts)
 
     def test_later_mount(self):
         for line in ("d /srv", "f /srv/data", "z /srv/*", "r /srv/id-?", "Z /srv/[ab]/*", "d %S/private"):
             with self.subTest(line=line):
                 (self.vendor / "data.conf").write_text("# state\n" + line)
                 mount = "/var/lib" if "%S" in line else "/srv"
-                with self.assertRaisesRegex(ValueError, rf"data.conf:2: .*mount {mount}\..*runtimeTmpfiles"):
+                with self.assertRaisesRegex(ValueError, rf"data.conf:2: .*mount {mount}$"):
                     self.compile(mounts=[mount])
-                self.assertEqual(self.compile(["data.conf"], [mount]), {"items": [], "residual": True})
 
     def test_mount_boundaries(self):
         (self.vendor / "data.conf").write_text("d /srv-backup\nz /srv/*/files\nd /srv\n")
@@ -75,13 +74,12 @@ X /tmp/private-%b
         config.write_text("x /tmp/keep-*\nd /tmp\nr /tmp/lock")
         self.assertEqual([r["path"] for r in self.compile()["items"]], ["/tmp", "/tmp/lock"])
 
-    def test_reject_or_defer_whole_file(self):
+    def test_unsupported_line(self):
         for line in ("k /x", "f~ /x", "d /x 0755 65535", "a /x - - - - u:missing:r", "d /%P", "d /../etc", "b /x"):
             with self.subTest(line=line):
                 (self.vendor / "bad.conf").write_text("d /ok\n" + line)
                 with self.assertRaisesRegex(ValueError, "bad.conf:2:"):
                     self.compile()
-                self.assertEqual(self.compile(["bad.conf"]), {"items": [], "residual": True})
 
     def test_unknown_account(self):
         config = self.vendor / "data.conf"
@@ -90,8 +88,6 @@ X /tmp/private-%b
         self.assertEqual((a["user"]["name"], a["group"]["name"]), ("70", "missing"))
         self.assertEqual((b["user"], b["group"]["name"]), ({"if_new": True, "name": "other"}, "80"))
         self.assertEqual(c["user"]["name"], "other")
-        with self.assertRaisesRegex(ValueError, "data.conf:1: unknown group 'missing'"):
-            self.compile(strict=True)
         # Whether the line counts decides who makes the path.
         for lines in ("d /a - missing\nd /a", "d /a\nd /a - missing", "c /dev/a - missing - - 1:3"):
             with self.subTest(lines=lines):

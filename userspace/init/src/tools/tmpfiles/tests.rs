@@ -215,7 +215,6 @@ fn compiled_tmpfiles() {
         let manifest = fs::read_to_string(system.join("epitaph-activation")).unwrap();
         let (_, plan) = activation::parse(&manifest).unwrap();
         let rules = plan.tmpfiles.unwrap();
-        assert!(!rules.residual);
         let json = serde_json::from_str(manifest.split_once('\n').unwrap().1).unwrap();
         let expected = scratch.join("expected");
         let actual = scratch.join("actual");

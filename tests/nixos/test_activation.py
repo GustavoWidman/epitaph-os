@@ -41,12 +41,12 @@ class Activation(unittest.TestCase):
     def build(self, snippets, **changes):
         head = HEAD.replace("@tools@", str(self.tools))
         spec = dict(
-            strict=False, stageReasons=[], servicesReport={}, afterBoot=[], anchors=[], homes=[], mountPoints=[],
+            stageReasons=[], servicesReport={}, afterBoot=[], anchors=[], homes=[], mountPoints=[],
             stock=False, emptyScript=head + FOOT, template=str(self.root / "template"),
             hostResolv=None, postBoot=None, wrappers=None, agenix=None, sh=None, env=None, modprobe=None, firmware=None,
             usersSpec=None, etc=str(self.root / "etc"), capabilities=str(self.root / "capabilities"),
             vendorTmpfiles=str(self.root / "rules"), vendorSysctl=str(self.root / "rules"), sysctl="sysctl",
-            runtimeTmpfiles=[], runtimeSysctl=[], architecture="x86-64",
+            architecture="x86-64",
             snippets=[dict(name=name, text=text, native=False, reason="additional snippet",
                            wrapped=head + SNIPPET.format(name=name, text=text) + "\n" + FOOT)
                       for name, text in snippets.items()])
@@ -94,15 +94,3 @@ class Activation(unittest.TestCase):
         self.assertEqual(plan["postBoot"], dict(name="boot.postBootCommands", script=str(self.root / "post-boot"),
                                                 program="epitaph-activate-boot-postBootCommands.json"))
         self.assertEqual(report["boot.postBootCommands"][0], "program boot.postBootCommands")
-
-    def test_strict(self):
-        plan, _ = self.build({"first": "true"}, strict=True)
-        self.assertEqual(plan["residual"], [])
-        error = self.build({"first": "true", "second": 'echo "$BASHPID"'}, strict=True)
-        self.assertRegex(error, "ValueError: unsupported activation snippets second: .*boot.epitaph.compiled.afterBoot")
-        commands = self.root / "post-boot"
-        plan, _ = self.build({}, strict=True, postBoot=str(commands))
-        self.assertIn("program", plan["postBoot"])
-        commands.write_text(commands.read_text() + 'echo "$BASHPID"\n')
-        self.assertRegex(self.build({}, strict=True, postBoot=str(commands)),
-                         "ValueError: boot.postBootCommands requires Bash: ")

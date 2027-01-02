@@ -87,18 +87,17 @@ in
       ${compiler}
       # Use the real compiler inputs, adding one late mount at a time.
       check() {
-        jq --arg mount "$1" '.strict = true | .mountPoints += [$mount]' "$spec" > late.json
-        if python3 nixos/activation.py late.json result 2>error; then
-          echo "unexpected success for mount $1"
-          exit 1
-        fi
-        grep -F "Home Manager for reader: target $2 would be hidden by later mount $1." error |
-          grep -F boot.epitaph.compiled.homeManagerServices
+        jq --arg mount "$1" '.mountPoints += [$mount]' "$spec" > late.json
+        python3 nixos/activation.py late.json result report
+        grep "^Home Manager reader" report | tee line
+        grep -Fq "	service	$2" line
       }
-      check /home /home/reader
-      check /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
-      check /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
-      check /home/reader/.cache /home/reader/.cache/bat
+      hides() { check "$1" "target $2 would be hidden by later mount $1"; }
+      # The accounts need it as well.
+      check /home "users runs in Bash"
+      hides /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
+      hides /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
+      hides /home/reader/.cache /home/reader/.cache/bat
       touch "$out"
     ''))
     (pkgs.runCommandLocal "test-activation" {

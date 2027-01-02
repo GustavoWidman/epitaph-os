@@ -5,8 +5,6 @@ let
     echo first > "$out/a"
     echo second > "$out/sub/b"
   '';
-  # A strict build takes no entry that needs Bash.
-  entries = !(config.boot.epitaph.compiled.strict or false);
 in
 {
   imports = [ ./register.nix ];
@@ -25,11 +23,11 @@ in
   };
   # Entries of its own before, between and behind Home Manager's. Each says
   # what it finds, and the later ones use what the earlier ones left.
-  users.users.writer = lib.mkIf entries {
+  users.users.writer = {
     isNormalUser = true;
     uid = 1005;
   };
-  home-manager.users.writer = lib.mkIf entries ({ lib, ... }:
+  home-manager.users.writer = { lib, ... }:
     let
       record = name: ''
         {
@@ -72,7 +70,7 @@ in
           said behind
         '';
       };
-    });
+    };
   boot = lib.optionalAttrs (options ? boot.epitaph.compiled.homeAfterBoot) {
     epitaph.compiled.homeAfterBoot = [ "createControlPath" ];
   };

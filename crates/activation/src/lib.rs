@@ -63,7 +63,6 @@ pub struct Step {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Tmpfiles {
     pub items: Vec<unit::tmpfiles::Item>,
-    pub residual: bool,
 }
 
 #[derive(Deserialize)]

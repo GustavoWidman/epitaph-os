@@ -211,11 +211,9 @@ The manager reads the installed account files for copied `/etc` files, wrappers,
 
 On a direct boot the manager mounts the special filesystems and binds the store with `boot.nixStoreMountOpts`. It makes the links in `/run` after activation. On a fully native boot it installs persistent files when the manifest hash differs from `/.epitaph-activation`, or when NixOS has activated an `/etc` of its own since, whose links and copies it then removes. Removing that stamp requests a fresh installation. Boots with a script or a program repeat the file operations since those can change their results. `/.epitaph-etc` lists managed files so a change can remove obsolete entries and leave other files alone.
 
-When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile. Strict mode rejects one that does not.
+When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile.
 
 Generations with the NixOS `/etc` overlay, sysusers, userborn, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
-
-Set `boot.epitaph.compiled.strict = true;` to reject automatic fallbacks at build time. An additional snippet is accepted if its group compiles to a program. A changed `users` snippet is not. Strict mode also retains the requirement for immutable accounts and explicit UIDs and GIDs. Explicit service exceptions and valid deferrals remain available.
 
 For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts, unless it is one of the [agenix](#agenix) secrets. The manager reads it on each boot. A missing file produces a warning and leaves any configured hash in effect. Without a hash the default is a locked password. An empty hash enables passwordless login. A file containing extra fields or lines is rejected. An existing mutable password always takes precedence.
 
@@ -223,7 +221,7 @@ For additional snippets with code that can wait until after `multi-user.target`,
 
 If a command fails, the service continues with the rest of the snippet and the snippets that follow, as in NixOS activation. The service logs each failed snippet's name and exit status in the journal and exits with status 1 at the end if any snippet failed.
 
-Only defer a snippet if everything that needs its results can wait for the service. Strict mode rejects dependencies from compiled snippets to these deferrals, including those through an empty anchor.
+Only defer a snippet if everything that needs its results can wait for the service.
 
 ### agenix
 
@@ -259,7 +257,7 @@ A machine can keep a post-quantum age identity of its own and give out only its 
 }
 ```
 
-This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. In strict mode the build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
+This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. The build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
 
 At boot `agenix-decrypt` opens each key before it decrypts. A key that is there is read once, kept as it is and decrypts along with the other identities; the manager itself does not look at it. When the key is missing or empty, the helper makes its directory with mode 0755 if needed and writes a new identity in the format of `age-keygen -pq`, a `# created:` line in UTC, a `# public key:` line and the secret key, to a temporary file in the same directory, created with mode 0400. It syncs that file, renames it into place and decrypts with the new key in the same run. Then it compares the public key file with the key's recipient and a newline. If the file is missing or differs, the helper writes it through a temporary file with mode 0444 and renames it into place. A key that cannot be made or read, or a public key that cannot be written, goes to the manager's log as a warning, without key material, and the other identities still decrypt. Without the helper no key is made, and the log says so once. These identities need agenix to have secrets on the machine, and they apply only to compiled boots: `switch-to-configuration` runs the regular activation script, where agenix uses the key the boot made. An identity added to the configuration by a switch is made at the next boot.
 
@@ -285,7 +283,7 @@ The ordinary `home-manager-<user>.service` stays in the system. Its boot job tak
 
 An entry that the build does not know or whose text was changed runs in Bash. Such a home is activated by its `home-manager-<user>.service`, before login, with Home Manager's own script. The build puts calls of `home-activate` in place of the entries it knows and leaves out the calls of Nix that only check the store and make garbage collector roots. The other entries stay where they are: they run in the one Bash that Home Manager uses, in the order of its dependency graph, with its functions, variables and options and with whatever an earlier entry left there. A failed entry ends the activation. Checking for collisions and linking files stay together, so if either needs Bash, both do. The hooks of `onChange` run in their place in the script. The report gives the home the tier `mixed` and names each entry in Bash with the reason, and the manager lists them in its log.
 
-The helper takes the home directory, the XDG directories and the backup settings from the build. If an unknown entry assigns one of these variables, `oldGenPath` or `hmDriverVersion`, the ordinary service activates the whole home, and so it does for a home under a later mount. A switch and a restart of the unit always run the unmodified script. Strict mode reports an entry in Bash as a build error. To keep the ordinary service and its ordering for selected users, set
+The helper takes the home directory, the XDG directories and the backup settings from the build. If an unknown entry assigns one of these variables, `oldGenPath` or `hmDriverVersion`, the ordinary service activates the whole home, and so it does for a home under a later mount. A switch and a restart of the unit always run the unmodified script. To keep the ordinary service and its ordering for selected users, set
 
 ```nix
 boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
@@ -357,7 +355,7 @@ PID 1 applies the settings when the first transaction reaches `systemd-sysctl.se
 
 On success the service is active (exited) with `ExecMainPID=0`. A manual restart, a generation switch that changes the files and udev’s per-interface calls use the packaged `systemd-sysctl`. If PID 1 finds a local configuration file or cannot verify the installed inputs, the boot job runs that command too.
 
-An unsupported line sends the whole configuration to the packaged command. Strict mode fails the build with its filename and line number. To defer a file, set `boot.epitaph.compiled.runtimeSysctl = [ "local.conf" ];`. The compiler still checks the other files. A deferred file can override a setting or exclude a glob match in another file, so the boot job runs the packaged command once on the whole configuration.
+An unsupported line sends the whole configuration to the packaged command.
 
 ### Boot-time tmpfiles
 
@@ -365,11 +363,11 @@ The generation compiler reads the system's `tmpfiles.d` files in filename order.
 
 PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
 
-A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character. In strict mode such a rule or an activation target hidden by a later mount fails the build.
+A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character.
 
-The compiler resolves architecture, OS release and fixed directory specifiers. PID 1 resolves account names and supplies the boot and machine IDs, hostname and kernel release. If a line's user or group does not exist by then, it logs a warning and leaves out that line, as `systemd-tmpfiles` does. In strict mode an account that the configuration does not declare fails the build. A mixed build leaves the whole configuration to the packaged tool if such an account decides which of two lines makes a path, owns something below `/dev` or appears in an ACL. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Exclusions (`x` and `X`) hold for what `D` and `R` remove at boot. Ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
+The compiler resolves architecture, OS release and fixed directory specifiers. PID 1 resolves account names and supplies the boot and machine IDs, hostname and kernel release. If a line's user or group does not exist by then, it logs a warning and leaves out that line, as `systemd-tmpfiles` does. The build leaves the whole configuration to the packaged tool if such an account decides which of two lines makes a path, owns something below `/dev` or appears in an ACL. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Exclusions (`x` and `X`) hold for what `D` and `R` remove at boot. Ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
 
-To leave selected files to the original three services, list them by basename, for example `boot.epitaph.compiled.runtimeTmpfiles = [ "provision.conf" ];`. Keep interdependent rules in the same pass. An unsupported rule outside that list sends the whole configuration to the packaged tool. In strict mode it fails the build with the filename and line. When everything is compiled, PID 1 records the services as active (exited) without starting a command.
+An unsupported rule sends the whole configuration to the packaged tool, which the original three services run. When everything is compiled, PID 1 records the services as active (exited) without starting a command.
 
 ### Firewall
 
@@ -524,9 +522,9 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 Run `nix develop -c cargo test -p activation --lib accounts` to compare successive account updates with the pinned NixOS Perl program in temporary directories. The `nixos::native_accounts` guest checks the installed owners and replays the generation's stock users step. The `nixos::mixed_activation` guest checks the Bash path with an added users command. The `nixos::users_fallback` guest gives the native update an invalid specification and checks that the stock snippet restores accounts.
 
-Run `bash tests/nixos/sysctl.sh` to check strict sysctl builds and the runtime exception. Set `NIXOS_SYSCTL` to a colon-separated list of compiled test profiles and run `cargo test -p activation --test sysctl -- --nocapture` to compare the resulting scratch trees with the values expected from systemd’s rules.
+Set `NIXOS_SYSCTL` to a colon-separated list of compiled test profiles and run `cargo test -p activation --test sysctl -- --nocapture` to compare the resulting scratch trees with the values expected from systemd’s rules.
 
-On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets. Run `bash tests/nixos/tmpfiles.sh` to check strict builds and runtime exceptions.
+On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets.
 
 As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs. A command with the `|` prefix runs under `/bin/sh`, where systemd takes the user's shell.
 

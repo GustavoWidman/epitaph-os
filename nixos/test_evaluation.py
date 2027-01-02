@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MACHINE = "nixos-x86_64"
 # Of those for each machine, and of those for one with Home Manager.
-SOME = {"testLateDependency", "testHomeTexts"}
+SOME = {"testRefused", "testHomeTexts"}
 
 
 class Evaluation(unittest.TestCase):

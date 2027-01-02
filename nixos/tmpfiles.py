@@ -166,16 +166,13 @@ def check_mount(path, late_mounts, *, glob=False):
             raise ValueError(f"target {path} would be hidden by later mount {mount}")
 
 
-def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, *, strict=False):
+def compile_rules(root, vendor, architecture, uids, gids, late_mounts):
     files = {}
     # Nixpkgs adds PREFIX/lib after /usr/lib. It normally moves the
     # defaults into example/ and selects them through /etc/tmpfiles.d.
     for directory in [root / name for name in DIRECTORIES] + [vendor]:
         for file in directory.glob("*.conf"):
             files.setdefault(file.name, file)
-    for name in runtime:
-        if name not in files:
-            raise ValueError(f"runtimeTmpfiles: no such configuration file {name!r}")
     release = {}
     for line in (root / "etc/os-release").read_text().splitlines():
         if "=" in line and not line.startswith("#"):
@@ -188,7 +185,7 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
                   "L": "/var/log", "S": "/var/lib", "t": "/run", "T": "/tmp", "V": "/var/tmp"})
     makers, rest, excluded, doubtful = {}, [], [], set()
     for name, file in sorted(files.items()):
-        if name in runtime or file.resolve() == Path("/dev/null"):
+        if file.resolve() == Path("/dev/null"):
             continue
         for number, line in enumerate(file.read_text().splitlines(), 1):
             if not line.strip() or line.lstrip().startswith("#"):
@@ -202,8 +199,6 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
                 maker = kind in ("File", "Directory", "EmptiedDirectory", "Pipe", "Link", "Copy") or "Device" in kind
                 check_mount(rule["path"], late_mounts, glob=not maker)
                 unknown = undeclared(rule, uids, gids)
-                if unknown and strict:
-                    raise ValueError(f"unknown {' and '.join(unknown)}")
                 # The early pass over /dev makes the node without the owner.
                 if unknown and Path(rule["path"]).is_relative_to("/dev"):
                     raise ValueError(f"unknown {' and '.join(unknown)} for a device")
@@ -211,8 +206,7 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
                 if maker and rule["path"] in makers and (unknown or rule["path"] in doubtful):
                     raise ValueError(f"{rule['path']} depends on which accounts exist")
             except ValueError as error:
-                raise ValueError(f"{name}:{number}: {error}. To defer this file, add "
-                                 f"{name} to boot.epitaph.compiled.runtimeTmpfiles") from error
+                raise ValueError(f"{name}:{number}: {error}") from error
             if maker:
                 makers.setdefault(rule["path"], rule)
                 if unknown:
@@ -224,4 +218,4 @@ def compile_rules(root, vendor, runtime, architecture, uids, gids, late_mounts, 
     # At boot, exclusions matter only to what removes the files in a directory.
     if any(rule["kind"] in ("EmptiedDirectory", "RemoveTree") for rule in items):
         items += excluded
-    return dict(items=items, residual=bool(runtime))
+    return dict(items=items)
