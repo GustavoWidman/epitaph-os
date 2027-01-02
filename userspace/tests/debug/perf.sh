@@ -41,12 +41,14 @@ has $dir/script '^[[:space:]]+[0-9a-f]+ Py_BytesMain' '^[[:space:]]+[0-9a-f]+ _s
 # A program that runs already. The end of that is the end of the record.
 python3 -S -c 'while True: pass' &
 endless=$!
-perf record -e task-clock -p $endless -o $dir/running > $dir/log 2>&1 &
+mkfifo $dir/control $dir/answer
+exec 8<> $dir/control 9<> $dir/answer
+perf record -D -1 --control fifo:$dir/control,$dir/answer -e task-clock -p $endless \
+    -o $dir/running > $dir/log 2>&1 &
 record=$!
-for _ in $(seq 100); do
-    [ -s $dir/running ] && break
-    sleep 0.1
-done
+# It answers once it has read what the program maps, for which it has to run.
+echo enable >&8
+read -r -t 60 _ <&9 || fail "perf record -p does not start: $(cat $dir/log)"
 sleep 0.3
 kill $endless
 wait $record || fail "perf record -p: $(cat $dir/log)"
