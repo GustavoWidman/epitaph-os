@@ -52,10 +52,12 @@ use crate::{
     device,
     inet::{
         self,
+        icmp::RawSocket,
         tcp::{Count, Data, SendFlags, TcpSocket},
-        Family, Owner,
+        udp::RecvFlags,
+        Asked, Family, Owner,
     },
-    irq, kprintln,
+    irq, kprintln, log,
     mm::{
         self,
         frame::{self, Purpose},
@@ -67,7 +69,7 @@ use crate::{
         above::bridge_of,
         backlog, bridge, config,
         doorbell::{self, Bell},
-        ethernet as link, flags, links, macvlan, neighbor, netlink,
+        dummy, ethernet as link, flags, links, macvlan, neighbor, netlink,
         qdisc::{self, Outgoing, Pending},
         quiet::{self, Quiet},
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, Stats,
@@ -103,6 +105,7 @@ pub(super) const TESTS: &[Test] = &[
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
     ("pile_of_many_namespaces", pile_of_many_namespaces),
+    ("many_follow_in_pieces", many_follow_in_pieces),
     ("failed_change_of_tunnel", failed_change_of_tunnel),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("all_end_before_work_is_held", all_end_before_work_is_held),
@@ -114,6 +117,7 @@ pub(super) const TESTS: &[Test] = &[
     ("cards_gather_wakeups", cards_gather_wakeups),
     ("bytes_before_tunnels", bytes_before_tunnels),
     ("closed_connections_limits", closed_connections_limits),
+    ("echo_beside_many_sockets", echo_beside_many_sockets),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
     ("card_leaves_with_segments", card_leaves_with_segments),
@@ -1259,6 +1263,40 @@ fn pile_of_many_namespaces() -> TestResult {
     check(parts == 3, "the pile went in another number of parts")
 }
 
+/// Who changes an interface that many follow has a few follow in one go, and
+/// the others follow before the request is over.
+fn many_follow_in_pieces() -> TestResult {
+    const COUNT: u16 = 3000;
+    const MTU: usize = 1400;
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let add = |port: &Arc<Port>, mac| {
+        let wanted = links::Wanted {
+            mac,
+            ..links::Wanted::default()
+        };
+        links::add(&net, port, &wanted, None).map_err(|_| "no interface")
+    };
+    let lower = dummy::port();
+    let index = add(&lower, MAC)?.index;
+    for number in 0..COUNT {
+        let [high, low] = number.to_be_bytes();
+        let port = macvlan::port(&lower, macvlan::mode::PRIVATE);
+        add(&port, Mac([0x02, 0, 0, 1, high, low]))?;
+    }
+    let begin = time::now();
+    let at_once = net.between_sweeps(|| {
+        let changed = net.change(|draft| draft.set_mtu(index, MTU));
+        changed.map(|()| time::now().saturating_duration_since(begin))
+    });
+    let at_once = at_once.map_err(|_| "the MTU stays")?;
+    let whole = time::now().saturating_duration_since(begin);
+    let config = net.config();
+    let mut links = config.links.iter().filter(|link| link.index() != LOOPBACK);
+    check(links.all(|link| link.mtu == MTU), "one does not follow")?;
+    log!(Info, "one piece of {at_once:?}, all in {whole:?}");
+    check(at_once * 3 < whole, "nearly all follow in one go")
+}
+
 /// A change that fails after it brought a WireGuard interface up or down
 /// leaves its sockets as they were.
 fn failed_change_of_tunnel() -> TestResult {
@@ -1711,6 +1749,58 @@ fn closed_connections_limits() -> TestResult {
         ALL.load(Ordering::Relaxed) == 0,
         "some are counted for ever",
     )
+}
+
+/// How long the quickest of some ping sockets takes to get an ident, send and
+/// see the reply, in a namespace with `count` others and as many raw sockets of
+/// another protocol.
+fn echo_beside(count: usize) -> Result<Duration, &'static str> {
+    const ROUNDS: usize = 50;
+    const OTHER: u8 = 200;
+    const ECHO: [u8; 8] = [8, 0, 0, 0, 0, 0, 0, 1];
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let _ = net.change(|draft| draft.set_flags(LOOPBACK, flags::UP));
+    let here = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let open = |protocol, ping| {
+        let (owner, group) = (Owner::default(), Arc::default());
+        RawSocket::opened(Family::V4, protocol, ping, owner, net.clone(), group, None)
+    };
+    let (ping, raw) = (|| open(ip::ICMP, true), || open(OTHER, false));
+    let others = (0..count).map(|_| {
+        sched::reschedule_if_needed();
+        let named = ping()?;
+        named.bind(here)?;
+        Ok([named, raw()?])
+    });
+    let others: Result<Vec<_>, Errno> = others.collect();
+    let _others = others.map_err(|_| "there are not that many sockets")?;
+    let mut best = Duration::MAX;
+    for _ in 0..ROUNDS {
+        let socket = ping().map_err(|_| "no ping socket")?;
+        let mut reply = [0; ECHO.len()];
+        let from = time::now();
+        let sent = socket.send(&ECHO, Some(here), &Asked::default(), true);
+        let got = socket.recv(reply.len(), RecvFlags::default(), true, &mut |bytes| {
+            reply[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        });
+        best = best.min(time::now().saturating_duration_since(from));
+        check(sent.is_ok() && got.is_ok(), "a ping has no reply")?;
+        let ident = socket.ident().to_be_bytes();
+        check(reply[0] == 0 && reply[4..6] == ident, "another's reply")?;
+    }
+    Ok(best)
+}
+
+/// What a ping takes does not grow with the sockets that others have open.
+fn echo_beside_many_sockets() -> TestResult {
+    const MANY: usize = 4000;
+    let (alone, beside) = (echo_beside(0)?, echo_beside(MANY)?);
+    if beside > alone * 3 {
+        log!(Error, "ktest: {alone:?} alone and {beside:?} beside {MANY}");
+        return Err("other sockets make a ping slow");
+    }
+    Ok(())
 }
 
 /// A card that keeps the frames it is given to send.

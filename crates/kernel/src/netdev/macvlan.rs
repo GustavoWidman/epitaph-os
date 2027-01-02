@@ -3,8 +3,11 @@
 //! address go to it, those to a group to every one, and what it sends leaves
 //! by the interface below.
 
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{boxed::Box, sync::Arc};
+use core::{
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use super::{above::Above, backlog, Device, Frame, Kind, Offloads, Port, What};
 
@@ -35,22 +38,75 @@ impl Macvlan {
     }
 }
 
+/// A frame on its way to all stations on an interface, as they were when it
+/// came. There can be very many, and what they answer goes to all others too.
+pub struct Spread {
+    above: Arc<Above>,
+    frame: Frame,
+    /// The place of the next one.
+    next: usize,
+    /// The station that sent it, by its address in memory, for which it goes to
+    /// those that are bridged. One from outside goes to all but the one that
+    /// has the address it came from.
+    sender: Option<usize>,
+}
+
+impl Spread {
+    /// Goes to the next few from `lower`, and says how many those were.
+    pub fn go_on(mut self, lower: &Arc<Port>) -> usize {
+        const AT_ONCE: usize = 16;
+        let src = self.frame.header.src;
+        let stations = self.above.macvlans.iter().skip(self.next).take(AT_ONCE);
+        let count = stations.len();
+        for port in stations {
+            let gets = match self.sender {
+                Some(sender) => bridges(port) && place(port) != Some(sender),
+                None => !port.interface().is_some_and(|i| i.mac == src),
+            };
+            if gets {
+                backlog::receive(port, self.frame.clone());
+            }
+        }
+        self.next += count;
+        if self.next < self.above.macvlans.len() {
+            backlog::spread(lower, Box::new(self));
+        }
+        count.max(1)
+    }
+}
+
+/// Where the station that `port` is has its memory, which tells it from others.
+fn place(port: &Port) -> Option<usize> {
+    match port.what() {
+        What::Macvlan(station) => Some(ptr::from_ref(station).addr()),
+        _ => None,
+    }
+}
+
 impl Device for Macvlan {
     fn transmit(&self, mut frame: Frame) {
         let dst = frame.header.dst;
-        if self.mode() == mode::BRIDGE {
-            let above = self.lower.above();
-            let others = above.iter().flat_map(|above| &above.macvlans);
-            for port in others.filter(|port| bridges(port)) {
-                let own = matches!(port.what(), What::Macvlan(other) if core::ptr::eq(other, self));
-                if own {
-                    continue;
-                }
-                if dst.is_multicast() {
-                    let mut copy = frame.clone();
-                    copy.scrub();
-                    backlog::receive(port, copy);
-                } else if port.interface().is_some_and(|i| i.mac == dst) {
+        let above = self.lower.above();
+        let above = above.filter(|_| self.mode() == mode::BRIDGE);
+        if let Some(above) = above {
+            let own = ptr::from_ref(self).addr();
+            if dst.is_multicast() {
+                let mut frame = frame.clone();
+                frame.scrub();
+                let spread = Spread {
+                    above,
+                    frame,
+                    next: 0,
+                    sender: Some(own),
+                };
+                spread.go_on(&self.lower);
+            } else {
+                let mut others = above.macvlans.iter();
+                let is_for = |port: &&Arc<Port>| {
+                    let has_address = port.interface().is_some_and(|i| i.mac == dst);
+                    has_address && bridges(port) && place(port) != Some(own)
+                };
+                if let Some(port) = others.find(is_for) {
                     frame.scrub();
                     return backlog::receive(port, frame);
                 }
@@ -80,7 +136,7 @@ fn bridges(port: &Port) -> bool {
 
 /// Hands `frame`, which came to the interface below, to the stations it is for; gives it
 /// back if the interface itself may want it too.
-pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
+pub fn take(lower: &Arc<Port>, above: &Arc<Above>, frame: Frame) -> Option<Frame> {
     let Frame { header, .. } = &frame;
     let passes = |port: &Arc<Port>| matches!(port.what(), What::Macvlan(macvlan) if macvlan.mode() == mode::PASSTHRU);
     if let Some(port) = above.macvlans.iter().find(|port| passes(port)) {
@@ -97,11 +153,13 @@ pub fn take(above: &Above, frame: Frame) -> Option<Frame> {
     }
     // A station that speaks to a group by a switch that reflects hears
     // itself no more than one on a wire does.
-    for port in &above.macvlans {
-        if !station(&port, header.src) {
-            backlog::receive(port, frame.clone());
-        }
-    }
+    let spread = Spread {
+        above: above.clone(),
+        frame: frame.clone(),
+        next: 0,
+        sender: None,
+    };
+    spread.go_on(lower);
     Some(frame)
 }
 

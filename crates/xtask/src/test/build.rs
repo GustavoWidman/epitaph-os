@@ -138,7 +138,7 @@ fn parts(kernel: Kernel, kind: BootKind) -> (KernelBuild, Initramfs) {
         )
         | BootKind::Crash(_)
         | BootKind::Replay(_) => (KernelBuild::Default, Initramfs::Disk),
-        BootKind::Installed => unreachable!("its disk holds its kernels"),
+        BootKind::Installed(_) => unreachable!("its disk holds its kernels"),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Ktest, Initramfs::Default),
     }
@@ -309,7 +309,7 @@ pub(crate) fn compile(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
             .filter(|boot| boot.target == target)
-            .partition(|boot| matches!(boot.kind, BootKind::Installed));
+            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
         let installed = !installed.is_empty();
         let needs = Needs::of(target, &boots, suites);
         let mut made = needs.made();
@@ -374,10 +374,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         let (installed, boots): (Vec<&Boot>, Vec<&Boot>) = boots
             .iter()
             .filter(|boot| boot.target == target)
-            .partition(|boot| matches!(boot.kind, BootKind::Installed));
+            .partition(|boot| matches!(boot.kind, BootKind::Installed(_)));
         if !installed.is_empty() {
             let compilers = Compilers::only(target, flavor, INSTALLED.to_vec());
-            installed::build(&compilers)?;
+            let which = installed.iter().filter_map(|boot| match boot.kind {
+                BootKind::Installed(which) => Some(which),
+                _ => None,
+            });
+            installed::build(&compilers, &which.collect::<Vec<_>>())?;
         }
         let mut epitaph: Vec<BootKind> = boots
             .iter()
@@ -423,7 +427,7 @@ fn uses(boots: &[&Boot], target: Target, disk: &Path) -> bool {
         BootKind::Image(_) => boot.disk_path().as_deref() == Some(disk),
         BootKind::Crash(crash) => disk == crash.root.image_path(target),
         BootKind::Replay(_) => Image::Xfstests.disk_path(target).as_deref() == Some(disk),
-        BootKind::Exception(_) | BootKind::Installed => false,
+        BootKind::Exception(_) | BootKind::Installed(_) => false,
     })
 }
 

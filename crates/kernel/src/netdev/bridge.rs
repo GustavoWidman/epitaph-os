@@ -667,7 +667,7 @@ impl Bridge {
         }
         if outcome.turned {
             own.announce();
-            above::follow(own, None);
+            above::follow(own, false);
         }
         self.speak(outcome.messages, rest);
     }

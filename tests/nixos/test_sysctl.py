@@ -22,7 +22,7 @@ class Sysctl(unittest.TestCase):
             (root / "etc/sysctl.d/00.conf").unlink()
             (root / "etc/sysctl.d/00.conf").symlink_to("/dev/null")
             (vendor / "99-override.conf").write_text("k.1=last\n")
-            rules = compile_sysctl(root, vendor, [], "sysctl", entries)["rules"]
+            rules = compile_sysctl(root, vendor, "sysctl", entries)["rules"]
             self.assertEqual([(r["key"], r["value"]) for r in rules],
                              [("k/2", "2"), ("k/3", "3"), ("k/4", "4"), ("k/1", "last")])
 

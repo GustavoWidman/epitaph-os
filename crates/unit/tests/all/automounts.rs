@@ -4,7 +4,6 @@ use crate::common::world::World;
 use crate::common::Tree;
 use abi::Errno;
 use unit::config::{Body, Dep, JobMode, Load};
-use unit::defaults::Barriers;
 use unit::manager::{Event, JobResult, Request};
 use unit::value::{INFINITY, MSEC, SEC};
 
@@ -277,7 +276,7 @@ fn the_settings_and_what_they_imply() {
         "[Mount]\nWhat=x\nWhere=/srv\n",
     );
     let mut unit = tree.load("srv-a.automount");
-    unit.add_defaults(Barriers::Systemd, &|name| name.as_str() == "srv.mount");
+    unit.add_defaults(&|name| name.as_str() == "srv.mount");
     assert_eq!(unit.load, Load::Loaded);
     assert!(unit.notices.is_empty(), "{:?}", unit.notices);
     let Body::Automount(automount) = &unit.body else {

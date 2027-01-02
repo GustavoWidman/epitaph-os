@@ -1,16 +1,6 @@
 # Fixed identities for the two machines that boot the manager directly.
 { config, extendModules, lib, pkgs, utils, ... }:
 let
-  # Only build the two unit directories. Evaluating another toplevel
-  # would include this check again. Keep the fixtures independent of
-  # any units the booted test machine itself asks to keep.
-  units = keepUnits: extra:
-    let
-      machine = extendModules {
-        modules = [ { boot.epitaph.compiled.keepUnits = lib.mkForce keepUnits; } extra ];
-      };
-    in machine.config.environment.etc."systemd/system".source;
-
   # What compiles the activation, on small configurations.
   tests = [ "test_accounts" "test_tmpfiles" "test_sysctl" "test_agenix" "test_snippets" "test_activation" ];
   # Copies the compiler itself to the directory `nixos`.
@@ -85,14 +75,9 @@ in
   systemd.services.tests.after = lib.mkIf (!server && config.boot.epitaph.compiled.enable)
     [ "epitaph-after-boot.service" ];
 
-  # Prefetch is opt-in. The x86_64 machines boot with it so the suites
-  # cover both settings, and aarch64 keeps the default.
-  boot.epitaph.compiled.prefetch = lib.mkDefault pkgs.stdenv.hostPlatform.isx86_64;
   environment.etc."test-home-packages" = lib.mkIf (config ? home-manager.users.writer) {
     text = "${ownPackages.generation} ${ownPackages.partial}\n";
   };
-  environment.etc."test-prefetch".text =
-    if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable [
     (lib.mkIf (config ? home-manager.users.reader) (pkgs.runCommandLocal "test-home-mounts" {
       nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq shfmt ];
@@ -102,18 +87,17 @@ in
       ${compiler}
       # Use the real compiler inputs, adding one late mount at a time.
       check() {
-        jq --arg mount "$1" '.strict = true | .mountPoints += [$mount]' "$spec" > late.json
-        if python3 nixos/activation.py late.json result 2>error; then
-          echo "unexpected success for mount $1"
-          exit 1
-        fi
-        grep -F "Home Manager for reader: target $2 would be hidden by later mount $1." error |
-          grep -F boot.epitaph.compiled.homeManagerServices
+        jq --arg mount "$1" '.mountPoints += [$mount]' "$spec" > late.json
+        python3 nixos/activation.py late.json result report
+        grep "^Home Manager reader" report | tee line
+        grep -Fq "	service	$2" line
       }
-      check /home /home/reader
-      check /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
-      check /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
-      check /home/reader/.cache /home/reader/.cache/bat
+      hides() { check "$1" "target $2 would be hidden by later mount $1"; }
+      # The accounts need it as well.
+      check /home "users runs in Bash"
+      hides /home/reader/.local/state/home-manager /home/reader/.local/state/home-manager/gcroots/current-home
+      hides /home/reader/.local/state/nix /home/reader/.local/state/nix/profiles/home-manager
+      hides /home/reader/.cache /home/reader/.cache/bat
       touch "$out"
     ''))
     (pkgs.runCommandLocal "test-activation" {
@@ -125,34 +109,6 @@ in
         cp ${../tests/nixos + "/${name}.py"} ${name}.py
       '') tests}
       PYTHONPATH=nixos python3 -m unittest ${toString tests}
-      touch "$out"
-    '')
-    (pkgs.runCommandLocal "test-prefetch" {
-      nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
-      PREFETCH_NFT = "${pkgs.nftables}/bin/nft";
-      PREFETCH_SYSCTL = "${pkgs.systemd}/lib/systemd/systemd-sysctl";
-    } ''
-      mkdir nixos
-      cp ${./prefetch.py} nixos/prefetch.py
-      cp ${../tests/nixos/test_prefetch.py} test_prefetch.py
-      python3 -m unittest test_prefetch
-      touch "$out"
-    '')
-    (pkgs.runCommandLocal "test-compiled-units" { } ''
-      cd ${units [ ] { }}
-      for unit in systemd-repart.socket systemd-repart@.service systemd-pcrlock.socket \
-        systemd-tpm2-setup.service systemd-ask-password-console.path systemd-factory-reset.socket \
-        sockets.target.wants/systemd-repart.socket sysinit.target.wants/systemd-tpm2-setup.service
-      do
-        test ! -e "$unit" && test ! -L "$unit" || { echo "unexpected $unit"; exit 1; }
-      done
-      test -f systemd-journal-flush.service
-      test -f systemd-machined.service
-      cd ${units [ "systemd-repart.socket" ] { systemd.tpm2.enable = true; }}
-      test -f sockets.target.wants/systemd-repart.socket
-      test -f systemd-repart@.service
-      test -f sysinit.target.wants/systemd-tpm2-setup.service
-      test -f systemd-pcrlock.socket
       touch "$out"
     '')
   ];

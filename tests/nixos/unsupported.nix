@@ -8,12 +8,12 @@ let
   # The part of each message to expect, with `!` before that of a warning.
   machines = {
     plain = [ { } ];
-    root-lvm = [ (on "/" (disk "/dev/mapper/vg-root" "ext4" { })) "initramfs sets up LVM, RAID or LUKS" ];
-    root-raid = [ (on "/" (disk "/dev/md0" "ext4" { })) "initramfs sets up LVM, RAID or LUKS" ];
-    nix = [ (on "/nix" (disk part "ext4" { })) ''"/nix" only after activation'' ];
-    nix-bound = [ (on "/nix" (disk "/data/nix" "none" { options = [ "bind" ]; })) ''"/nix" only after activation'' ];
-    var = [ (on "/var" (disk part "ext4" { })) ''"/var" only after activation'' ];
-    needed = [ (on "/persist" (disk part "ext4" { neededForBoot = true; })) ''"/persist" only after activation'' ];
+    root-lvm = [ (on "/" (disk "/dev/mapper/vg-root" "ext4" { })) "root filesystem on LVM, RAID or LUKS" ];
+    root-raid = [ (on "/" (disk "/dev/md0" "ext4" { })) "root filesystem on LVM, RAID or LUKS" ];
+    nix = [ (on "/nix" (disk part "ext4" { })) ''"/nix" only after the system's activation'' ];
+    nix-bound = [ (on "/nix" (disk "/data/nix" "none" { options = [ "bind" ]; })) ''"/nix" only after the system's activation'' ];
+    var = [ (on "/var" (disk part "ext4" { })) ''"/var" only after the system's activation'' ];
+    needed = [ (on "/persist" (disk part "ext4" { neededForBoot = true; })) ''"/persist" only after the system's activation'' ];
     log = [ (on "/var/log" (disk part "ext4" { })) ];
     home = [ (on "/home" (disk part "ext4" { })) ];
     esp = [ (on "/boot" (disk part "vfat" { })) ];
@@ -22,7 +22,7 @@ let
     grown = [ (on "/home" (disk part "ext4" { autoResize = true; })) ];
     grown-cairn = [
       (on "/home" (disk part "cairn" { options = [ "x-systemd.growfs" ]; }))
-      ''!no mounted cairn: x-systemd.growfs of fileSystems."/home"''
+      ''!a mounted cairn, so x-systemd.growfs of fileSystems."/home"''
     ];
     made = [ (on "/home" (disk part "ext4" { autoFormat = true; options = [ "x-systemd.device-timeout=5" ]; })) ];
     measured = [
@@ -30,12 +30,12 @@ let
       ''!x-systemd.pcrfs of fileSystems."/home"''
       ''!x-systemd.graceful-option=discard of fileSystems."/home"''
     ];
-    xfs = [ (on "/home" (disk part "xfs" { })) ''"/home", as it has no xfs'' ];
+    xfs = [ (on "/home" (disk part "xfs" { })) ''"/home", as it has no driver for xfs'' ];
     xfs-nofail = [ (on "/home" (disk part "xfs" { options = [ "nofail" ]; })) ];
     xfs-noauto = [ (on "/home" (disk part "xfs" { options = [ "noauto" ]; })) ];
     nfs = [ (on "/net" (disk "host:/x" "nfs" { })) ];
     nfs4 = [ (on "/net" (disk "host:/x" "nfs4" { options = [ "x-systemd.automount" ]; })) ];
-    cifs = [ (on "/net" (disk "//host/x" "cifs" { })) ''"/net", as it has no cifs'' ];
+    cifs = [ (on "/net" (disk "//host/x" "cifs" { })) ''"/net", as it has no driver for cifs'' ];
     sshfs = [ (on "/net" (disk "user@host:/x" "sshfs" { })) ];
     fuse = [ (on "/net" (disk "remote:x" "fuse.rclone" { })) ];
     data-lvm = [ (on "/data" (disk "/dev/mapper/vg-data" "ext4" { })) "on Epitaph sets up LVM, RAID or LUKS volumes at boot" ];
@@ -56,11 +56,11 @@ let
     swap-file = [ { swapDevices = [ { device = "/swap"; size = 256; } ]; } ];
     swap-file-encrypted = [
       { swapDevices = [ { device = "/swap"; size = 256; randomEncryption.enable = true; } ]; }
-      "encrypted swap file /swap"
+      "encrypted file /swap"
     ];
     swap-lvm = [
       { swapDevices = [ { device = "/dev/mapper/vg-swap"; } ]; }
-      "wait for the swap on /dev/mapper/vg-swap"
+      "wait in vain for the swap on /dev/mapper/vg-swap"
     ];
     swap-lvm-nofail = [ { swapDevices = [ { device = "/dev/mapper/vg-swap"; options = [ "nofail" ]; } ]; } ];
     nfs-server = [ { services.nfs.server.enable = true; } "!NFS over versions 4.1 and 4.2 alone" ];

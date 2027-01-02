@@ -6,7 +6,6 @@ pub mod agenix;
 mod binsh;
 pub mod home;
 mod identity;
-pub mod prefetch;
 pub mod sysctl;
 
 use identity::{Id, Lookup};
@@ -18,15 +17,6 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{fchown, symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-
-/// Older direct generations always provided a complete nftables batch.
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Firewall {
-    #[default]
-    Nftables,
-    Iptables,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -54,8 +44,6 @@ pub struct Plan {
     #[serde(default)]
     pub stage2: bool,
     #[serde(default)]
-    pub firewall: Firewall,
-    #[serde(default)]
     pub residual: Vec<String>,
     pub agenix: Option<agenix::Agenix>,
     #[serde(default)]
@@ -75,7 +63,6 @@ pub struct Step {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Tmpfiles {
     pub items: Vec<unit::tmpfiles::Item>,
-    pub residual: bool,
 }
 
 #[derive(Deserialize)]

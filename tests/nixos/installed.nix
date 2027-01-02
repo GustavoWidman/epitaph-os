@@ -1,4 +1,6 @@
-# The generations of the `nixos-installed` boot, a machine with systemd-boot.
+# The generations of the `nixos-installed` and `nixos-secure-boot` boots, a
+# machine with systemd-boot and one that surtr takes over, which are `systems`
+# and `secureBoot`.
 # `plain` is NixOS on Linux, and the others run on Epitaph. No boot of `hangs` and
 # `rejected` is ever confirmed, and `two` has another release of Epitaph. The
 # boots are in crates/xtask/src/test/installed.rs.
@@ -126,6 +128,21 @@ let
       '';
     };
   };
+  # The module of surtr with the program of its release, which nothing has to
+  # compile.
+  surtr = { pkgs, ... }: {
+    imports = [
+      (import "${builtins.storePath (builtins.getEnv "EPITAPH_SURTR_SOURCE")}/nix/modules/nixos.nix" { self = null; })
+    ];
+    boot.loader.surtr = {
+      enable = true;
+      secureBoot.enable = true;
+      package = pkgs.runCommandLocal "surtr" {
+        version = "release";
+        meta = { homepage = ""; license = [ ]; };
+      } "install -D ${builtins.storePath (builtins.getEnv "EPITAPH_SURTR_X64")} $out/share/surtr/surtrx64.efi";
+    };
+  };
   # It comes after the module's own checks.
   checked.boot.epitaph.confirm = "touch /run/host-check";
 in
@@ -151,6 +168,23 @@ rec {
     });
     rejected = machine "rejected" ({ lib, ... }: {
       boot.epitaph = { confirm = "false"; deadline = lib.mkForce 30; };
+    });
+  };
+
+  # `unsigned` is the machine before it has keys, and `newer` has another release
+  # of Epitaph than `signed`.
+  secureBoot = host.linkFarm "nixos-secure-boot" {
+    unsigned = machine "unsigned" ({ config, lib, pkgs, ... }: {
+      environment.systemPackages = [ pkgs.sbctl ];
+      # For its first entry, which xtask writes.
+      system.systemBuilderCommands = ''
+        echo ${lib.escapeShellArg (toString config.boot.kernelParams)} > "$out/kernel-params"
+      '';
+    });
+    signed = machine "signed" surtr;
+    newer = machine "newer" ({ lib, ... }: {
+      imports = [ surtr ];
+      boot.epitaph.package = lib.mkForce (builtins.storePath release);
     });
   };
 

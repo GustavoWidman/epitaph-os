@@ -61,6 +61,14 @@ impl Default for Range {
 }
 
 impl Range {
+    /// Every number but zero.
+    pub fn whole() -> Range {
+        Range {
+            bounds: AtomicU32::new((1 << 16) | u32::from(u16::MAX)),
+            width: AtomicU32::new(0),
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width.load(Ordering::Relaxed)
     }
@@ -673,6 +681,18 @@ impl<S> Ports<S> {
             .get(&port)?
             .find(dst, src, index, turn, eligible)?
             .upgrade()
+    }
+
+    /// The last socket on `port` that `takes` what came for it, whatever it holds.
+    /// The shard is free while `takes` looks at one.
+    pub fn last_on(&self, port: u16, takes: impl Fn(&S) -> bool) -> Option<Arc<S>> {
+        let held = |behind| {
+            let shard = self.shard(port).lock();
+            let held = shard.get(&port)?.sockets().iter().rev().nth(behind)?;
+            Some(held.socket.upgrade())
+        };
+        let mut sockets = (0..).map_while(held).flatten();
+        sockets.find(|socket| takes(socket))
     }
 
     /// The sockets with a peer, if there may be some on `port`.

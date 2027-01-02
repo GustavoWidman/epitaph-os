@@ -77,11 +77,74 @@ The machine needs systemd-boot, a release of NixOS that has `boot.loader.systemd
 | ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages`, `virtualisation.libvirtd` | Warns, as the machine runs without them |
 | `services.nfs.server` | Warns: it has NFS 4.1 and 4.2 alone and no Kerberos |
 
-The firewall is NixOS's [with nftables](nixos.md#firewall), unless `networking.firewall.extraCommands` needs iptables. Ports that a program opens for itself with rules of iptables are closed there, and belong in `networking.firewall`. The module does that for the port of Tailscale alone.
-
 Epitaph does not guard a CPU with Meltdown, such as an Intel one from before Cascade Lake, so do not run programs you do not trust on such a machine, in a container either. A line at boot says so there, and [the kernel's guards](architecture.md#leaks-of-the-cpu) has the other leaks.
 
-Epitaph is not signed, so Secure Boot has to be off. [What does not work](nixos.md#what-does-not-work) applies as well.
+Secure Boot is either off or has [keys of your own](#secure-boot). [What does not work](nixos.md#what-does-not-work) applies as well.
+
+## Secure Boot
+
+With Secure Boot on, the firmware starts only programs that are signed with a key it knows. No release of Epitaph is signed, so the machine signs its own with keys that it makes. [surtr](https://github.com/GustavoWidman/surtr#secure-boot), a boot loader that reads the entries of systemd-boot, does the rest: the firmware checks surtr and the kernels, and surtr checks the entry files with their command lines and the initramfs, which have no signature. All of this works on Linux too, so the first generation of Epitaph can already be signed.
+
+1. See that `bootctl status` names UEFI firmware with Secure Boot, and have the recovery key of every other system at hand that encrypts its disk, such as Windows with BitLocker. It may ask for that after the change.
+
+2. Make the keys, as root. They go to `/var/lib/sbctl`:
+
+   ```sh
+   nix-shell -p sbctl --run "sbctl create-keys"
+   ```
+
+3. Add surtr to the machine's flake and turn its Secure Boot on:
+
+   ```nix
+   {
+     inputs.epitaph.url = "github:GustavoWidman/epitaph-os/stable";
+     inputs.surtr.url = "github:GustavoWidman/surtr/stable";
+     outputs = { nixpkgs, epitaph, surtr, ... }: {
+       nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
+         modules = [
+           ./configuration.nix
+           epitaph.nixosModules.default
+           surtr.nixosModules.default
+           ({ pkgs, ... }: {
+             boot.loader.surtr.enable = true;
+             boot.loader.surtr.secureBoot.enable = true;
+             environment.systemPackages = [ pkgs.sbctl ];
+           })
+         ];
+       };
+     };
+   }
+   ```
+
+   Run `nixos-rebuild boot` and restart. Secure Boot is still off, and surtr starts the generation.
+
+4. Check what is signed, with `sbctl verify`. `EFI/surtr/surtrx64.efi`, `EFI/BOOT/BOOTX64.EFI` and every kernel under `EFI/nixos` have to be. systemd-boot under `EFI/systemd` must not be: it would start any initramfs with any command line. An initramfs is no program and has no signature.
+
+5. In the setup of the firmware, put Secure Boot into setup mode, which takes the keys of its maker out. Some call it "Reset to Setup Mode" or "Clear the platform key". Then give it yours, along with Microsoft's certificates:
+
+   ```sh
+   sbctl enroll-keys --microsoft
+   ```
+
+   Without those of Microsoft, Windows does not start, and on many machines neither does the firmware of a graphics card, which leaves no picture to repair that with.
+
+6. Restart. Some firmware turns Secure Boot on by itself once it has keys, in others it is a setting. `bootctl status` then says `Secure Boot: enabled (user)`.
+
+Each `nixos-rebuild` signs what it installs. If a kernel, an entry file or an initramfs on the boot partition is not the one that it put there, that generation does not start, and the one before it does. The variable `SurtrReport` says which was passed over and why:
+
+```sh
+tail -c +5 /sys/firmware/efi/efivars/SurtrReport-29643a5a-0699-403d-9462-1faa6d78862d | tr -d '\0'
+```
+
+`nixos-rebuild boot` puts the right files back. A generation that had its first boot ahead may have [lost its try](#a-new-generation) by then.
+
+What this protects is the boot partition, and no more:
+
+- **The rest of the disk is open.** Epitaph [cannot open an encrypted root](#requirements), so whoever has the disk in their hands can change the system on it, or read the keys in `/var/lib/sbctl` and sign with them.
+- **Root can start any kernel.** `epitaph-next-kernel start`, `systemctl kexec` and `kexec_file_load` ask for no signature, as on a Linux without `CONFIG_KEXEC_SIG`.
+- **Older files stay valid.** Somebody who kept a whole boot partition of this machine can put it back, as each part of it has its signature.
+- **Microsoft's certificates let in what Microsoft signed**, such as the installers of other systems.
+- The setup of the firmware needs a password, or anyone at the machine turns Secure Boot off there.
 
 ## Generations
 

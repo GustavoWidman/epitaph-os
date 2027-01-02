@@ -40,18 +40,6 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
 
     # Check the installed order directly. The order in which nginx and
     # udevd finish can vary with CPU and disk load.
-    narrow() {
-        after=$(systemctl show -P After nginx.service)
-        for unit in local-fs.target systemd-tmpfiles-setup.service systemd-sysctl.service systemd-modules-load.service; do
-            case " $after " in
-                *" $unit "*) ;;
-                *) echo "nginx missing $unit in After=$after"; exit 1 ;;
-            esac
-        done
-        case " $after " in
-            *" sysinit.target "*|*" basic.target "*) echo "nginx still waits for After=$after"; exit 1 ;;
-        esac
-    }
     full() {
         after=$(systemctl show -P After nginx.service)
         for unit in sysinit.target basic.target; do
@@ -72,18 +60,6 @@ if [ "$(cat /etc/test-suite)" = nixos ]; then
     systemctl daemon-reload
     journalctl --sync
     test "$(snapshots)" -gt "$before"
-    full
-    # A generation with the other setting, as far as the manager can see.
-    setting=/run/current-system/epitaph-manager
-    trap 'umount "$setting"; systemctl daemon-reload' EXIT
-    echo barriers=narrow > /run/narrow
-    mount --bind /run/narrow "$setting"
-    systemctl daemon-reload
-    narrow
-    trap - EXIT
-    umount "$setting"
-    rm /run/narrow
-    systemctl daemon-reload
     full
     systemctl is-active nginx.service
     for target in sysinit.target basic.target multi-user.target; do

@@ -11,6 +11,7 @@ use super::expect::{self, Script};
 use super::host_console::LAST_WORDS_TEST;
 use crate::commands::{scaled, DiskDevice, Flavor, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path, RootFs};
+use crate::installed::Installation;
 use crate::net::Cable;
 use crate::nixos::{self, System};
 use crate::platform::{Accel, Board, ExceptionKind, Target};
@@ -132,7 +133,8 @@ pub(crate) enum Image {
     /// The compiled NixOS system of `nixos/`. Epitaph mounts its disk
     /// directly. A service runs the tests under `userspace/tests/nixos`.
     Nixos,
-    /// A second copy of the compiled disk with a rejected firewall batch.
+    /// A second copy of the compiled disk, whose activation finds input that
+    /// it cannot use.
     NixosFallback,
     /// The activation compiler hands part of this boot to Bash.
     NixosMixed,
@@ -590,19 +592,14 @@ impl Image {
                 ),
             ],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
-            // Inject the conflict only into this disposable copy, after
-            // the build has checked the ordinary rules. The second create
-            // fails with EEXIST and must roll back the whole batch.
             Self::NixosFallback => vec![
-                ("test-firewall-conflict.nft", "create table inet conflict\ncreate table inet conflict\n".into()),
                 ("test-users-invalid.json", r#"{"users":false}"#.into()),
                 ("test-users-fallback.sh", include_str!("../../../../tests/nixos/users-fallback.sh").into()),
                 ("test-homes-stuck", String::new()),
                 ("test-home-fallback.sh", include_str!("../../../../tests/nixos/home-fallback.sh").into()),
                 (
                     "test-run",
-                    "firewall_fallback /bin/sh /tests/firewall.sh fallback\n\
-                     users_fallback /bin/sh /etc/test-users-fallback.sh\n\
+                    "users_fallback /bin/sh /etc/test-users-fallback.sh\n\
                      home_fallback /bin/sh /etc/test-home-fallback.sh\n".into(),
                 ),
             ],
@@ -794,7 +791,6 @@ impl Image {
             ],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec![
-                "nixos::firewall_fallback".into(),
                 "nixos::users_fallback".into(),
                 "nixos::home_fallback".into(),
             ],
@@ -1424,8 +1420,8 @@ pub(crate) enum BootKind {
     /// Two boots, of which the second looks at what a power cut would have
     /// left after each flush of the first.
     Replay(Crash),
-    /// A machine with NixOS that gets Epitaph on its own disk.
-    Installed,
+    /// A machine with NixOS that has Epitaph on its own disk.
+    Installed(Installation),
 }
 
 impl BootKind {
@@ -1686,7 +1682,7 @@ impl Boot<'_> {
                 let patience = self.variant.disks.map_or(Duration::ZERO, Disks::patience);
                 times * image.boot_timeout() + patience
             }
-            BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed => {
+            BootKind::Exception(_) | BootKind::Crash(_) | BootKind::Installed(_) => {
                 Image::Default.boot_timeout()
             }
             BootKind::Replay(_) => Image::Xfstests.boot_timeout(),
@@ -1748,7 +1744,7 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(_) => self.disk_path().is_some(),
             BootKind::Exception(_) => false,
-            BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed => true,
+            BootKind::Crash(_) | BootKind::Replay(_) | BootKind::Installed(_) => true,
         }
     }
 
@@ -1766,7 +1762,7 @@ impl Boot<'_> {
                 None => format!("boot::{}", image.as_str()),
             },
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
-            BootKind::Installed => "boot::nixos-installed".to_string(),
+            BootKind::Installed(which) => format!("boot::{}", which.name()),
             BootKind::Crash(crash) | BootKind::Replay(crash) => {
                 // One boot of a replay test takes many seeds.
                 let (kind, seed) = match self.kind {
@@ -2207,20 +2203,23 @@ pub(crate) fn boots<'a>(
                 }));
             }
             if kernel == Kernel::Epitaph {
-                boots.push(Boot {
+                boots.extend(Installation::of(target).iter().map(|&which| Boot {
                     kernel,
                     target,
                     accel,
                     cpus: DEFAULT_CPUS,
                     disk: DiskDevice::VirtioBlk,
-                    kind: BootKind::Installed,
+                    kind: BootKind::Installed(which),
                     scripts: Vec::new(),
                     expected: Vec::new(),
                     only: Vec::new(),
                     without: Vec::new(),
                     shared: Vec::new(),
-                    variant: Variant::default(),
-                });
+                    variant: Variant {
+                        board: which.board(),
+                        ..Variant::default()
+                    },
+                }));
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,

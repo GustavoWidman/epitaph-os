@@ -44,7 +44,6 @@ use crate::config::trigger::Watch;
 use crate::config::{
     Automount, Body, Condition, Dep, EmergencyAction, JobMode, Load, Tested, Unit,
 };
-use crate::defaults::Barriers;
 use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
@@ -987,8 +986,6 @@ pub struct Manager<F> {
     loader: Loader<F>,
     /// Whether a call changed unit files since the last reload.
     files_changed: bool,
-    barriers: Barriers,
-    starts_inhibited: bool,
     client_environment: crate::words::Environment,
     /// Whether it was announced that a reload is on the way.
     reloading: bool,
@@ -1052,9 +1049,7 @@ impl<F: Files> Manager<F> {
         Manager {
             loader,
             files_changed: false,
-            barriers: Barriers::Systemd,
             inherited: [(INFINITY, INFINITY); LIMITS.len()],
-            starts_inhibited: false,
             client_environment: BTreeMap::new(),
             reloading: false,
             units: Table::new(),
@@ -1092,12 +1087,6 @@ impl<F: Files> Manager<F> {
             invocations: 0,
             seed,
         }
-    }
-
-    /// Set the policy before the first load or a daemon reload. Units
-    /// already in the graph keep their edges until they are read again.
-    pub fn set_barriers(&mut self, barriers: Barriers) {
-        self.barriers = barriers;
     }
 
     /// Takes over the limits that the processes of units start with.
@@ -1149,12 +1138,6 @@ impl<F: Files> Manager<F> {
     /// has none to tell.
     pub fn set_ping(&mut self, ping: Option<Ping>) {
         self.ping = ping;
-    }
-
-    /// Keep the control plane alive after a failed boot prerequisite. This
-    /// applies equally to the initial transaction and later activation.
-    pub fn inhibit_starts(&mut self) {
-        self.starts_inhibited = true;
     }
 
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
@@ -1660,9 +1643,7 @@ impl<F: Files> Manager<F> {
             self.loader.load(name)
         };
         if unit.load == Load::Loaded {
-            unit.add_defaults(self.barriers, &|name| {
-                self.loader.exists(name) || self.is_mounted(name)
-            });
+            unit.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
         }
         unit
     }
@@ -2237,9 +2218,6 @@ impl<F: Files> Manager<F> {
 
     /// Begins to start a unit whose job may run.
     fn start(&mut self, unit: UnitId) -> Result<(), JobResult> {
-        if self.starts_inhibited {
-            return Err(JobResult::Dependency);
-        }
         match self.active(unit) {
             Active::Active | Active::Reloading => return Err(JobResult::Done),
             _ if self.units[unit].checking => return Ok(()),

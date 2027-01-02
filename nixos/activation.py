@@ -125,7 +125,6 @@ def wrappers(w):
 
 # Build each family separately. If one cannot be compiled, discard its
 # partial output before closing over shell dependencies.
-strict = spec["strict"]
 snippets = spec["snippets"]
 reasons = {s["name"]: s["reason"] for s in snippets if s["reason"]}
 report = []
@@ -219,13 +218,12 @@ plan = dict(version=1, persistent=persistent, volatile=volatile, mounts=mounts,
             systemLinks=["/run/current-system", "/run/booted-system"], residual=[], steps=[])
 if spec["stageReasons"]:
     names = [s["name"] for s in snippets]
-    for name in names + ["mounts", "store", "wrappers", "tmpfiles", "sysctl", "firewall"]:
+    for name in names + ["mounts", "store", "wrappers", "tmpfiles", "sysctl"]:
         record(name, "stage2", " ".join(spec["stageReasons"]))
     script(0, names, True)
     finish(dict(plan, stage2=True))
     sys.exit()
 
-plan["firewall"] = spec["firewall"]
 early = {m["mountPoint"] for m in mounts} | {"/", "/nix/store"}
 if spec["wrappers"]:
     early.add(str(Path(spec["wrappers"]["wrapperDir"]).parent))
@@ -238,9 +236,6 @@ for user in spec["homes"]:
             try:
                 check_mount(path, late)
             except ValueError as error:
-                if strict:
-                    raise ValueError(f'Home Manager for {user["name"]}: {error}. Add the user to '
-                                     'boot.epitaph.compiled.homeManagerServices.') from error
                 spec["servicesReport"][user["name"]] = str(error)
 
 
@@ -250,8 +245,6 @@ def attempt(name, compile_step):
     try:
         return compile_step()
     except (ValueError, KeyError, OSError, OverflowError, subprocess.CalledProcessError) as error:
-        if strict:
-            raise
         reasons[name] = str(error)
         return None
 
@@ -330,8 +323,6 @@ if not missing_users and "users" not in reasons:
 agenix = spec["agenix"] and attempt("agenixChown", age_files)
 
 ordered, reasons = groups(snippets, reasons)
-if strict and "users" in reasons:
-    raise ValueError(f"unsupported activation: {reasons}")
 for entries in (persistent, volatile):
     entries[:] = [e for e in entries if e.get("step") not in reasons]
 if missing_users or "users" in reasons:
@@ -365,8 +356,6 @@ def record_script(name, label, reason, problem):
 
 def boot_step(name, path, reason):
     step, problem = scripted(name, re.sub("[^a-zA-Z]+", "-", name), path, Path(path).read_text, path)
-    if strict and problem:
-        raise ValueError(f"{name} requires Bash: {problem}")
     record_script(name, name, reason, problem)
     return step
 
@@ -386,9 +375,6 @@ for group in ordered:
             plan["systemLinks"].remove("/run/current-system")
         step, problem = scripted(label, index, filename, lambda: source(group, last), f"{SYSTEM}/{filename}")
         index += 1
-        if strict and problem:
-            raise ValueError(f"unsupported activation snippets {label}: {problem}. To run a snippet after boot, "
-                             "add it to boot.epitaph.compiled.afterBoot.")
         plan["steps"].append(step)
         for member in group:
             record_script(member, label, reasons[member], problem)
@@ -415,26 +401,12 @@ if spec["wrappers"]:
 
 root = Path(spec["etc"]).parent
 plan["tmpfiles"] = attempt("tmpfiles", lambda: compile_rules(
-    root, Path(spec["vendorTmpfiles"]), spec["runtimeTmpfiles"], spec["architecture"], uids, gids, late,
-    strict=strict))
-if plan["tmpfiles"] and spec["runtimeTmpfiles"] and not strict:
-    names = " ".join(spec["runtimeTmpfiles"])
-    volatile.append(dict(op="text", path="/run/epitaph-tmpfiles.env",
-                         data=f'EPITAPH_TMPFILES="{names}"\n', **metadata(0o644)))
+    root, Path(spec["vendorTmpfiles"]), spec["architecture"], uids, gids, late))
 plan["sysctl"] = attempt("sysctl", lambda: compile_sysctl(
-    root, Path(spec["vendorSysctl"]), spec["runtimeSysctl"], spec["sysctl"], persistent))
-if spec["runtimeSysctl"]:
-    reasons["sysctl"] = "runtime files requested"
-for name in ("mounts", "store", "wrappers", "tmpfiles", "sysctl", "firewall"):
-    if name == "firewall":
-        if plan["firewall"] == "iptables":
-            record(name, "service", "stock nft-backed iptables firewall.service after temporary protection")
-        else:
-            record(name, "native", "nftables ruleset loaded before dispatch")
-    elif name == "wrappers" and not spec["wrappers"]:
+    root, Path(spec["vendorSysctl"]), spec["sysctl"], persistent))
+for name in ("mounts", "store", "wrappers", "tmpfiles", "sysctl"):
+    if name == "wrappers" and not spec["wrappers"]:
         record(name, "disabled", "no privileged wrappers")
-    elif name == "tmpfiles" and plan["tmpfiles"] and spec["runtimeTmpfiles"]:
-        record(name, "native + service", "runtime files requested")
     elif name in reasons:
         record(name, "service", reasons[name])
     else:

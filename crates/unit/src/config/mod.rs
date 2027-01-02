@@ -447,7 +447,6 @@ pub struct Unit {
     pub written: u64,
     pub deps: Deps,
     pub default_dependencies: bool,
-    pub systemd_barriers: bool,
     pub requires_mounts_for: Vec<String>,
     pub wants_mounts_for: Vec<String>,
     pub conditions: Vec<Condition>,
@@ -552,7 +551,6 @@ impl Unit {
             drop_ins: Vec::new(),
             written: 0,
             deps: Deps::new(),
-            systemd_barriers: false,
             // These two hold services to the very end.
             default_dependencies: !matches!(name.as_str(), "-.slice" | "system.slice"),
             requires_mounts_for: Vec::new(),
@@ -775,13 +773,6 @@ impl Unit {
             let key = assignment.key.as_str();
             let section = assignment.section.as_str();
             let outcome = match section {
-                "Unit" if key == "X-Epitaph-DefaultBarriers" => match assignment.value.as_str() {
-                    "systemd" | "" => {
-                        self.systemd_barriers = !assignment.value.is_empty();
-                        Ok(Outcome::Applied)
-                    }
-                    _ => Err("expected systemd".into()),
-                },
                 // Leave other programs' extensions alone.
                 _ if section.starts_with("X-") || key.starts_with("X-") => continue,
                 "Unit" => self.set(key, &assignment.value, scope),

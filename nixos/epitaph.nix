@@ -51,13 +51,7 @@ let
     '';
 in
 {
-  imports = [ ./register.nix ./activation.nix ./prefetch.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ./network.nix ./next-kernel.nix ];
-
-  options.boot.epitaph.barriers = lib.mkOption {
-    type = lib.types.enum [ "systemd" "narrow" ];
-    default = "systemd";
-    description = "Which early boot units services, sockets, timers and paths wait for by default.";
-  };
+  imports = [ ./register.nix ./activation.nix ./unit-scripts.nix ./next-kernel.nix ];
 
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;
@@ -95,7 +89,6 @@ in
     # the choice to include it belongs to the NixOS generation.
     system.systemBuilderCommands = lib.mkMerge [
       (''
-        echo 'barriers=${config.boot.epitaph.barriers}' > "$out/epitaph-manager"
         ln -s ${units} "$out/epitaph-units"
       '' + lib.optionalString translator.enable ''
         touch "$out/epitaph-translator"

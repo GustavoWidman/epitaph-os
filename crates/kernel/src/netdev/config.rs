@@ -50,6 +50,7 @@ use net::{
 };
 
 use super::{
+    above::{self, Following},
     flags, neighbor,
     tunnel::{Flavor, Tunnel},
     wireguard::{self, Wireguard},
@@ -63,7 +64,8 @@ use crate::{
         self,
         timer::{self, Expiry, TimerKey},
     },
-    sync::{check_unlocked, IrqSpinLock, Published, Publisher},
+    sync::{check_unlocked, IrqSpinLock, Mutex, Published, Publisher},
+    time,
 };
 
 /// The `IFA_F_*` flags of an address.
@@ -98,6 +100,15 @@ pub const V6_ROUTER_METRIC: u32 = 1024;
 pub use net::conf::MAX_ADVERTISED_ADDRESSES;
 /// Limit the routes a station can install with advertisements.
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
+
+/// The number between `front` and `back` in `name`, as `%d` writes it.
+fn number_in(name: &[u8], front: &[u8], back: &[u8]) -> Option<usize> {
+    let digits = name.strip_prefix(front)?.strip_suffix(back)?;
+    let is_plain = digits.iter().all(u8::is_ascii_digit);
+    let is_plain = is_plain && (digits == b"0" || !digits.starts_with(b"0"));
+    let number = core::str::from_utf8(digits).ok()?;
+    number.parse().ok().filter(|_| is_plain)
+}
 
 /// Whether nobody may give an interface this name, for what is in it.
 fn is_odd(name: &[u8]) -> bool {
@@ -520,6 +531,9 @@ impl Step {
 const LOOKS: usize = 4096;
 const TAKES: usize = 256;
 
+/// How many addresses of an interface go in one change.
+const ADDRESSES: usize = 1024;
+
 /// The changes that are not told yet, with the request that made them: those
 /// from the first sweep on that is not over, and all that came after.
 type Rest = VecDeque<(LinkedList<Step>, Option<Origin>)>;
@@ -679,28 +693,22 @@ impl Config {
         if back.contains(&b'%') {
             return Err(Errno::EINVAL);
         }
-        let numbered = |number: usize| {
-            let number = alloc::format!("{number}");
-            Name::new(&[front, number.as_bytes(), back].concat())
-        };
-        let mut to_come: Vec<_> = not.iter().map(|&(_, name)| name).collect();
-        to_come.sort_unstable();
-        let free = (0..=self.links.len() + not.len())
-            .map(numbered)
-            .find(|name| {
-                let taken = |name: &Name| {
-                    let is_to_come = to_come.binary_search(name).is_ok();
-                    is_to_come || self.link_named(name.as_bytes()).is_some()
-                };
-                !name.as_ref().is_some_and(taken)
-            });
-        free.flatten().ok_or(Errno::EINVAL)
+        // There may be very many links, so this looks at each name once.
+        let names = self.links.iter().map(|link| &link.interface.name);
+        let names = names.chain(not.iter().map(|(_, name)| name));
+        let mut taken = alloc::vec![false; self.links.len() + not.len() + 1];
+        for number in names.filter_map(|name| number_in(name.as_bytes(), front, back)) {
+            if let Some(taken) = taken.get_mut(number) {
+                *taken = true;
+            }
+        }
+        let free = taken.iter().position(|taken| !taken);
+        let number = alloc::format!("{}", free.expect("fewer names than numbers"));
+        Name::new(&[front, number.as_bytes(), back].concat()).ok_or(Errno::EINVAL)
     }
 
     pub fn addresses_of(&self, index: u32) -> impl DoubleEndedIterator<Item = &Address> {
-        self.addresses
-            .iter()
-            .filter(move |address| address.ifindex == index)
+        self.addresses.equal(|address| address.ifindex.cmp(&index))
     }
 
     /// The address `addr` of interface `index`.
@@ -1672,30 +1680,41 @@ impl Draft {
         self.insert_address(address);
     }
 
-    /// Only permanent, non-local addresses can survive administrative down.
-    fn drop_v6_addresses(&mut self, index: u32, retain_permanent: bool) {
-        let is_of = |address: &Address| address.ifindex == index && address.addr.is_ipv6();
-        let mut removed = Pieces::new();
-        self.config.addresses.retain(|address| {
+    /// Only permanent, non-local addresses can survive administrative down. The
+    /// caller [forgets](Self::forget_sources) what this adds to `removed`.
+    fn drop_v6_addresses(
+        &mut self,
+        index: u32,
+        retain_permanent: bool,
+        removed: &mut Pieces<Address>,
+    ) {
+        let addresses = &mut self.config.addresses;
+        let first = addresses.partition_point(|address| address.ifindex < index);
+        addresses.edit(first, |address| {
+            if address.ifindex != index {
+                return Edit::Stop;
+            }
+            if address.addr.is_ipv4() {
+                return Edit::Keep;
+            }
             let survives = retain_permanent
                 && address.flags & address_flags::PERMANENT != 0
                 && !matches!(address.scope, scope::LINK | scope::HOST);
-            let keep = !is_of(address) || survives;
-            if !keep {
+            if !survives {
+                self.steps
+                    .push_back(Step::Tell(Box::new(Change::DelAddress(*address))));
                 removed.push(*address);
+                return Edit::Remove;
             }
-            keep
-        });
-        for address in self.config.addresses.iter_mut().filter(|a| is_of(a)) {
-            address.dad = None;
+            let mut address = Address {
+                dad: None,
+                ..*address
+            };
             if address.flags & address_flags::NODAD == 0 {
                 address.flags |= address_flags::TENTATIVE;
             }
-        }
-        for address in removed.iter() {
-            self.tell(Change::DelAddress(*address));
-        }
-        self.forget_sources(&removed);
+            Edit::Replace(address)
+        });
     }
 
     /// Writes a setting of `net.ipv4.conf`.
@@ -1710,9 +1729,10 @@ impl Draft {
         Ok(())
     }
 
-    /// Writes a setting of `net.ipv6.conf`. An interface loses its IPv6
-    /// addresses and routes with `disable_ipv6`, and gets those every
-    /// interface has back without; a router forgets the routers it heard.
+    /// Writes a setting of `net.ipv6.conf`, but not [for each
+    /// interface](Net::configure_v6). An interface loses its IPv6 addresses and
+    /// routes with `disable_ipv6`, and gets those every interface has back
+    /// without; a router forgets the routers it heard.
     pub fn configure_v6(&mut self, whose: Whose, setting: V6, value: i32) -> Result<(), Errno> {
         if setting == V6::HopLimit && !(1..=255).contains(&value) {
             return Err(Errno::EINVAL);
@@ -1730,9 +1750,6 @@ impl Draft {
         if setting == V6::AddrGenMode && !(0..=3).contains(&value) {
             return Err(Errno::EINVAL);
         }
-        if let Whose::Interface(index) = whose {
-            self.link_mut(index)?;
-        }
         if setting == V6::AddrGenMode
             && value == 2
             && matches!(whose, Whose::Interface(_))
@@ -1741,14 +1758,43 @@ impl Draft {
         {
             return Err(Errno::EINVAL);
         }
-        let before = self.config.links.clone();
-        let links = self.config.links.iter_mut();
-        let links = links.map(|link| (link.interface.index, &mut link.conf6));
-        self.config.conf6.write(whose, setting, value, links);
-        self.dirty = true;
-        for old in before.iter() {
-            let index = old.index();
+        if let Whose::Interface(index) = whose {
             let link = self.link_mut(index)?.clone();
+            return self.configure_links_v6(&[link], setting, value);
+        }
+        self.config.conf6.write(whose, setting, value);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Writes what all interfaces have of `setting` for the next few of them, from
+    /// index `from` on. Returns where to go on, if there are more.
+    fn configure_some_v6(&mut self, from: u32, setting: V6) -> Result<Option<u32>, Errno> {
+        const AT_ONCE: usize = 64;
+        let links = &self.config.links;
+        let first = links.partition_point(|link| link.index() < from);
+        let some: Vec<Link> = links.from(first).take(AT_ONCE).cloned().collect();
+        self.configure_links_v6(&some, setting, self.config.conf6.all.get(setting))?;
+        let last = some.get(AT_ONCE - 1);
+        Ok(last.map(|link| link.index() + 1))
+    }
+
+    /// Writes a setting of the interfaces that are `before` it. The routes that go
+    /// with those that lose IPv6, or hear no routers any more, go together.
+    fn configure_links_v6(
+        &mut self,
+        before: &[Link],
+        setting: V6,
+        value: i32,
+    ) -> Result<(), Errno> {
+        self.dirty = true;
+        let (mut disabled, mut deaf) = (BTreeSet::new(), BTreeSet::new());
+        let mut removed = Pieces::new();
+        for old in before {
+            let index = old.index();
+            let link = self.link_mut(index)?;
+            link.conf6.write(setting, value);
+            let link = link.clone();
             if old.conf6.get(V6::AddrGenMode) != link.conf6.get(V6::AddrGenMode)
                 && link.is_up()
                 && !link.conf6.disabled()
@@ -1759,11 +1805,8 @@ impl Draft {
             }
             match (old.conf6.disabled(), link.conf6.disabled()) {
                 (false, true) => {
-                    self.drop_v6_addresses(index, false);
-                    self.sweep_routes(true, move |route| {
-                        let own = route.dst.addr().is_ipv6() && route.nexthop() == 0;
-                        own && route.passes(index)
-                    });
+                    self.drop_v6_addresses(index, false, &mut removed);
+                    disabled.insert(index);
                 }
                 (true, false) if link.is_up() => {
                     self.start_v6(&link);
@@ -1779,28 +1822,33 @@ impl Draft {
                     .addresses_of(index)
                     .filter_map(|a| anycast_route(router, a))
                     .collect();
-                if join {
-                    for route in routes.iter() {
-                        self.add_kernel_route(route.clone());
-                    }
-                } else {
-                    for route in routes.iter() {
-                        self.drop_routes(route.table, route.dst, |held| held == route);
+                for route in routes.iter() {
+                    match join {
+                        true => self.add_kernel_route(route.clone()),
+                        false => self.drop_routes(route.table, route.dst, |held| held == route),
                     }
                 }
                 self.effects
                     .push_back(Effect::ReceiveMode(link.interface.clone()));
             }
             if old.conf6.hears_routers() && !link.conf6.hears_routers() {
-                let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
-                let mut first = Some(0);
-                while let Some(id) = first.and_then(|id| self.config.routes.ids(id).next()) {
-                    self.drop_routes(id, any, |route| {
-                        route.protocol == protocol::RA && route.oif == index
-                    });
-                    first = id.checked_add(1);
-                }
+                deaf.insert(index);
             }
+        }
+        self.forget_sources(&removed);
+        if !disabled.is_empty() {
+            self.sweep_routes(true, move |route| {
+                let own = route.dst.addr().is_ipv6() && route.nexthop() == 0;
+                own && route.hops().any(|hop| disabled.contains(&hop.oif))
+            });
+        }
+        let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
+        let mut first = (!deaf.is_empty()).then_some(0);
+        while let Some(id) = first.and_then(|id| self.config.routes.ids(id).next()) {
+            self.drop_routes(id, any, |route| {
+                route.protocol == protocol::RA && deaf.contains(&route.oif)
+            });
+            first = id.checked_add(1);
         }
         Ok(())
     }
@@ -1971,7 +2019,9 @@ impl Draft {
             0 => link.conf6.get(V6::KeepAddrOnDown),
             all => all,
         };
-        self.drop_v6_addresses(index, keep > 0);
+        let mut removed = Pieces::new();
+        self.drop_v6_addresses(index, keep > 0, &mut removed);
+        self.forget_sources(&removed);
         self.effects.push_back(Effect::ForgetNeighbors(index));
         self.effects.push_back(Effect::DropWaiting(index));
     }
@@ -2152,9 +2202,13 @@ impl Draft {
             }
         }
         let identities = set_of(gone.iter().map(Address::identity));
-        self.config
-            .addresses
-            .retain(|a| a.ifindex != index || !identities.contains(&a.identity()));
+        let addresses = &mut self.config.addresses;
+        let first = addresses.partition_point(|a| a.ifindex < index);
+        addresses.edit(first, |a| match a.ifindex == index {
+            true if identities.contains(&a.identity()) => Edit::Remove,
+            true => Edit::Keep,
+            false => Edit::Stop,
+        });
         for other in self.config.addresses_of(index) {
             for kept in brought(&self.config, other) {
                 if let Some(same) = routes.get_mut(&key(&kept)) {
@@ -2680,7 +2734,11 @@ pub struct Current {
     rest: IrqSpinLock<Rest>,
     /// Whether some of the routes that go are still in the tables.
     is_sweeping: AtomicBool,
-    /// A kernel thread goes on with them.
+    /// The interfaces that others are still to follow.
+    followed: IrqSpinLock<VecDeque<Following>>,
+    /// Held by who goes on with the first of them.
+    following: Mutex<()>,
+    /// A kernel thread goes on with both.
     is_left: AtomicBool,
     armed: IrqSpinLock<Armed>,
 }
@@ -2840,7 +2898,7 @@ impl Net {
             self.advance(&mut published, draft.config, Some((draft.steps, origin)));
             (draft.effects, deadline, addresses)
         };
-        self.leave_sweeps();
+        self.leave_work();
         if let Some(deadline) = deadline {
             self.arm_expiry(deadline);
         }
@@ -2984,6 +3042,22 @@ impl Net {
         self.advance(&mut published, config, None);
     }
 
+    /// Writes a setting of `net.ipv6.conf` for a program. One that every interface
+    /// gets goes to some of them at a time, as there may be very many and each
+    /// can lose or get addresses and routes. They get what all have by then, so
+    /// that the last of several programs leaves its value everywhere.
+    pub fn configure_v6(&self, whose: Whose, setting: V6, value: i32) -> Result<(), Errno> {
+        let change = |draft: &mut Draft| draft.configure_v6(whose, setting, value);
+        self.between_sweeps(|| self.change(change))?;
+        let mut next = (whose == Whose::All && setting.is_everywhere()).then_some(0);
+        while let Some(from) = next {
+            let change = |draft: &mut Draft| draft.configure_some_v6(from, setting);
+            next = self.between_sweeps(|| self.change(change))?;
+            sched::reschedule_if_needed();
+        }
+        Ok(())
+    }
+
     /// Makes a change for a program. The routes that go are out of the tables
     /// before it, so that programs that keep changing something do not add up
     /// what is left, and after it, so that the program can hear of all that
@@ -2998,17 +3072,39 @@ impl Net {
 
     fn finish_sweeps(&self) {
         check_unlocked();
-        while self.config.is_sweeping.load(Ordering::Acquire) {
+        while self.config.is_sweeping.load(Ordering::Acquire) || self.follow_on() {
             self.sweep_on();
             sched::reschedule_if_needed();
         }
     }
 
-    /// Leaves the sweeps that are not over to a kernel thread, as the caller may
-    /// be an interrupt or hold a lock.
-    fn leave_sweeps(&self) {
+    /// Has a few more follow an interface, unless all have. The caller may
+    /// wait.
+    fn follow_on(&self) -> bool {
+        let _following = self.config.following.lock();
+        let first = self.config.followed.lock().pop_front();
+        let Some(mut first) = first else {
+            return false;
+        };
+        if !first.go_on(time::now() + above::LONGEST) {
+            self.config.followed.lock().push_front(first);
+        }
+        true
+    }
+
+    /// Leaves it to who finishes the change, or to a kernel thread, to have
+    /// more follow an interface of this namespace.
+    pub(super) fn follow_later(&self, following: Following) {
+        self.config.followed.lock().push_back(following);
+        self.leave_work();
+    }
+
+    /// Leaves what is not over to a kernel thread, as the caller may be an
+    /// interrupt or hold a lock.
+    fn leave_work(&self) {
         let current = &self.config;
-        if current.is_sweeping.load(Ordering::Acquire)
+        let is_followed = || !current.followed.lock().is_empty();
+        if (current.is_sweeping.load(Ordering::Acquire) || is_followed())
             && !current.is_left.swap(true, Ordering::AcqRel)
         {
             work::orphan(Arc::new(Sweeping {
@@ -3038,6 +3134,42 @@ impl Net {
                     draft.carrier_changed(index)
                 });
             }
+        }
+    }
+
+    /// Takes most of those addresses of link `index` that `which` picks, if
+    /// there are many, and lets others run in between. The caller, who holds no
+    /// lock, takes the rest in one change with what they go with.
+    pub(super) fn thin_addresses(
+        &self,
+        index: u32,
+        origin: Option<Origin>,
+        which: impl Fn(&Address) -> bool,
+    ) {
+        let many = |config: &Config| {
+            let mut picked = config.addresses_of(index).filter(|a| which(a));
+            picked.nth(ADDRESSES).is_some()
+        };
+        while many(&self.config()) {
+            let _ = self.change_from(origin, |draft| {
+                let picked = draft.config.addresses_of(index).filter(|a| which(a));
+                let some = picked.take(ADDRESSES).copied().collect();
+                draft.withdraw(index, &some);
+                Ok::<_, Errno>(())
+            });
+            self.finish_sweeps();
+            sched::reschedule_if_needed();
+        }
+    }
+
+    /// Takes most of the addresses that go with `primary`, as
+    /// [`Net::thin_addresses`] does.
+    pub(super) fn thin_secondaries(&self, primary: &Address, origin: Option<Origin>) {
+        if primary.addr.is_ipv4() && !primary.is_secondary() {
+            let subnet = primary.identity().1;
+            self.thin_addresses(primary.ifindex, origin, |address| {
+                address.is_secondary() && address.identity().1 == subnet
+            });
         }
     }
 
@@ -3123,8 +3255,9 @@ struct Sweeping {
 impl Work for Sweeping {
     fn run(self: Arc<Self>, _: By) {
         self.net.sweep_on();
+        self.net.follow_on();
         self.net.config.is_left.store(false, Ordering::Release);
-        self.net.leave_sweeps();
+        self.net.leave_work();
     }
 
     fn place(&self) -> Pin<&work::Place> {

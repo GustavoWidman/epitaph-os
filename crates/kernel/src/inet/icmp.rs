@@ -8,6 +8,7 @@
 pub mod record;
 
 use alloc::{
+    collections::BTreeMap,
     format,
     sync::{Arc, Weak},
     vec::Vec,
@@ -15,6 +16,8 @@ use alloc::{
 use core::{
     ffi::CStr,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::RangeInclusive,
+    ptr,
     sync::atomic::{AtomicI32, AtomicU16, AtomicUsize, Ordering},
 };
 
@@ -40,6 +43,7 @@ use super::{
     diag::Shown,
     errors::{self, Ear, Errors, Report, Sent, Verdict},
     filter::Filter,
+    ports::{Held, Hold, Holder, Range, Taker},
     settings,
     stats::Stat,
     udp::{copy_out, Inbox, Message, Received, RecvFlags},
@@ -48,7 +52,6 @@ use super::{
 use crate::{
     cgroup::PacketFilters,
     fs::nameless::socket_inode,
-    mm::asked,
     namespace::{Net, NetNs},
     netdev::{config::scope_of, ioctl, send_buffer::SendBuffer, socket::WRITABLE},
     poll::Head,
@@ -179,9 +182,9 @@ fn returned(net: &Net, quoted: &Quoted, verdict: Verdict, report: &Report, out: 
         }
         _ => super::outer::returned(net, quoted, report),
     }
-    for socket in net.inet.raw.of(family, quoted.protocol) {
+    net.inet.raw.each(family, quoted.protocol, |socket| {
         socket.returned(quoted, verdict, report);
-    }
+    });
 }
 
 /// The ping socket that sent the echo request of `quoted`.
@@ -191,7 +194,7 @@ fn pinged(net: &Net, quoted: &Quoted) -> Option<Arc<RawSocket>> {
         return None;
     }
     let ident = u16::from_be_bytes([quoted.upper[4], quoted.upper[5]]);
-    net.inet.raw.ping(family, ident, quoted.src, None)
+    ping(net, ident, quoted.src, None)
 }
 
 /// The path of the datagram of `quoted`, one of this machine's that starts
@@ -223,7 +226,7 @@ pub fn too_big(quoted: &Quoted, quote: &[u8], mtu: usize, index: u32, out: &mut 
                 || super::outer::sent(net, quoted, quote, index)
         }
         protocol => {
-            !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty()
+            net.inet.raw.has(family_of(quoted.dst), protocol)
                 || pinged(net, quoted).is_some()
                 || super::outer::sent(net, quoted, quote, index)
         }
@@ -405,36 +408,46 @@ fn redirected(net: &Net, from: IpAddr, index: u32, dst: IpAddr, gateway: Ipv4Add
     }
 }
 
-/// Every raw socket of a network namespace, which are few, and how many
-/// there are, so that a datagram looks only when one is open.
+/// The raw sockets of a network namespace, and how many there are, so that a
+/// datagram looks only when one is open.
 #[derive(Default)]
 pub struct RawSockets {
-    all: IrqSpinLock<Vec<Weak<RawSocket>>>,
+    all: IrqSpinLock<BTreeMap<Key, Weak<RawSocket>>>,
     open: AtomicUsize,
     /// Those that see the datagrams of TCP or UDP too.
     taps: AtomicUsize,
-    /// Where the search for a free ident starts.
-    hint: AtomicU16,
+}
+
+/// Whether a raw socket is one of IPv6, its protocol, and its address in
+/// memory: those that see the same datagrams are together.
+type Key = (bool, u8, usize);
+
+/// All keys of sockets for `protocol`.
+fn keys_of(family: Family, protocol: u8) -> RangeInclusive<Key> {
+    let v6 = family == Family::V6;
+    (v6, protocol, 0)..=(v6, protocol, usize::MAX)
 }
 
 impl RawSockets {
-    fn add(&self, socket: &Arc<RawSocket>) -> Result<(), Errno> {
+    fn add(&self, socket: &Arc<RawSocket>) {
         let mut all = self.all.lock();
-        all.retain(|socket| socket.strong_count() > 0);
-        asked::grow(&mut all, 1)?;
-        all.push(Arc::downgrade(socket));
+        all.insert(socket.key(), Arc::downgrade(socket));
         self.open.store(all.len(), Ordering::Relaxed);
         self.taps
             .fetch_add(socket.is_tap().into(), Ordering::Relaxed);
-        Ok(())
     }
 
     fn remove(&self, socket: &RawSocket) {
-        let mut all = self.all.lock();
-        all.retain(|held| held.strong_count() > 0 && !core::ptr::eq(held.as_ptr(), socket));
-        self.open.store(all.len(), Ordering::Relaxed);
-        self.taps
-            .fetch_sub(socket.is_tap().into(), Ordering::Relaxed);
+        let gone = {
+            let mut all = self.all.lock();
+            let gone = all.remove(&socket.key());
+            self.open.store(all.len(), Ordering::Relaxed);
+            gone
+        };
+        if gone.is_some() {
+            self.taps
+                .fetch_sub(socket.is_tap().into(), Ordering::Relaxed);
+        }
     }
 
     /// Whether a socket sees the datagrams of TCP or UDP.
@@ -442,81 +455,63 @@ impl RawSockets {
         self.taps.load(Ordering::Relaxed) > 0
     }
 
-    fn of(&self, family: Family, protocol: u8) -> Vec<Arc<RawSocket>> {
-        if self.open.load(Ordering::Relaxed) == 0 {
-            return Vec::new();
+    /// Whether there is a socket for `protocol`.
+    fn has(&self, family: Family, protocol: u8) -> bool {
+        self.open.load(Ordering::Relaxed) != 0 && {
+            let all = self.all.lock();
+            let mut some = all.range(keys_of(family, protocol));
+            some.next().is_some()
         }
-        self.all
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|socket| socket.family == family && socket.protocol == protocol)
-            .filter(|socket| !socket.ping)
-            .collect()
+    }
+
+    /// Has `visit` see each socket for `protocol`, some at a time, so that the
+    /// lock is never held for long.
+    fn each(&self, family: Family, protocol: u8, mut visit: impl FnMut(&RawSocket)) {
+        const AT_ONCE: usize = 16;
+        if self.open.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let (mut from, last) = keys_of(family, protocol).into_inner();
+        loop {
+            let some: Vec<(Key, Weak<RawSocket>)> = {
+                let all = self.all.lock();
+                let some = all.range(from..=last).take(AT_ONCE);
+                some.map(|(key, socket)| (*key, socket.clone())).collect()
+            };
+            for (_, socket) in &some {
+                if let Some(socket) = socket.upgrade() {
+                    visit(&socket);
+                }
+            }
+            match some.last() {
+                Some(((v6, protocol, at), _)) if some.len() == AT_ONCE => {
+                    from = (*v6, *protocol, at + 1);
+                }
+                _ => return,
+            }
+        }
     }
 
     /// The sockets from place `from` on, at most `most`.
     pub fn sockets_from(&self, from: usize, most: usize) -> Vec<Option<Arc<RawSocket>>> {
         let all = self.all.lock();
-        let some = all.iter().skip(from).take(most);
+        let some = all.values().skip(from).take(most);
         some.map(Weak::upgrade).collect()
     }
+}
 
-    /// The ping socket whose requests carry `ident`, for a message to `dst`
-    /// that came by interface `index`.
-    fn ping(
-        &self,
-        family: Family,
-        ident: u16,
-        dst: IpAddr,
-        index: Option<u32>,
-    ) -> Option<Arc<RawSocket>> {
-        if self.open.load(Ordering::Relaxed) == 0 || ident == 0 {
-            return None;
+/// The ping socket of `net` whose requests carry `ident`, for a message to `dst`
+/// that came by interface `index`.
+fn ping(net: &Net, ident: u16, dst: IpAddr, index: Option<u32>) -> Option<Arc<RawSocket>> {
+    let takes = |socket: &RawSocket| {
+        socket.family == family_of(dst) && {
+            let state = socket.state.lock();
+            let device = state.options.device;
+            state.local.is_none_or(|local| local == dst)
+                && index.is_none_or(|index| device == 0 || device == index)
         }
-        let takes = |socket: &Arc<RawSocket>| {
-            let same = socket.ping && socket.family == family && socket.ident() == ident;
-            same && {
-                let state = socket.state.lock();
-                let device = state.options.device;
-                state.local.is_none_or(|local| local == dst)
-                    && index.is_none_or(|index| device == 0 || device == index)
-            }
-        };
-        let all = self.all.lock();
-        // The last one made, of those that share an ident.
-        all.iter().rev().filter_map(Weak::upgrade).find(takes)
-    }
-
-    /// Gives `socket` the ident `wanted`, or a free one for zero. Two sockets
-    /// share one only if both have `SO_REUSEADDR`, which they start with.
-    fn name(&self, socket: &RawSocket, wanted: u16, shares: bool) -> Result<(), Errno> {
-        let all = self.all.lock();
-        let held: Vec<Arc<RawSocket>> = all
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|held| held.ping && !core::ptr::eq(&**held, socket))
-            .collect();
-        let taken = |ident: u16| {
-            let by = |held: &&Arc<RawSocket>| held.ident() == ident;
-            held.iter()
-                .filter(by)
-                .any(|held| !(shares && held.options().reuseaddr))
-        };
-        let ident = match wanted {
-            0 => {
-                let start = self.hint.fetch_add(1, Ordering::Relaxed);
-                (0..=u16::MAX)
-                    .map(|step| start.wrapping_add(step))
-                    .find(|&ident| ident != 0 && !held.iter().any(|held| held.ident() == ident))
-            }
-            wanted => Some(wanted).filter(|&ident| !taken(ident)),
-        };
-        socket
-            .ident
-            .store(ident.ok_or(Errno::EADDRINUSE)?, Ordering::Relaxed);
-        Ok(())
-    }
+    };
+    net.inet.ping.last_on(ident, takes)
 }
 
 /// `IPPROTO_RAW`: a socket that sends whole IPv4 datagrams and receives
@@ -561,8 +556,7 @@ fn family_of(address: IpAddr) -> Family {
 /// that protocol in `net`; reports whether it was for one.
 pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32, came_by: u32) -> bool {
     let family = family_of(datagram.dst);
-    let sockets = net.inet.raw.of(family, protocol);
-    if sockets.is_empty() {
+    if !net.inet.raw.has(family, protocol) {
         return false;
     }
     let mut wanted = false;
@@ -575,9 +569,9 @@ pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32, cam
     }
     let data = raw_data(datagram, family);
     let reached = net.interface_reached(datagram.dst, index);
-    for socket in &sockets {
+    net.inet.raw.each(family, protocol, |socket| {
         wanted |= socket.deliver(datagram, None, &data, came_by, reached);
-    }
+    });
     wanted
 }
 
@@ -598,22 +592,17 @@ fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32, came
     let reached = net.interface_reached(datagram.dst, index);
     if header.kind == echo_reply(family) {
         let ident = u16::from_be_bytes([header.rest[0], header.rest[1]]);
-        if let Some(socket) = net
-            .inet
-            .raw
-            .ping(family, ident, datagram.dst, Some(reached))
-        {
+        if let Some(socket) = ping(net, ident, datagram.dst, Some(reached)) {
             socket.deliver(datagram, None, &datagram.upper_payload(), came_by, reached);
         }
     }
-    let sockets = net.inet.raw.of(family, datagram.protocol);
-    if sockets.is_empty() {
+    if !net.inet.raw.has(family, datagram.protocol) {
         return;
     }
     let data = raw_data(datagram, family);
-    for socket in sockets {
+    net.inet.raw.each(family, datagram.protocol, |socket| {
         socket.deliver(datagram, Some(header), &data, came_by, reached);
-    }
+    });
 }
 
 struct State {
@@ -654,6 +643,7 @@ impl State {
 /// other, whose datagrams it sends and receives as they are. Or a ping
 /// socket, a datagram socket of ICMP or ICMPv6.
 pub struct RawSocket {
+    me: Weak<RawSocket>,
     pub family: Family,
     pub protocol: u8,
     pub ping: bool,
@@ -718,7 +708,8 @@ impl RawSocket {
         groups: Option<Arc<[u32]>>,
     ) -> Result<Arc<RawSocket>, Errno> {
         let head = Arc::new(Head::new());
-        let socket = Arc::new(RawSocket {
+        let socket = Arc::new_cyclic(|me| RawSocket {
+            me: me.clone(),
             family,
             protocol,
             ping,
@@ -747,8 +738,16 @@ impl RawSocket {
             buffer: SendBuffer::new(&head),
             head,
         });
-        socket.net.inet.raw.add(&socket)?;
+        // A ping socket is found by its ident, once it has one.
+        if !ping {
+            socket.net.inet.raw.add(&socket);
+        }
         Ok(socket)
+    }
+
+    fn key(&self) -> Key {
+        let v6 = self.family == Family::V6;
+        (v6, self.protocol, ptr::from_ref(self).addr())
     }
 
     fn flow(&self, options: &Common, local: Option<IpAddr>, dst: IpAddr) -> Flow {
@@ -762,10 +761,55 @@ impl RawSocket {
         self.ident.load(Ordering::Relaxed)
     }
 
+    /// How a ping socket has its ident. As on Linux two share one only if both
+    /// have `SO_REUSEADDR`, which they start with, whatever their families and
+    /// addresses are.
+    fn hold(options: &Common) -> Hold {
+        Hold {
+            addr: Family::V6.any(),
+            device: 0,
+            uid: Some(options.owner.uid),
+            v6: true,
+            v6only: false,
+            reuseaddr: options.reuseaddr,
+            reuseport: false,
+            listening: false,
+        }
+    }
+
+    /// Gives a ping socket the ident `wanted`, or for zero one that no other has.
+    /// `EINVAL` if it has one.
+    fn name(&self, wanted: u16) -> Result<(), Errno> {
+        if self.ident() != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let holder = Holder {
+            hold: Self::hold(&self.options()),
+            remote: None,
+            socket: self.me.clone(),
+        };
+        let all = &self.net.inet.ping;
+        let ident = all.bind(wanted, holder, 0, &Range::whole(), Taker::Datagram)?;
+        let taken = (self.ident).compare_exchange(0, ident, Ordering::Relaxed, Ordering::Relaxed);
+        taken.map(drop).map_err(|_| {
+            // Another thread was faster.
+            self.give_back(ident);
+            Errno::EINVAL
+        })
+    }
+
+    fn give_back(&self, ident: u16) {
+        let place = SocketAddr::new(Family::V6.any(), ident);
+        self.net.inet.ping.remove(place, self, Held::Own);
+    }
+
     /// Gives a ping socket without an ident one.
     fn autobind(&self) -> Result<(), Errno> {
         if self.ping && self.ident() == 0 {
-            self.net.inet.raw.name(self, 0, false)?;
+            return match self.name(0) {
+                Err(Errno::EINVAL) => Ok(()),
+                named => named,
+            };
         }
         Ok(())
     }
@@ -912,11 +956,7 @@ impl RawSocket {
 
     pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
         if self.ping {
-            if self.ident() != 0 {
-                return Err(Errno::EINVAL);
-            }
-            let shares = self.options().reuseaddr;
-            self.net.inet.raw.name(self, addr.port(), shares)?;
+            self.name(addr.port())?;
         }
         let mut state = self.state.lock();
         state.local = (!addr.ip().is_unspecified()).then_some(addr.ip());
@@ -1311,14 +1351,20 @@ impl RawSocket {
     }
 
     pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
-        let has_other_room = {
+        let (before, after) = {
             let options = &mut self.state.lock().options;
-            let before = options.send_buffer;
+            let before = *options;
             change(options);
-            options.send_buffer != before
+            (before, *options)
         };
-        if has_other_room {
+        if after.send_buffer != before.send_buffer {
             self.head.notify(WRITABLE);
+        }
+        if after.reuseaddr != before.reuseaddr && self.ident() != 0 {
+            let all = &self.net.inet.ping;
+            let _ = all.update(self.ident(), self, |held| {
+                held.hold.reuseaddr = after.reuseaddr;
+            });
         }
     }
 
@@ -1426,7 +1472,11 @@ impl FileOps for RawSocket {
     fn release(&self, _file: &OpenFile) {
         super::close_seen(&self.group, || self.seen());
         self.net.inet.groups.close(&self.net, self.inode.ino);
-        self.net.inet.raw.remove(self);
+        match self.ping {
+            true if self.ident() != 0 => self.give_back(self.ident()),
+            true => {}
+            false => self.net.inet.raw.remove(self),
+        }
     }
 
     fn name(&self) -> Vec<u8> {

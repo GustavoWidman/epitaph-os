@@ -24,7 +24,6 @@ mod networks;
 mod pam;
 mod paths;
 mod perform;
-mod prefetch;
 mod pressure;
 mod privileges;
 mod processes;
@@ -127,7 +126,6 @@ enum Source {
     Generators(PipeReader),
     Syslog(OwnedFd),
     Native(OwnedFd),
-    Prefetch(File),
     /// The answer of the child for a call about unit files.
     FileCall(Box<file_calls::Report>),
     Kernel(File),
@@ -251,7 +249,6 @@ struct Init {
     devices: udev::Database,
     mounts: mount_table::Table,
     manager: Units,
-    warned_settings: bool,
     host: Host,
     /// The limits that the manager began with.
     inherited_limits: InheritedLimits,
@@ -416,7 +413,10 @@ impl Init {
         #[cfg(feature = "activation-test")]
         activation_watch::arm()?;
         let mut problems = Vec::new();
-        let mut pending = activation::activate(&mut problems);
+        let mut pending = activation::activate(&mut problems).unwrap_or_else(|error| {
+            problems.push(format!("cannot activate the system: {error}"));
+            None
+        });
         if let Err(error) = setup::settle_clock() {
             let text = "cannot set the clock from a hardware clock in local time";
             problems.push(format!("{text}: {error}"));
@@ -450,12 +450,12 @@ impl Init {
         let mut tmpfiles_done = false;
         let mut homes = ::activation::home::Results::new();
         let mut sysctl = None;
-        if let Ok(Some(activation)) = &mut pending {
+        if let Some(activation) = &mut pending {
             homes = std::mem::take(&mut activation.homes);
             sysctl = activation.sysctl.take();
             if let Some(rules) = activation.tmpfiles.take() {
                 crate::tools::tmpfiles::boot(rules.items, &host, &mut problems);
-                tmpfiles_done = !rules.residual;
+                tmpfiles_done = true;
             }
         }
         if let Err(error) = setup::install_translator(&host) {
@@ -504,7 +504,6 @@ impl Init {
             devices: udev::Database::default(),
             mounts: mount_table::Table::default(),
             manager,
-            warned_settings: false,
             log,
             host,
             inherited_limits,
@@ -556,7 +555,7 @@ impl Init {
         let kernel = &init.host.kernel_release;
         let started = format!("the service manager runs on Linux {kernel}");
         init.say(None, 6, started);
-        if let Ok(Some(activation)) = &mut pending {
+        if let Some(activation) = &mut pending {
             if let Some(message) = activation.residual.take() {
                 init.say(None, 6, message);
             }
@@ -582,43 +581,21 @@ impl Init {
             init.say(None, 4, problem);
         }
 
-        init.read_settings();
         let wanted =
             default_unit(&init.command_line).unwrap_or_else(|| Name::new("default.target"));
-        if let Err(error) = pending.and_then(|pending| {
-            if let Some(pending) = pending {
-                // Load and link the boot graph while nft runs. No transaction
-                // can dispatch a unit until at least one ruleset is in force.
-                init.manager.look_up(&wanted);
-                if tmpfiles_done {
-                    // The upstream units accept partial tmpfiles failures.
-                    // Keep them active for ordering, reload and manual restart.
-                    for unit in [
-                        "systemd-tmpfiles-setup-dev-early.service",
-                        "systemd-tmpfiles-setup-dev.service",
-                        "systemd-tmpfiles-setup.service",
-                    ] {
-                        let name = Name::new(unit);
-                        if !init.manager.completed_oneshot(&name, true) {
-                            init.say(Some(&name), 3, "expected a persistent oneshot service");
-                        }
-                    }
+        if tmpfiles_done {
+            // The upstream units accept partial tmpfiles failures. Keep them
+            // active for ordering, reload and manual restart.
+            for unit in [
+                "systemd-tmpfiles-setup-dev-early.service",
+                "systemd-tmpfiles-setup-dev.service",
+                "systemd-tmpfiles-setup.service",
+            ] {
+                let name = Name::new(unit);
+                if !init.manager.completed_oneshot(&name) {
+                    init.say(Some(&name), 3, "expected a persistent oneshot service");
                 }
-                #[cfg(feature = "activation-test")]
-                let firewall = pending.firewall;
-                init.record_firewall(pending)?;
-                #[cfg(feature = "activation-test")]
-                activation_watch::before_units(firewall)?;
             }
-            Ok(())
-        }) {
-            init.say(
-                None,
-                3,
-                format!("cannot install a firewall: {error}. Unit starts are inhibited"),
-            );
-            init.manager.inhibit_starts();
-            return Ok(init);
         }
 
         // The programs that activation runs would inherit it.
@@ -768,7 +745,7 @@ impl Init {
             Source::Paths(_, paths) | Source::Udev(paths) | Source::Zone(paths) => {
                 (paths.descriptor(), libc::EPOLLIN)
             }
-            Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
+            Source::Kernel(file) => (file, libc::EPOLLIN),
             Source::FileCall(report) => (report.as_ref(), libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) | Source::Freezer { events: file, .. } => {
                 (file, libc::EPOLLPRI)
@@ -933,7 +910,6 @@ impl Init {
     fn handle(&mut self, event: Event) {
         if matches!(event, Event::DaemonReload) {
             self.homes.clear();
-            self.read_settings();
         }
         let asked = match &event {
             Event::Request { client, .. } => *client,
@@ -1118,15 +1094,6 @@ impl Init {
                         break;
                     }
                 }
-            }
-            Source::Prefetch(file) => {
-                use std::io::Read;
-                let mut message = String::new();
-                let _ = file.read_to_string(&mut message);
-                if !message.is_empty() {
-                    self.say(None, 6, message);
-                }
-                keep = false;
             }
             Source::FileCall(report) => keep = report.read(),
             Source::Kernel(file) => {
@@ -1365,17 +1332,6 @@ impl Init {
             units: vec![Name::new(unit)],
             mode,
         });
-    }
-
-    fn read_settings(&mut self) {
-        let barriers = setup::barriers().unwrap_or_else(|error| {
-            if !self.warned_settings {
-                self.say(None, 4, format!("{error}. Using systemd barriers"));
-                self.warned_settings = true;
-            }
-            unit::defaults::Barriers::Systemd
-        });
-        self.manager.set_barriers(barriers);
     }
 
     /// Takes in the children that have ended, after what they said before.

@@ -130,9 +130,7 @@ The log of the boot names each option of `/etc/fstab` that has no effect, and so
 
 ### Default boot ordering
 
-`boot.epitaph.barriers` says what units with default dependencies wait for at boot. The default is `"systemd"`, and `"narrow"` lets more of them start early. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`. A switch has PID 1 start itself again only if its program or `system.conf` is another one, as with systemd.
-
-With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, they still require `sysinit.target`, but wait only for `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening. It also does not wait for other units that are ordered before `sysinit.target`, so choose `"narrow"` only if every service that needs one of these names it in `After=`. NixOS modules rely on the full order: a container needs the store paths that `register-nix-paths.service` registers, and nftables rules can name a network card that udev has yet to rename.
+Units wait for the same early targets as with systemd. Services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`, and services also wait for `basic.target`.
 
 With `x-systemd.automount`, a file system is mounted when a program first goes into its directory, and the boot waits neither for its device nor for its server. `x-systemd.idle-timeout=` unmounts it once nobody has used it for that long; without it, or with 0, it stays. `noauto` has no effect beside it, as in systemd's generator. The program waits until the mount is there, or gets an error if it fails, and the next one tries again. `.automount` units work the same way, with `Where=`, `DirectoryMode=`, `TimeoutIdleSec=` and `ExtraOptions=`, as in NixOS's `systemd.automounts`:
 
@@ -146,17 +144,11 @@ fileSystems."/mnt/backup" = {
 
 `systemctl status mnt-backup.automount` says whether it waits for a visitor or is mounted, and `systemctl stop mnt-backup.automount` unmounts it and leaves the plain directory. `systemd-mount --automount=yes` cannot make one while the system runs.
 
-A boot that cannot mount a filesystem of `/etc/fstab` ends in emergency mode under both, as with systemd. `local-fs.target` fails and starts `emergency.target`, which takes the place of `sysinit.target`. Units that require `sysinit.target` do not start, and those that are up already stop. The option `nofail` lets the boot go on without that filesystem, and `systemd.enableEmergencyMode = false` without any that fails.
+A boot that cannot mount a filesystem of `/etc/fstab` ends in emergency mode, as with systemd. `local-fs.target` fails and starts `emergency.target`, which takes the place of `sysinit.target`. Units that require `sysinit.target` do not start, and those that are up already stop. The option `nofail` lets the boot go on without that filesystem, and `systemd.enableEmergencyMode = false` without any that fails.
 
 `OnCalendar=` goes by the clocks of the zone in `/etc/localtime`, or by those of the zone that ends the expression, as in `12:00 Europe/Berlin`. `@` and seconds since the epoch are that time alone. The rules at a change of the clocks are those of systemd: a time that they skip does not come that day, and one that they show twice comes once. When `/etc/localtime` becomes another zone, the manager works out anew when its timers are due, and so it does when somebody sets the clock. `systemctl show`, `systemctl status` and the `journalctl` of the log in memory print times on the same clocks. That `journalctl` also takes a date after `--since` on them, unless a zone ends it, as in the dates of `systemctl show`. On a machine without `/etc/localtime` it prints UTC.
 
-Explicit dependencies, mount and slice requirements, shutdown order and units with `DefaultDependencies=no` are unchanged. The normal boot still reaches `sysinit.target` and `basic.target`, and `multi-user.target` still waits for the units it orders after.
-
-A service that needs a device node can require and order itself after the corresponding `.device` unit. A node or disk link can be ready before udev runs. To wait for a particular udev rule, use a device alias supplied by that rule. A service that needs an online network should pull in and order itself after `network-online.target` under either policy. To restore the full defaults for one unit, put `X-Epitaph-DefaultBarriers=systemd` in its `[Unit]` section. For example, in NixOS use
-
-```nix
-systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
-```
+A service that needs a device node can require and order itself after the corresponding `.device` unit. A node or disk link can be ready before udev runs. To wait for a particular udev rule, use a device alias supplied by that rule. A service that needs an online network should pull in and order itself after `network-online.target`.
 
 ### The hardware clock
 
@@ -186,16 +178,6 @@ It does not know of a choice in an EFI variable, such as that of `bootctl set-on
 The kernel has to be that of the generation whose services run. After `nixos-rebuild switch` it is, and after `nixos-rebuild boot` it is not, which takes a restart. After the start `/run/booted-system` names that generation, so a tool that compares it with `/run/current-system`, such as `system.autoUpgrade` with `allowReboot`, finds that no restart is due. An installed machine can have [each switch start its kernel](installed.md#the-kernel-of-a-switch) by itself.
 
 The service manager and the tools that come with it stay those that the machine booted with until it restarts. The link `epitaph-programs` in `/nix/var/nix/gcroots` keeps them in the store, also once their generation is gone. On an [installed machine](installed.md) the command `epitaph-next-kernel` is that of the generation whose services run, so what it looks at is up to date without a restart. Only the unit that it starts, which stops units and starts the kernel, runs the program of the boot.
-
-### DHCP at boot
-
-dhcpcd waits before its first DHCP request and router solicitation, for a random time of up to two seconds, so that machines that start together do not all ask at once. `network-online.target` and every service behind it wait too. `nixos/network.nix` puts `nodelay` first in `networking.dhcpcd.extraConfig`, which makes dhcpcd ask at once, as systemd-networkd does. NixOS writes an `interface` block for each interface with a static IPv6 address before these lines, so on such a machine `nodelay` and `noarp` hold for the last of those interfaces only.
-
-NixOS keeps dhcpcd off an interface that has a static address, unless that interface sets `useDHCP = true;`. With `networking.useDHCP` still on, as in a generated hardware configuration, and no other interface, dhcpcd gets no lease and holds `network-online.target` back for 30 seconds. `nixos/network.nix` sets `networking.dhcpcd.wait` to `"background"` when an interface has a static IPv4 address, `networking.defaultGateway` and `networking.nameservers` are set and no interface asks for DHCP. The target then waits for the address and the gateway alone. Set `networking.dhcpcd.wait = "any";` if a service needs the lease of another interface.
-
-At boot dhcpcd asks the server to confirm the lease it had before. By default it then asks the network with ARP for about five seconds whether another machine has the address, even if the server has just confirmed it. `nixos/network.nix` adds `noarp`, so the address is in use as soon as the server answers. systemd-networkd leaves this check out by default too. Without it dhcpcd does not notice that another machine uses the address, and it does not fall back to a link-local address when no server answers. Set `boot.epitaph.dhcpAddressCheck = true;` to get both back.
-
-To get dhcpcd's defaults back, set `networking.dhcpcd.extraConfig = lib.mkForce "";`.
 
 ## Compiled activation
 
@@ -229,11 +211,9 @@ The manager reads the installed account files for copied `/etc` files, wrappers,
 
 On a direct boot the manager mounts the special filesystems and binds the store with `boot.nixStoreMountOpts`. It makes the links in `/run` after activation. On a fully native boot it installs persistent files when the manifest hash differs from `/.epitaph-activation`, or when NixOS has activated an `/etc` of its own since, whose links and copies it then removes. Removing that stamp requests a fresh installation. Boots with a script or a program repeat the file operations since those can change their results. `/.epitaph-etc` lists managed files so a change can remove obsolete entries and leave other files alone.
 
-When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile. Strict mode rejects one that does not.
+When resolvconf is enabled with `networking.useHostResolvConf`, the manager imports the host's `/etc/resolv.conf` after binding the store and before activation. It runs `boot.postBootCommands` after recording `/run/booted-system` and before starting services. These are separate scripts with the generation's stage 2 interpreter and search path, and run as programs where they compile.
 
 Generations with the NixOS `/etc` overlay, sysusers, userborn, or early mounts that need helpers or propagation changes use NixOS stage 2. The manifest selects that path before the manager changes any files. Stage 2 runs activation and starts the manager with the regular boot services.
-
-Set `boot.epitaph.compiled.strict = true;` to reject automatic fallbacks at build time. An additional snippet is accepted if its group compiles to a program. A changed `users` snippet is not. Strict mode also retains the requirement for immutable accounts and explicit UIDs and GIDs. Explicit service exceptions and valid deferrals remain available.
 
 For a password supplied at boot, set `users.users.<name>.hashedPasswordFile` to the absolute path of a file containing one hash. It must already be readable when the manager starts, unless it is one of the [agenix](#agenix) secrets. The manager reads it on each boot. A missing file produces a warning and leaves any configured hash in effect. Without a hash the default is a locked password. An empty hash enables passwordless login. A file containing extra fields or lines is rejected. An existing mutable password always takes precedence.
 
@@ -241,7 +221,7 @@ For additional snippets with code that can wait until after `multi-user.target`,
 
 If a command fails, the service continues with the rest of the snippet and the snippets that follow, as in NixOS activation. The service logs each failed snippet's name and exit status in the journal and exits with status 1 at the end if any snippet failed.
 
-Only defer a snippet if everything that needs its results can wait for the service. Strict mode rejects dependencies from compiled snippets to these deferrals, including those through an empty anchor.
+Only defer a snippet if everything that needs its results can wait for the service.
 
 ### agenix
 
@@ -277,7 +257,7 @@ A machine can keep a post-quantum age identity of its own and give out only its 
 }
 ```
 
-This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. In strict mode the build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
+This replaces the usual snippet that runs `age-keygen -pq` when the key is missing and writes `age-keygen -y` of it to `$key.pub`. The build cannot make the key: everything a build makes lands in the store, which every user of the machine can read. It knows the rest, so the operation is data in the manifest. The build fails with `boot.epitaph.compiled.agenix.createIdentities: <path> is not in age.identityPaths.` when a path is missing from `age.identityPaths`, since agenix would not decrypt with the key otherwise. Each entry is a set rather than a path so that the public key can live elsewhere.
 
 At boot `agenix-decrypt` opens each key before it decrypts. A key that is there is read once, kept as it is and decrypts along with the other identities; the manager itself does not look at it. When the key is missing or empty, the helper makes its directory with mode 0755 if needed and writes a new identity in the format of `age-keygen -pq`, a `# created:` line in UTC, a `# public key:` line and the secret key, to a temporary file in the same directory, created with mode 0400. It syncs that file, renames it into place and decrypts with the new key in the same run. Then it compares the public key file with the key's recipient and a newline. If the file is missing or differs, the helper writes it through a temporary file with mode 0444 and renames it into place. A key that cannot be made or read, or a public key that cannot be written, goes to the manager's log as a warning, without key material, and the other identities still decrypt. Without the helper no key is made, and the log says so once. These identities need agenix to have secrets on the machine, and they apply only to compiled boots: `switch-to-configuration` runs the regular activation script, where agenix uses the key the boot made. An identity added to the configuration by a switch is made at the next boot.
 
@@ -303,49 +283,13 @@ The ordinary `home-manager-<user>.service` stays in the system. Its boot job tak
 
 An entry that the build does not know or whose text was changed runs in Bash. Such a home is activated by its `home-manager-<user>.service`, before login, with Home Manager's own script. The build puts calls of `home-activate` in place of the entries it knows and leaves out the calls of Nix that only check the store and make garbage collector roots. The other entries stay where they are: they run in the one Bash that Home Manager uses, in the order of its dependency graph, with its functions, variables and options and with whatever an earlier entry left there. A failed entry ends the activation. Checking for collisions and linking files stay together, so if either needs Bash, both do. The hooks of `onChange` run in their place in the script. The report gives the home the tier `mixed` and names each entry in Bash with the reason, and the manager lists them in its log.
 
-The helper takes the home directory, the XDG directories and the backup settings from the build. If an unknown entry assigns one of these variables, `oldGenPath` or `hmDriverVersion`, the ordinary service activates the whole home, and so it does for a home under a later mount. A switch and a restart of the unit always run the unmodified script. Strict mode reports an entry in Bash as a build error. To keep the ordinary service and its ordering for selected users, set
+The helper takes the home directory, the XDG directories and the backup settings from the build. If an unknown entry assigns one of these variables, `oldGenPath` or `hmDriverVersion`, the ordinary service activates the whole home, and so it does for a home under a later mount. A switch and a restart of the unit always run the unmodified script. To keep the ordinary service and its ordering for selected users, set
 
 ```nix
 boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
 ```
 
 Set the option to `"all"` to use Home Manager's services for everyone. Use this for custom backup commands, the putter file activator or activation at login.
-
-### Executable prefetch
-
-Set `boot.epitaph.compiled.prefetch = true;` to prefetch executables during compiled boot. It defaults to `false` because background reads can delay the first unit start even when they make a service ready sooner.
-
-When enabled, the build writes `epitaph-prefetch` beside the activation manifest. It orders the wrapper copies, firewall program and unit commands by their expected use during boot. When the manifest supplies a sysctl plan, the planner skips the initial `systemd-sysctl.service` command. Other units can still pull in the same executable.
-
-For each ELF the planner follows the interpreter and shared libraries found through `RUNPATH` and `RPATH` and records the file-backed ranges of loadable segments. The plan is an estimate. Conditions can skip commands, and programs can load additional libraries at runtime.
-
-Before activation, PID 1 forks a helper that checks the generation path and issues up to 32 MiB of page-aligned readahead requests with at most four callers. The helper warms the wrapper copies first. It waits for activation writes to finish before reading the firewall and service executables. The manager continues without waiting for the helper. A missing or stale plan and failed hints leave normal demand loading in place. The journal's `boot prefetch` message counts files and bytes accepted for readahead. Cached pages can make actual disk traffic smaller.
-
-### System units
-
-Compiled activation uses `systemd.suppressedSystemUnits` before NixOS builds the unit directory and its dependency links. PID 1 supplies the journal and writes the machine ID itself. The generation omits the upstream journald services and sockets, journal access and catalog units, machine ID commit service and factory reset units. It keeps journal flush for the persistent writer. Programs such as `hostnamectl`, `machinectl`, `importctl` and `systemd-creds` still have their service backends.
-
-Other units depend on the machine configuration.
-
-| Units | Kept when |
-| --- | --- |
-| TPM setup and clear, TPM target, PCR extension, locking and login | `security.tpm2.enable`, `systemd.tpm2.pcrphases.enable` or an explicit `systemd.tpm2.enable = true` |
-| Console and wall password agents, password and console muting sockets | LUKS devices in the initrd, an `environment.etc` entry for `crypttab`, Plymouth or ZFS support |
-| Boot loader seed, boot blessing and bootctl socket | `boot.loader.systemd-boot.enable` or `boot.loader.efi.canTouchEfiVariables` |
-| udev coldplug, daemon and sockets | `services.udev.enable` (on by default) |
-| Static module device list | `boot.kernel.enable` |
-| Platform log archival (pstore) | A kernel, either boot loader setting above or [Epitaph on a machine's own disk](installed.md) |
-| Stale hibernation record cleanup | An initrd, a resume device or either boot loader setting above |
-| Repartitioning socket | `systemd.repart.enable` or `boot.initrd.systemd.repart.enable` |
-| Update completion stamp | A NixOS service sets `ConditionNeedsUpdate` or `AssertNeedsUpdate` in `unitConfig` |
-
-For a tool or script that requests a unit at runtime, keep it by name. For example, this also keeps `systemd-repart@.service` and the link that starts the socket.
-
-```nix
-boot.epitaph.compiled.keepUnits = [ "systemd-repart.socket" ];
-```
-
-Naming any member retains its whole group. Use the template name for an instantiated service. The build checks the installed fragments, drop-ins and dependency links for references to suppressed units and names both ends of a broken dependency. Ordering alone (`Before=` or `After=`) does not require a unit to be installed. The check cannot see runtime requests, such as a program invoking `systemd-ask-password` without a terminal. Keep `systemd-ask-password-console.path` for that case.
 
 ### Service scripts
 
@@ -411,51 +355,23 @@ PID 1 applies the settings when the first transaction reaches `systemd-sysctl.se
 
 On success the service is active (exited) with `ExecMainPID=0`. A manual restart, a generation switch that changes the files and udev’s per-interface calls use the packaged `systemd-sysctl`. If PID 1 finds a local configuration file or cannot verify the installed inputs, the boot job runs that command too.
 
-An unsupported line sends the whole configuration to the packaged command. Strict mode fails the build with its filename and line number. To defer a file, set `boot.epitaph.compiled.runtimeSysctl = [ "local.conf" ];`. The compiler still checks the other files. A deferred file can override a setting or exclude a glob match in another file, so the boot job runs the packaged command once on the whole configuration.
+An unsupported line sends the whole configuration to the packaged command.
 
 ### Boot-time tmpfiles
 
 The generation compiler reads the system's `tmpfiles.d` files in filename order. For each name the first file wins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the systemd package's `lib` directory. A link to `/dev/null` masks a lower-priority file. NixOS collects package rules and `systemd.tmpfiles.rules` under `/etc/tmpfiles.d`. Only files supplied by the generation are available at build time. Files written later under `/run` or added by hand do not change the compiled plan.
 
-PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs while the firewall loads, before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
+PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
 
-A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character. In strict mode such a rule or an activation target hidden by a later mount fails the build.
+A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character.
 
-The compiler resolves architecture, OS release and fixed directory specifiers. PID 1 resolves account names and supplies the boot and machine IDs, hostname and kernel release. If a line's user or group does not exist by then, it logs a warning and leaves out that line, as `systemd-tmpfiles` does. In strict mode an account that the configuration does not declare fails the build. A mixed build leaves the whole configuration to the packaged tool if such an account decides which of two lines makes a path, owns something below `/dev` or appears in an ACL. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Exclusions (`x` and `X`) hold for what `D` and `R` remove at boot. Ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
+The compiler resolves architecture, OS release and fixed directory specifiers. PID 1 resolves account names and supplies the boot and machine IDs, hostname and kernel release. If a line's user or group does not exist by then, it logs a warning and leaves out that line, as `systemd-tmpfiles` does. The build leaves the whole configuration to the packaged tool if such an account decides which of two lines makes a path, owns something below `/dev` or appears in an ACL. The compiled rules support directories (including subvolumes as directories), files, writes, copies, links, FIFOs, devices, removal, owner and mode changes, ACLs and inode flags. Exclusions (`x` and `X`) hold for what `D` and `R` remove at boot. Ages stay in the source files for `systemd-tmpfiles-clean`. User tmpfiles and switch-time setup still run separately.
 
-To leave selected files to the original three services, list them by basename, for example `boot.epitaph.compiled.runtimeTmpfiles = [ "provision.conf" ];`. Keep interdependent rules in the same pass. An unsupported rule outside that list sends the whole configuration to the packaged tool. In strict mode it fails the build with the filename and line. When everything is compiled, PID 1 records the services as active (exited) without starting a command.
+An unsupported rule sends the whole configuration to the packaged tool, which the original three services run. When everything is compiled, PID 1 records the services as active (exited) without starting a command.
 
 ### Firewall
 
-Compiled activation defaults to nftables. The `firewall` line in `/run/current-system/epitaph-activation-report` identifies the selected path and its reason.
-
-#### iptables
-
-Mixed activation can boot directly with the enabled NixOS firewall, the default nft-backed `pkgs.iptables` and the stock `firewall.service`. Keep `networking.firewall.extraCommands`, `extraStopCommands` and `extraPackages` as usual. Epitaph selects this path when these commands require iptables or when you set `networking.nftables.enable = false;`. Other packages, including iptables-legacy, modified firewall services and unrecognized backends use stage 2. Strict activation still requires nftables.
-
-PID 1 installs the restrictive `inet epitaph-fallback` table described below before dispatching any units. If that fails, it inhibits unit starts. The manager starts `firewall.service` through `sysinit.target` with its regular prerequisites. The service removes the temporary table only after the upstream start script succeeds. A skipped or failed start leaves the temporary policy in place. There is no completed `nftables.service` or saved nftables deletion file on this path.
-
-At boot the start script is a [service program](#service-scripts) which applies its constant rules in one batch. Commands in `extraCommands` that the build does not understand run after the batch in their place, and later rules for the same tables run one by one.
-
-The service reinstalls the temporary policy before each start and reload. A generation switch reloads a changed `firewall.service` because NixOS sets `reloadIfChanged`. This can interrupt new connections. An unsuccessful reload can remove the iptables rules, so the temporary policy stays in place on failure. After repairing the rules, run `systemctl reload firewall` for an active service or `systemctl start firewall` for a failed start.
-
-Stopping an active service runs the upstream stop script and then removes any remaining fallback table. This also applies when a switch drops the service, for example when disabling the firewall or changing to nftables. A service that failed to start at boot has no stop script to run during the switch. In that case the fallback can still block new connections after the switch. Once you have verified the replacement policy or intend to allow inbound traffic, remove the table as root with `/run/booted-system/epitaph-firewall/nft delete table inet epitaph-fallback`.
-
-The default systemd barriers preserve the usual boot ordering at the cost of less parallelism. Neither barrier mode waits for a successful firewall start. Even a listener ordered before the firewall is covered by the temporary policy. Setting `boot.epitaph.barriers = "narrow";` allows more units to run early while retaining the service's explicit ordering before `network-pre.target`.
-
-#### nftables
-
-The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
-
-To use this backend, replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands`. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
-
-A program that opens a port with a rule of iptables does not get through this firewall: the table `inet nixos-fw` drops what its own list has not, whatever another table accepts. tailscaled is one of them, so with this backend the module sets `services.tailscale.openFirewall`, unless the configuration does. Without that port other machines of the tailnet reach this one through a relay until it has sent them something itself. tailscaled also accepts all that comes from the tailnet, for which the firewall needs `networking.firewall.trustedInterfaces = [ "tailscale0" ];` or the ports in `networking.firewall.interfaces.tailscale0`.
-
-On every boot, even when the activation stamp matches, PID 1 starts `nft -f` directly after activation. While it runs, the manager prepares its filesystems, sockets and unit dependency graph. Before dispatching any unit the manager collects the exit status and logs both output streams. On success it records `nftables.service` as active (exited). Neither firewall service needs a start job. PID 1 saves the generation's deletion commands in `/run/nftables/deletions.nft` so `systemctl reload nftables` and `nixos-rebuild switch` use the normal NixOS service commands. The usual `networking.nftables.flushRuleset` setting still applies. Leave it off to preserve unrelated tables on reload.
-
-If the configured rules fail, PID 1 logs the error, marks `nftables.service` failed and loads `epitaph-firewall/fallback.nft`. The `inet epitaph-fallback` table drops forwarded traffic and new inbound connections. It accepts loopback and established or related traffic, and leaves outbound traffic unrestricted. Boot continues with local login and logging available. Repair the configuration from the console and run `systemctl start nftables` once the corrected unit is installed. NixOS removes the fallback table in the same transaction that loads the replacement rules, so an unsuccessful retry leaves protection in place.
-
-If neither ruleset can be installed, PID 1 retains its local control sockets and journal but refuses all unit starts for that boot. Even a service with no network dependencies can open a port. This also prevents login services from starting. Boot a working generation to recover.
+The firewall is the one of the configuration, and its unit sets it up at boot as with systemd: `firewall.service` with iptables, which is NixOS's default, or `nftables.service` with `networking.nftables.enable = true;`. The start script of `firewall.service` is a [service program](#service-scripts) which applies its constant rules in one batch. Commands in `networking.firewall.extraCommands` that the build does not understand run after the batch in their place, and later rules for the same tables run one by one.
 
 ## Journal files
 
@@ -606,9 +522,9 @@ The sandbox costs a start little. From the fork to the program, the best of four
 
 Run `nix develop -c cargo test -p activation --lib accounts` to compare successive account updates with the pinned NixOS Perl program in temporary directories. The `nixos::native_accounts` guest checks the installed owners and replays the generation's stock users step. The `nixos::mixed_activation` guest checks the Bash path with an added users command. The `nixos::users_fallback` guest gives the native update an invalid specification and checks that the stock snippet restores accounts.
 
-Run `bash tests/nixos/sysctl.sh` to check strict sysctl builds and the runtime exception. Set `NIXOS_SYSCTL` to a colon-separated list of compiled test profiles and run `cargo test -p activation --test sysctl -- --nocapture` to compare the resulting scratch trees with the values expected from systemd’s rules.
+Set `NIXOS_SYSCTL` to a colon-separated list of compiled test profiles and run `cargo test -p activation --test sysctl -- --nocapture` to compare the resulting scratch trees with the values expected from systemd’s rules.
 
-On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets. Run `bash tests/nixos/tmpfiles.sh` to check strict builds and runtime exceptions.
+On Linux, set `NIXOS_TMPFILES` to a colon-separated list of built system profiles and run `cargo test --manifest-path userspace/init/Cargo.toml compiled_tmpfiles -- --nocapture`. The comparison needs root to change owners and `systemd-tmpfiles` on PATH. It runs both implementations twice on separate scratch trees in `/dev/shm` and compares file types, modes, owners, contents and link targets.
 
 As under systemd on NixOS, a bare command name in an `ExecStart=` or other `Exec` line is looked up only in the systemd package's `bin/` unless the unit sets `ExecSearchPath=`. Use an absolute path for other programs. A command with the `|` prefix runs under `/bin/sh`, where systemd takes the user's shell.
 

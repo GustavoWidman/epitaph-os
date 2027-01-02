@@ -9,6 +9,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
+    cmp::Ordering,
     mem,
     ops::{Index, IndexMut},
     slice,
@@ -217,6 +218,27 @@ impl<T> Pieces<T> {
             back: slice::Iter::default(),
         };
         (before, after)
+    }
+
+    /// The items that `of` finds equal to what is looked for. It finds those
+    /// before them less, and those behind them greater.
+    pub fn equal(&self, of: impl Fn(&T) -> Ordering) -> Iter<'_, T> {
+        let (first, at) = self.seat(|item| of(item).is_lt());
+        let (last, end) = self.seat(|item| of(item).is_le());
+        let piece = |index| self.piece(index).unwrap_or_default();
+        let (front, between, back) = match first == last {
+            true => (&piece(first)[at..end], &[][..], &[][..]),
+            false => (
+                &piece(first)[at..],
+                &self.rest[first..last - 1],
+                &piece(last)[..end],
+            ),
+        };
+        Iter {
+            front: front.iter(),
+            between: between.iter(),
+            back: back.iter(),
+        }
     }
 
     /// How many items of `piece` `is_before` picks, which are the first ones.
@@ -571,6 +593,17 @@ mod tests {
         other.insert(0, wide(81));
         assert_eq!(shared(&other), 7);
         assert_eq!(other.rest.len(), 11);
+    }
+
+    #[test]
+    fn it_finds_those_that_are_equal() {
+        let list: Pieces<Wide> = (0..200).map(|n: u64| wide(n.isqrt())).collect();
+        for n in 0..16 {
+            let found = list.equal(|item| item[0].cmp(&n));
+            assert!(found.eq(list.iter().filter(|item| item[0] == n)));
+            let found = list.equal(|item| item[0].cmp(&n)).rev();
+            assert!(found.eq(list.iter().rev().filter(|item| item[0] == n)));
+        }
     }
 
     #[test]

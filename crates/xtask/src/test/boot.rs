@@ -215,7 +215,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
         }
         BootKind::Crash(crash) => return super::crash::run(boot, crash, work_dir, log),
         BootKind::Replay(crash) => return super::replay::run(boot, crash, work_dir, log),
-        BootKind::Installed => return super::installed::run(boot, work_dir, log),
+        BootKind::Installed(which) => return super::installed::run(boot, which, work_dir, log),
     };
     let _ = fs::write(log, &output);
     let elapsed = start.elapsed();
@@ -1110,6 +1110,7 @@ impl Session {
                     | Image::NixosMixedBash
                     | Image::NixosFallback
                     | Image::Server
+                    | Image::ServerEpitaph
             ) {
                 disk::test_esp(&esp)?;
                 drives.push(Drive {

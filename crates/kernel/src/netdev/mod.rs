@@ -718,7 +718,7 @@ impl Port {
     /// with it.
     pub fn set_carrier(&self, up: bool) {
         if self.change_carrier(up) {
-            above::follow(self, None);
+            above::follow(self, false);
         }
     }
 

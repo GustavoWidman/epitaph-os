@@ -1,5 +1,6 @@
-# One step of the `nixos-installed` boot: checks what the machine started, and
-# leads to the next step. crates/xtask/src/test/installed.rs has their order.
+# One step of the `nixos-installed` or `nixos-secure-boot` boot: checks what the
+# machine started, and leads to the next step.
+# crates/xtask/src/test/installed.rs has their order.
 set -eux
 exec 2>&1
 : > /run/installed-test
@@ -169,10 +170,44 @@ answered() {
     done
 }
 
+# variable NAME-GUID: what the firmware keeps, without its four bytes of attributes.
+variable() {
+    tail -c +5 "/sys/firmware/efi/efivars/$1" | tr -d '\0'
+}
+
+# has_secure_boot: whether the firmware says that it is on.
+has_secure_boot() {
+    test "$(od -An -tu1 -j4 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c)" -eq 1
+}
+
+# file_of KEY GENERATION: the file on the ESP that its entry names.
+file_of() {
+    sed -n "s,^$1 /,/boot/,p" "$(entry_of "$2")"
+}
+
+# flip FILE: changes one bit in the middle of it.
+flip() {
+    at=$(($(stat -c %s "$1") / 2))
+    byte=$(od -An -tu1 -j$at -N1 "$1")
+    printf "\\x$(printf %x $((byte ^ 1)))" | dd of="$1" bs=1 seek=$at conv=notrunc status=none
+    sync
+}
+
+# refused REASON: that the newest generation was passed over for REASON and the
+# one before started. Puts the files of the newest back.
+refused() {
+    started epitaph signed
+    has_secure_boot
+    variable SurtrReport-29643a5a-0699-403d-9462-1faa6d78862d | tee /tmp/report
+    grep "^skipped=nixos-.*$1" /tmp/report
+    rm "$(entry_of newer)"
+    cp -r $test/esp/. /boot
+}
+
 case $step in
     install)
         started linux plain
-        rm $entries/plain.conf
+        rm $entries/first.conf
         # It takes a restart.
         for action in switch test; do
             fails "$(system_of hangs)/bin/switch-to-configuration" $action > /tmp/switch 2>&1
@@ -277,6 +312,49 @@ case $step in
         fails grep preferred /boot/loader/loader.conf
         chosen=$(sed -n 's/^default //p' /boot/loader/loader.conf)
         entry_of plain | grep -x "$entries/$chosen"
+        next end
+        away poweroff
+        ;;
+    enroll)
+        started epitaph unsigned
+        fails has_secure_boot
+        rm $entries/first.conf
+        sbctl create-keys
+        to signed boot
+        sbctl enroll-keys --microsoft
+        next signed
+        ;;
+    signed)
+        started epitaph signed
+        has_secure_boot
+        confirmed signed
+        to newer boot
+        mkdir -p $test/esp
+        (cd /boot && cp --parents EFI/nixos/* loader/entries/* $test/esp)
+        fails cmp "$(file_of linux signed)" "$(file_of linux newer)"
+        fails cmp "$(file_of initrd signed)" "$(file_of initrd newer)"
+        flip "$(file_of linux newer)"
+        next other-kernel
+        ;;
+    other-kernel)
+        refused 'Secure Boot knows no signature of'
+        sed -i '/^options /s/$/ rescue/' "$(entry_of newer)"
+        next other-entry
+        ;;
+    other-entry)
+        refused 'is not one of the signed files'
+        flip "$(file_of initrd newer)"
+        next other-initramfs
+        ;;
+    other-initramfs)
+        refused 'is not one of the signed files'
+        next whole
+        ;;
+    whole)
+        # Nothing but the changes kept it from starting.
+        started epitaph newer
+        has_secure_boot
+        confirmed newer
         next end
         away poweroff
         ;;

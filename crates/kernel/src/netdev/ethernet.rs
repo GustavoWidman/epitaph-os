@@ -173,7 +173,7 @@ fn input(config: &config::Config, link: &Link, mut frame: Frame, ours: bool) {
     }
     let mut frame = match above {
         None => frame,
-        Some(above) => match above::take(&above, frame) {
+        Some(above) => match above::take(&interface.port, &above, frame) {
             None => return,
             Some(frame) => frame,
         },

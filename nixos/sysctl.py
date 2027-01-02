@@ -32,7 +32,7 @@ def parse_line(line, options):
         options[key] = dict(key=key, value=value, ignore=ignore)
 
 
-def compile_sysctl(root, vendor, runtime, program, persistent):
+def compile_sysctl(root, vendor, program, persistent):
     files = {}
     paths = set()
     for directory in [root / name for name in DIRECTORIES] + [vendor]:
@@ -42,11 +42,7 @@ def compile_sysctl(root, vendor, runtime, program, persistent):
             files.setdefault(file.name, file)
 
     options = {}
-    deferred = set(runtime)
-    for name, file in sorted(files.items()):
-        if name in runtime:
-            deferred.discard(name)
-            continue
+    for _, file in sorted(files.items()):
         if file.resolve() == Path("/dev/null"):
             continue
         number = 1
@@ -55,14 +51,7 @@ def compile_sysctl(root, vendor, runtime, program, persistent):
                 for number, line in enumerate(lines, 1):
                     parse_line(line.decode(), options)
         except (ValueError, OSError) as error:
-            raise ValueError(f"{file}:{number}: {error}. To defer this file, add "
-                             f"{name} to boot.epitaph.compiled.runtimeSysctl") from error
-    if deferred:
-        raise ValueError(f"runtimeSysctl: no such configuration file {min(deferred)!r}")
-    # A runtime file may change the meaning of any earlier glob or key.
-    # Give the real tool the entire ordered set, once, in that case.
-    if runtime:
-        return None
+            raise ValueError(f"{file}:{number}: {error}") from error
     links = {e["path"]: e["source"] for e in persistent
              if e["op"] == "link" and e["path"] in paths}
     copies = {e["path"]: e["source"] for e in persistent

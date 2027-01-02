@@ -339,32 +339,30 @@ impl Shared<Values6> {
         self.default.fresh()
     }
 
-    /// Writes a setting. Of most, only the one written changes: an
-    /// interface has the setting it was made with.
-    pub fn write<'a>(
-        &mut self,
-        whose: Whose,
-        setting: V6,
-        value: i32,
-        links: impl Iterator<Item = (u32, &'a mut Values6)>,
-    ) {
-        let at = setting as usize;
-        let everywhere = matches!(setting, V6::Forwarding | V6::DisableIpv6 | V6::AddrGenMode);
-        match whose {
-            Whose::All => {
-                self.all.choose(at, value);
-                if everywhere {
-                    self.default.choose(at, value);
-                    links.for_each(|(_, own)| own.choose(at, value));
-                }
-            }
-            Whose::Default => self.default.choose(at, value),
-            Whose::Interface(index) => {
-                for (_, own) in links.filter(|(i, _)| *i == index) {
-                    own.choose(at, value);
-                }
-            }
+    /// Writes a setting of all interfaces or of new ones, and nothing of a single
+    /// one. Only the one written changes. But what [is
+    /// everywhere](V6::is_everywhere) new interfaces have from all, and who
+    /// writes it there goes on with [each interface](Values6::write).
+    pub fn write(&mut self, whose: Whose, setting: V6, value: i32) {
+        if whose == Whose::All {
+            self.all.write(setting, value);
         }
+        if whose == Whose::Default || whose == Whose::All && setting.is_everywhere() {
+            self.default.write(setting, value);
+        }
+    }
+}
+
+impl Values6 {
+    pub fn write(&mut self, setting: V6, value: i32) {
+        self.choose(setting as usize, value);
+    }
+}
+
+impl V6 {
+    /// Whether to write it for all interfaces is to write it for each.
+    pub fn is_everywhere(self) -> bool {
+        matches!(self, V6::Forwarding | V6::DisableIpv6 | V6::AddrGenMode)
     }
 }
 
@@ -504,20 +502,15 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_goes_everywhere_at_once() {
+    fn what_ipv6_has_everywhere_new_interfaces_have() {
         let mut shared = Shared::<Values6>::default();
-        let mut links = [shared.of_new(), shared.of_new()];
-        fn each(links: &mut [Values6]) -> impl Iterator<Item = (u32, &mut Values6)> {
-            (1..).zip(links.iter_mut())
-        }
-        shared.write(Whose::Interface(1), V6::AcceptRa, 2, each(&mut links));
-        shared.write(Whose::All, V6::Forwarding, 1, each(&mut links));
-        assert!(links[0].hears_routers() && !links[1].hears_routers());
-        shared.write(Whose::All, V6::DisableIpv6, 1, each(&mut links));
-        assert!(links.iter().all(Values6::disabled) && shared.of_new().disabled());
-        shared.write(Whose::Default, V6::DisableIpv6, 0, each(&mut links));
-        assert!(links[0].disabled() && !shared.of_new().disabled());
-        shared.write(Whose::All, V6::AcceptRa, 0, each(&mut links));
-        assert_eq!(links[1].get(V6::AcceptRa), 1);
+        shared.write(Whose::All, V6::Forwarding, 1);
+        assert!(!shared.of_new().hears_routers());
+        shared.write(Whose::All, V6::DisableIpv6, 1);
+        assert!(shared.of_new().disabled());
+        shared.write(Whose::Default, V6::DisableIpv6, 0);
+        assert!(shared.all.disabled() && !shared.of_new().disabled());
+        shared.write(Whose::All, V6::AcceptRa, 0);
+        assert_eq!(shared.of_new().get(V6::AcceptRa), 1);
     }
 }

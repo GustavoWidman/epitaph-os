@@ -22,6 +22,7 @@ use crate::{
     percpu::{self, MAX_CPUS},
     sched,
     sync::{self, IrqSpinLock, Mutex, MutexGuard},
+    time::{self, Instant},
 };
 
 /// Held by who makes, moves, joins or deletes an interface, so that nobody
@@ -633,6 +634,7 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
             return;
         }
     }
+    let end = time::now() + above::LONGEST;
     loop {
         let next = {
             let mut queue = queue.lock();
@@ -643,7 +645,7 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
         let Some((interface, turned)) = next else {
             return;
         };
-        have_followed(&interface, turned);
+        have_followed(&interface, turned, end);
     }
 }
 
@@ -656,15 +658,15 @@ pub fn went_on(interface: &Interface, is_up: bool) {
     // The ends of a `veth` have the carrier that they had. They come up one
     // after the other, before which none may lose it.
     have_noticed(interface, Some(is_up));
-    above::follow(&interface.port, None);
+    above::follow(&interface.port, false);
 }
 
-fn have_followed(interface: &Interface, turned: Option<bool>) {
+fn have_followed(interface: &Interface, turned: Option<bool>, end: Instant) {
     if turned.is_some() {
         veth::changed(&interface.port);
     }
     have_noticed(interface, turned);
-    above::follow(&interface.port, turned);
+    above::follow_until(&interface.port, turned.is_some(), end);
 }
 
 /// [`have_followed`] for what is not above `interface`.
@@ -686,6 +688,7 @@ fn have_noticed(interface: &Interface, turned: Option<bool>) {
 /// Takes `interface` out of its namespace.
 fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> {
     let net = &interface.net;
+    net.thin_addresses(interface.index, origin, |_| true);
     net.change_from(origin, |draft| draft.remove_link(interface.index))
 }
 
@@ -822,6 +825,9 @@ fn take_tops(
 ) -> Result<(), Errno> {
     let ports: Vec<_> = tops.iter().map(|top| &*top.port).collect();
     release_all(&ports);
+    for top in &tops {
+        net.thin_addresses(top.index, None, |_| true);
+    }
     let change = net.change(|draft| {
         let mut tops = tops.iter();
         tops.try_for_each(|top| draft.remove_link(top.index).map(drop))
@@ -1019,11 +1025,11 @@ fn settle(port: &Port) {
             }
         }
     }
-    above::follow(port, Some(false));
+    above::follow(port, true);
 }
 
 /// Lets others have the CPU between two interfaces of many.
-fn rest() {
+pub(super) fn rest() {
     sync::check_unlocked();
     sched::reschedule_if_needed();
 }

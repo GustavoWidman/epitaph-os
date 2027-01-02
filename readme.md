@@ -194,8 +194,9 @@ service manager restarts a boot that doesn't get there, and the kernel resets it
 that fails. then the machine starts the generation from before, which is your linux on the first day.
 
 it needs systemd-boot 260 or newer and a plain ext4 root, without lvm, raid or luks below it and
-with `/nix`, `/etc`, `/usr` and `/var` on it. secure boot has to be off. have another way to reset the
-machine the first time, since nothing here can end a hang in the firmware.
+with `/nix`, `/etc`, `/usr` and `/var` on it. secure boot is off or has
+[keys of your own](docs/installed.md#secure-boot). have another way to reset the machine the first time,
+since nothing here can end a hang in the firmware.
 [docs/installed.md](docs/installed.md) has the options, the ways a boot can fail and the way back to linux.
 
 ## sharp edges

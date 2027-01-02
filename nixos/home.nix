@@ -54,47 +54,41 @@ let
         assertion = false;
         message = "Home Manager activation for '${name}': "
           + lib.optionalString (compiled ? ${entry}) "compiled " + "entry '${entry}' depends on "
-          + "'${dep}' in boot.epitaph.compiled.homeAfterBoot. Remove the dependency or keep "
-          + "the regular service with boot.epitaph.compiled.homeManagerServices.";
+          + "'${dep}' in boot.epitaph.compiled.homeAfterBoot";
       }) (lib.filter (dep: builtins.elem dep activation.${entry}.after
         || builtins.elem entry deferred.${dep}.before) (lib.attrNames deferred))
       ) (lib.attrNames (removeAttrs activation (lib.attrNames deferred)));
 
-      check = entry: source: assertion: {
-        inherit assertion entry;
-        message = "Unsupported Home Manager activation for '${name}': '${entry}' in ${source}. "
-          + (if expected ? ${entry} || unread entry != [ ] then "Add " else
-            "Add '${entry}' to boot.epitaph.compiled.homeAfterBoot to run it after boot, or add ")
-          + "'${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
-      };
+      check = entry: assertion: { inherit assertion entry; };
       definitions = entry: lib.filter (d: d.value ? ${entry}) opts.home.activation.definitionsWithLocations;
       checks = conflicts ++ lib.mapAttrsToList (entry: value:
         if builtins.elem entry cfg.homeAfterBoot then {
           assertion = !(expected ? ${entry});
           message = "Home Manager activation for '${name}': boot.epitaph.compiled.homeAfterBoot "
-            + "cannot defer compiled entry '${entry}'.";
-        } else check entry (lib.concatStringsSep ", " (map (d: d.file) (definitions entry) ++ unread entry))
-          (expected ? ${entry} && value.data == expected.${entry}.data)
-      ) activation ++ map (entry: check entry "Home Manager's modules" (texts.known entry)) (lib.attrNames compiled) ++ [
+            + "cannot defer compiled entry '${entry}'";
+        } else check entry (expected ? ${entry} && value.data == expected.${entry}.data)
+      ) activation ++ map (entry: check entry (texts.known entry)) (lib.attrNames compiled) ++ [
         {
           assertion = texts.known "script";
           message = "Unsupported Home Manager activation for '${name}': "
-            + lib.concatStringsSep ", " ([ "unknown script around the entries" ] ++ map needs (lib.attrNames missing)) + ". "
-            + "Add '${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
+            + lib.concatStringsSep ", " ([ "unknown script around the entries" ] ++ map needs (lib.attrNames missing));
         }
         {
           # Home Manager's script compares it with the number it runs as.
           assertion = home.uid or null == null || home.uid == account.uid;
-          message = "Unsupported Home Manager activation for '${name}': home.uid is not the account's uid. "
-            + "Add '${name}' to boot.epitaph.compiled.homeManagerServices to keep the regular service.";
+          message = "Unsupported Home Manager activation for '${name}': home.uid is not the account's uid";
         }
-        (check "installPackages" "home-manager.useUserPackages" hm.useUserPackages)
-        (removeAttrs (check "linkGeneration" "home.homeDirectory" (home.homeDirectory == account.home
-          && home.username == account.name && account.enable && !hm.startAsUserService)) [ "entry" ])
-        (check "linkGeneration" "home.fileActivator" (home.fileActivator or "legacy" == "legacy"
+        (check "installPackages" hm.useUserPackages)
+        {
+          assertion = home.homeDirectory == account.home && home.username == account.name
+            && account.enable && !hm.startAsUserService;
+          message = "Unsupported Home Manager activation for '${name}': "
+            + "the home is not that of an enabled account, or its user manager activates it";
+        }
+        (check "linkGeneration" (home.fileActivator or "legacy" == "legacy"
           && home.activationGenerateGcRoot
           && hm.backupCommand or null == null && home.backupCommand or null == null))
-        (check "batCache" "programs.bat.package" (!(activation ? batCache)
+        (check "batCache" (!(activation ? batCache)
           || (user.programs.bat.package == pkgs.bat && pkgs.bat.version == pkgs.buildPackages.bat.version)))
       ];
 
@@ -200,7 +194,7 @@ let
         })} "$out"
       '';
     in {
-      inherit checks texts;
+      inherit texts;
       reason = let
         paths = [ account.home "${state}/home-manager/gcroots/current-home" ]
           ++ lib.optional hm.enableLegacyProfileManagement "${state}/nix/profiles/home-manager"
@@ -208,9 +202,7 @@ let
         late = lib.findFirst (m: lib.any (path: path == m || lib.hasPrefix (m + "/") path) paths)
           null lateMounts;
       in if whole != [ ] then
-          # A diagnostic may name the defining module in a different
-          # source tree. The boot report needs only the entry.
-          lib.concatMapStringsSep "; " (message: builtins.head (lib.splitString " in /" message)) whole
+          lib.concatStringsSep "; " whole
         else if late != null then "home uses later mount ${late}"
         else null;
       manifest = {
@@ -247,9 +239,8 @@ let
       };
     };
   users = lib.mapAttrs compile enabled;
-  native = lib.filterAttrs (_: u: cfg.strict || u.reason == null) users;
+  native = lib.filterAttrs (_: u: u.reason == null) users;
 in {
-  assertions = lib.concatMap (u: u.checks) (lib.attrValues users);
   servicesReport = lib.mapAttrs (name: _: users.${name}.reason or "regular service requested")
     (removeAttrs all (lib.attrNames native));
   homes = map (u: u.manifest) (lib.attrValues native);

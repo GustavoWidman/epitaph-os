@@ -296,23 +296,25 @@ pub(super) fn delete(net: &Net, request: &Message, origin: Origin) -> Result<()>
         return Err(Errno::EINVAL.into());
     }
     let label = attributes.string(ifa::LABEL);
+    // Of an IPv4 address, each thing the request names must match.
+    let matches = |a: &&Address| {
+        if v6 {
+            return Some(a.addr) == local.or(prefix) && a.prefix_len == body.prefix_len;
+        }
+        a.addr.is_ipv4()
+            && local.is_none_or(|local| local == a.addr)
+            && label.is_none_or(|label| label == a.label.as_bytes())
+            && prefix
+                .is_none_or(|prefix| body.prefix_len == a.prefix_len && a.prefix().contains(prefix))
+    };
+    if let Some(address) = net.config().addresses_of(body.index).find(matches) {
+        net.thin_secondaries(address, Some(origin));
+    }
     net.change_from(Some(origin), |draft| {
         let config = draft.config();
         if config.link(body.index).is_none() {
             return refuse(Errno::ENODEV, "ipv4: Device not found");
         }
-        // Of an IPv4 address, each thing the request names must match.
-        let matches = |a: &&Address| {
-            if v6 {
-                return Some(a.addr) == local.or(prefix) && a.prefix_len == body.prefix_len;
-            }
-            a.addr.is_ipv4()
-                && local.is_none_or(|local| local == a.addr)
-                && label.is_none_or(|label| label == a.label.as_bytes())
-                && prefix.is_none_or(|prefix| {
-                    body.prefix_len == a.prefix_len && a.prefix().contains(prefix)
-                })
-        };
         let Some(&address) = config.addresses_of(body.index).find(matches) else {
             return refuse(Errno::EADDRNOTAVAIL, "ipv4: Address not found");
         };

@@ -77,7 +77,7 @@ jobs:
           tests: >-
             --kernel epitaph --skip mail-epitaph::bench --skip kexec --shard ${{ matrix.part }}/3
             crash store containers mail-epitaph server-epitaph xfstests
-            nixos-installed nixos-login rust
+            nixos-installed nixos-login nixos-secure-boot rust
 
   linux:
     name: Linux on x86_64 (${{ matrix.part }}/4)

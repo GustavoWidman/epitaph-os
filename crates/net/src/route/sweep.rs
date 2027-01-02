@@ -105,36 +105,37 @@ impl Sweep {
     }
 }
 
-#[derive(Clone)]
-struct Pending {
-    sweep: Sweep,
-    /// The destinations it is over for, wherever it is, by table.
-    done: BTreeSet<(u32, Prefix)>,
-}
-
 /// The sweeps that are not over, in their order.
 #[derive(Clone, Default)]
 pub(super) struct Leaving {
-    pending: VecDeque<Pending>,
+    pending: VecDeque<Sweep>,
+    /// How many sweeps were over before the first of them.
+    over: u64,
+    /// The destinations that some are over for, wherever they are, by table:
+    /// all but those that began after as many as this.
+    settled: Arc<BTreeMap<(u32, Prefix), u64>>,
     /// The table and the destination that the first of them came to, and how
     /// many of the routes there it left behind it.
     last: Option<((u32, Prefix), usize)>,
 }
 
 impl Leaving {
+    /// How many of the sweeps, from the first on, are over for `place`.
+    fn settled(&self, place: (u32, Prefix)) -> usize {
+        let settled = self.settled.get(&place).copied().unwrap_or(0);
+        settled.saturating_sub(self.over) as usize
+    }
+
     /// What all of them make of `route`.
     fn fate(&self, route: &Route) -> Fate {
-        let place = (route.table, route.dst);
+        let settled = self.settled((route.table, route.dst));
         let mut fate = Fate::Stays;
-        for pending in &self.pending {
-            if pending.done.contains(&place) {
-                continue;
-            }
+        for sweep in self.pending.range(settled..) {
             let route = match &fate {
                 Fate::Becomes(route, _) => route,
                 _ => route,
             };
-            match pending.sweep.fate(route) {
+            match sweep.fate(route) {
                 Fate::Stays => {}
                 Fate::Goes(is_quiet) => return Fate::Goes(is_quiet),
                 Fate::Becomes(route, is_told) => {
@@ -163,12 +164,10 @@ impl Leaving {
     /// Where the nexthop object that `route` names leads, if one of the
     /// sweeps changes that.
     fn leads(&self, route: &Route) -> Option<&Leads> {
-        let place = (route.table, route.dst);
-        let mut pending = self.pending.iter().rev();
-        pending.find_map(|pending| match &pending.sweep {
-            Sweep::Nexthops { leads, .. } if !pending.done.contains(&place) => {
-                leads.get(&route.nexthop())?.as_ref()
-            }
+        let settled = self.settled((route.table, route.dst));
+        let mut pending = self.pending.range(settled..).rev();
+        pending.find_map(|sweep| match sweep {
+            Sweep::Nexthops { leads, .. } => leads.get(&route.nexthop())?.as_ref(),
             _ => None,
         })
     }
@@ -237,10 +236,8 @@ impl Tables {
             let several = |leads: &Leads| matches!(leads, Leads::Hops(hops) if hops.len() > 1);
             self.particular |= leads.values().flatten().any(several);
         }
-        let done = BTreeSet::new();
         let leaving = self.leaving.get_or_insert_default();
-        let pending = &mut Arc::make_mut(leaving).pending;
-        pending.push_back(Pending { sweep, done });
+        Arc::make_mut(leaving).pending.push_back(sweep);
     }
 
     pub fn is_sweeping(&self) -> bool {
@@ -254,7 +251,8 @@ impl Tables {
         let Some(leaving) = &self.leaving else {
             return true;
         };
-        let Pending { sweep, done } = leaving.pending[0].clone();
+        let sweep = leaving.pending[0].clone();
+        let (settled, over) = (leaving.settled.clone(), leaving.over);
         let mut last = leaving.last;
         // These keep the nodes that the walk is at, as the tables change.
         let tables = self.tables.clone();
@@ -266,7 +264,7 @@ impl Tables {
             let behind = last.filter(|(last, _)| *last == place);
             let mut at = behind.map_or(0, |(_, behind)| behind);
             let mut stop = None;
-            if !done.contains(&place) {
+            if settled.get(&place).is_none_or(|settled| *settled <= over) {
                 // Nothing is copied where every route stays.
                 let changes = |route: &Route| !matches!(sweep.fate(route), Fate::Stays);
                 let mut stays = 0;
@@ -302,6 +300,7 @@ impl Tables {
         if is_over {
             leaving.last = None;
             leaving.pending.pop_front();
+            leaving.over += 1;
             if leaving.pending.is_empty() {
                 self.leaving = None;
             }
@@ -313,17 +312,18 @@ impl Tables {
     /// about to change: what comes there from now on stays, whatever the sweeps
     /// take. Gives `tell` what is told of the routes.
     pub fn settle(&mut self, id: u32, dst: Prefix, tell: impl FnMut(News)) {
-        let Some(leaving) = self.leaving.clone() else {
+        if !self.is_sweeping() {
             return;
-        };
+        }
         if !self.at(id, dst).is_empty() {
+            let leaving = self.leaving.clone().expect("they are not over");
             self.settle_with((id, dst), |route| leaving.fate(route), tell);
             self.forget_empty_tables();
         }
-        let leaving = self.leaving.as_mut().expect("they are not over");
-        for pending in &mut Arc::make_mut(leaving).pending {
-            pending.done.insert((id, dst));
-        }
+        // Nothing else has a hold on it that would have it copied each time.
+        let leaving = Arc::make_mut(self.leaving.as_mut().expect("they are not over"));
+        let begun = leaving.over + leaving.pending.len() as u64;
+        Arc::make_mut(&mut leaving.settled).insert((id, dst), begun);
     }
 
     fn settle_with(

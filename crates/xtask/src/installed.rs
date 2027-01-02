@@ -1,6 +1,6 @@
-//! The disk of the `nixos-installed` boot: a machine with systemd-boot on an
-//! ESP and NixOS on ext4, whose store also has the generations that
-//! `tests/nixos/installed.nix` describes. See docs/installed.md.
+//! The disks of the `nixos-installed` and `nixos-secure-boot` boots: a machine
+//! with systemd-boot on an ESP and NixOS on ext4, whose store also has the
+//! generations that `tests/nixos/installed.nix` describes. See docs/installed.md.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -13,7 +13,7 @@ use crate::initramfs::build_disk_initramfs;
 use crate::linux_modules;
 use crate::nix_store::{self, closure, registration};
 use crate::nixos::{DIRECTORIES, PROGRAMS};
-use crate::platform::Target;
+use crate::platform::{Board, Target};
 use crate::tree::{add_store_path, Node, Tree};
 use crate::utils::{
     build_dir, path_as_str, required_env, run_command, side_by_side, workspace_root,
@@ -22,8 +22,6 @@ use crate::utils::{
 /// What it writes: profiles, journals and Nix's database.
 const ROOM: u64 = 512 * MIB;
 const TEST: &str = "var/lib/installed-test";
-/// The generation of the first boot.
-const FIRST: &str = "plain";
 
 /// The generations that do not evaluate, with what the message has.
 const REFUSED: [(&str, &str); 3] = [
@@ -32,13 +30,52 @@ const REFUSED: [(&str, &str); 3] = [
     ("luks-unnamed", "cannot open the LUKS device data"),
 ];
 
-pub(crate) fn disk_path(target: Target) -> PathBuf {
-    build_dir(target).join("nixos-installed.img")
+/// What becomes of a machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Installation {
+    /// It gets Epitaph, and then other releases of it.
+    Upgrades,
+    /// It runs Epitaph, and gets keys of its own for Secure Boot.
+    SecureBoot,
 }
 
-/// Builds the disk. Also fails if the module takes or refuses another machine
+impl Installation {
+    pub(crate) fn of(target: Target) -> &'static [Self] {
+        match target {
+            Target::X86_64 => &[Self::Upgrades, Self::SecureBoot],
+            // QEMU has no firmware with Secure Boot for it.
+            Target::Aarch64 => &[Self::Upgrades],
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Upgrades => "nixos-installed",
+            Self::SecureBoot => "nixos-secure-boot",
+        }
+    }
+
+    pub(crate) fn board(self) -> Option<Board> {
+        (self == Self::SecureBoot).then_some(Board::SecureBoot)
+    }
+
+    pub(crate) fn disk_path(self, target: Target) -> PathBuf {
+        build_dir(target).join(format!("{}.img", self.name()))
+    }
+
+    /// The generations in `tests/nixos/installed.nix`, that of the first boot
+    /// and the first step of `tests/nixos/installed.sh`.
+    fn start(self) -> [&'static str; 3] {
+        match self {
+            Self::Upgrades => ["systems", "plain", "install"],
+            Self::SecureBoot => ["secureBoot", "unsigned", "enroll"],
+        }
+    }
+}
+
+/// Builds the disks. Also fails if the module takes or refuses another machine
 /// than it should.
-pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
+pub(crate) fn build(compilers: &Compilers, which: &[Installation]) -> Result<(), String> {
     let target = compilers.target;
     let dir = build_dir(target).join("installed");
     let _ = fs::remove_dir_all(&dir);
@@ -95,12 +132,29 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
         "initrd",
         &initrd,
     ];
-    let systems = nix_store::build_with(&[&arguments[..], &["systems"]].concat())?;
+    for &which in which {
+        build_disk(target, which, &dir, &arguments, &initramfs)?;
+    }
+    if !which.contains(&Installation::Upgrades) {
+        return Ok(());
+    }
     for (generation, reason) in REFUSED {
         refuses(&arguments, generation, reason)?;
     }
-    names_the_unsupported(&arguments)?;
+    names_the_unsupported(&arguments)
+}
 
+/// Builds the disk of one machine, whose files for the ESP go to `dir`.
+/// `linux_initramfs` is for a first boot of Linux.
+fn build_disk(
+    target: Target,
+    which: Installation,
+    dir: &Path,
+    arguments: &[&str],
+    linux_initramfs: &Path,
+) -> Result<(), String> {
+    let [systems, first_name, step] = which.start();
+    let systems = nix_store::build_with(&[arguments, &[systems]].concat())?;
     let mut tree = Tree::new();
     for (name, permissions) in DIRECTORIES {
         tree.insert(name.to_string(), Node::directory(permissions));
@@ -122,7 +176,7 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let link = Node::symlink(path_as_str(&system)?);
         tree.insert(format!("{TEST}/systems/{name}"), link);
-        if name == FIRST {
+        if name == first_name {
             first = Some(system);
         }
     }
@@ -133,7 +187,7 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
         format!("{profiles}-1-link"),
         Node::symlink(path_as_str(&first)?),
     );
-    for (name, text) in [("step", "install\n"), ("history", ""), ("history.copy", "")] {
+    for (name, text) in [("step", step), ("history", ""), ("history.copy", "")] {
         tree.insert(format!("{TEST}/{name}"), Node::file(0o644, text));
     }
     tree.insert(
@@ -141,19 +195,25 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
         Node::file(0o444, registration(&paths)?),
     );
 
-    let image = disk_path(target);
+    let image = which.disk_path(target);
     let size = Size::of(&tree, ROOM, None)?;
     let params = fs::read_to_string(first.join("kernel-params"))
         .map_err(|err| format!("failed to read the kernel's parameters: {err}"))?;
-    let entry = dir.join("plain.conf");
+    let entry = dir.join("first.conf");
     let text = format!(
-        "title NixOS\nlinux /EFI/plain/linux\ninitrd /EFI/plain/initrd\noptions init={}/init {params}\n",
+        "title NixOS\nlinux /EFI/first/linux\ninitrd /EFI/first/initrd\noptions init={}/init {params}\n",
         path_as_str(&first)?
     );
     write_file(&entry, text.as_bytes())?;
     let loader = dir.join("loader.conf");
-    write_file(&loader, b"default plain.conf\ntimeout 0\n")?;
-    let kernel = required_env(target.linux_kernel_env())?;
+    write_file(&loader, b"default first.conf\ntimeout 0\n")?;
+    let (kernel, initramfs) = match which {
+        Installation::Upgrades => (
+            required_env(target.linux_kernel_env())?,
+            linux_initramfs.to_path_buf(),
+        ),
+        Installation::SecureBoot => (first.join("kernel"), first.join("initrd")),
+    };
     let program = target.boot_binary_name();
     let systemd_boot = first.join(format!(
         "systemd/lib/systemd/boot/efi/systemd-{}",
@@ -161,9 +221,9 @@ pub(crate) fn build(compilers: &Compilers) -> Result<(), String> {
     ));
     let esp: [(&Path, &str); 5] = [
         (&systemd_boot, &format!("/EFI/BOOT/{program}")),
-        (&kernel, "/EFI/plain/linux"),
-        (&initramfs, "/EFI/plain/initrd"),
-        (&entry, "/loader/entries/plain.conf"),
+        (&kernel, "/EFI/first/linux"),
+        (&initramfs, "/EFI/first/initrd"),
+        (&entry, "/loader/entries/first.conf"),
         (&loader, "/loader/loader.conf"),
     ];
     make_once(&image, tree, size, &esp, |tree, size| {

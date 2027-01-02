@@ -80,7 +80,7 @@ fn swap_target_pulls_in_the_automatic_entries() {
     let device = r"dev-disk-by\x2dlabel-fast.device";
     assert_eq!(tree.load(device).job_timeout, 7 * SEC);
     let mut unit = tree.load(label);
-    unit.add_defaults(unit::defaults::Barriers::Systemd, &|_| false);
+    unit.add_defaults(&|_| false);
     assert!(unit.deps(Dep::Requires).contains(&Name::new(device)));
     assert!(unit.deps(Dep::BindsTo).is_empty());
     assert!(unit.deps(Dep::After).contains(&Name::new(device)));
@@ -97,7 +97,7 @@ fn swap_target_pulls_in_the_automatic_entries() {
     assert_eq!(swap.options, "pri=13,discard=pages");
     assert_eq!(swap.flags(), 0x5800d);
     let mut file = tree.load("var-file.swap");
-    file.add_defaults(unit::defaults::Barriers::Systemd, &|_| false);
+    file.add_defaults(&|_| false);
     let remount = Name::new("systemd-remount-fs.service");
     assert!(file.deps(Dep::After).contains(&remount));
     assert!(!unit_after.contains(&remount));

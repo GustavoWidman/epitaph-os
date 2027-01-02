@@ -8,7 +8,7 @@
 //! stands where, and keeps the pile low.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::{sync::atomic::Ordering, time::Duration};
 
 use abi::Errno;
 use net::pile::Reach;
@@ -17,6 +17,7 @@ use super::{
     backlog, bridge::Bridge, config::Membership, ethernet, flags, macvlan, vlan::Vlan, Count,
     Frame, Port, What,
 };
+use crate::time::{self, Instant};
 
 /// The most interfaces that stand on each other, Linux's `MAX_NEST_DEV`.
 pub const MOST_LAYERS: usize = 8;
@@ -116,9 +117,9 @@ impl Port {
     }
 }
 
-/// Hands `frame`, which came to an interface, to who stands on it; gives it back if
-/// it is for the interface itself.
-pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
+/// Hands `frame`, which came to the interface of `lower`, to who stands on it; gives
+/// it back if it is for the interface itself.
+pub fn take(lower: &Arc<Port>, above: &Arc<Above>, mut frame: Frame) -> Option<Frame> {
     if let Some(tag) = frame.header.tag {
         if let Some(vlan) = above.vlan(tag.protocol, tag.vid()) {
             frame.header.tag = None;
@@ -134,7 +135,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
     }
     match above.macvlans.is_empty() {
         true => Some(frame),
-        false => macvlan::take(above, frame),
+        false => macvlan::take(lower, above, frame),
     }
 }
 
@@ -158,9 +159,18 @@ pub(super) fn send_by(port: &Port, mut frame: Frame) {
     ethernet::transmit(&link.interface, &mut frame, None);
 }
 
+/// How long a caller is kept who changed an interface that others follow. The
+/// namespace of the interface goes on with those that are left by then.
+pub(super) const LONGEST: Duration = Duration::from_millis(2);
+
 /// Has who stands on `port` follow it: its link, its address or its MTU
 /// changed, and it came up or went down if `turned` says so.
-pub fn follow(port: &Port, turned: Option<bool>) {
+pub fn follow(port: &Port, turned: bool) {
+    follow_until(port, turned, time::now() + LONGEST);
+}
+
+/// [`follow`], with those left for later that do not follow before `end`.
+pub(super) fn follow_until(port: &Port, turned: bool, end: Instant) {
     let Some(above) = port.above() else {
         return;
     };
@@ -169,13 +179,53 @@ pub fn follow(port: &Port, turned: Option<bool>) {
             bridge.refresh();
         }
     }
-    let Some(link) = port.link() else {
+    let Some(interface) = port.interface().filter(|_| above.is_lower()) else {
         return;
     };
-    for upper in above.vlans.iter().chain(&above.macvlans) {
-        upper.set_carrier(link.is_up() && port.carrier());
+    let mut following = Following {
+        lower: interface.port.clone(),
+        above,
+        next: 0,
+        turned,
+    };
+    if !following.go_on(end) {
+        interface.net.follow_later(following);
+    }
+}
+
+/// Those that stand on `lower`, from the one at `next` on, which are still to
+/// follow it.
+pub struct Following {
+    lower: Arc<Port>,
+    above: Arc<Above>,
+    next: usize,
+    /// It came up or went down. Which of the two it is each finds for itself,
+    /// as that may be another by then.
+    turned: bool,
+}
+
+impl Following {
+    /// Has some follow until it is `end`; whether all have.
+    pub fn go_on(&mut self, end: Instant) -> bool {
+        let above = self.above.clone();
+        let mut left = above.vlans.iter().chain(&above.macvlans).skip(self.next);
+        while time::now() < end {
+            let Some(upper) = left.next() else {
+                return true;
+            };
+            self.follow(upper);
+            self.next += 1;
+        }
+        left.next().is_none()
+    }
+
+    fn follow(&self, upper: &Port) {
+        let Some(link) = self.lower.link() else {
+            return;
+        };
+        upper.set_carrier(link.is_up() && self.lower.carrier());
         let Some(held) = upper.link() else {
-            continue;
+            return;
         };
         let (index, net) = (held.index(), held.interface.net.clone());
         let has_other_mac = match upper.what() {
@@ -184,8 +234,8 @@ pub fn follow(port: &Port, turned: Option<bool>) {
         };
         // A change goes through all that the namespace has, and there may be
         // many on one.
-        if turned.is_none() && held.mtu <= link.mtu && !has_other_mac {
-            continue;
+        if !self.turned && held.mtu <= link.mtu && !has_other_mac {
+            return;
         }
         let _ = net.change(|draft| {
             if held.mtu > link.mtu {
@@ -197,13 +247,12 @@ pub fn follow(port: &Port, turned: Option<bool>) {
             if vlan.follows_mac() {
                 draft.take_mac(index, link.interface.mac)?;
             }
-            match turned {
-                Some(up) if !vlan.is_loose() => {
-                    let others = held.flags & !flags::UP;
-                    draft.set_flags(index, others | if up { flags::UP } else { 0 })
-                }
-                _ => Ok::<_, Errno>(()),
+            if !self.turned || vlan.is_loose() {
+                return Ok::<_, Errno>(());
             }
+            let others = held.flags & !flags::UP;
+            let up = if self.lower.is_up() { flags::UP } else { 0 };
+            draft.set_flags(index, others | up)
         });
     }
 }
