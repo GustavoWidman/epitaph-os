@@ -51,7 +51,7 @@ let
     '';
 in
 {
-  imports = [ ./register.nix ./activation.nix ./firewall.nix ./compiled-units.nix ./unit-scripts.nix ./network.nix ./next-kernel.nix ];
+  imports = [ ./register.nix ./activation.nix ./firewall.nix ./unit-scripts.nix ./network.nix ./next-kernel.nix ];
 
   options.boot.epitaph.translator.enable = lib.mkOption {
     type = lib.types.bool;

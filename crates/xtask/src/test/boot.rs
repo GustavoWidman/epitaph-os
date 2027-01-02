@@ -1110,6 +1110,7 @@ impl Session {
                     | Image::NixosMixedBash
                     | Image::NixosFallback
                     | Image::Server
+                    | Image::ServerEpitaph
             ) {
                 disk::test_esp(&esp)?;
                 drives.push(Drive {

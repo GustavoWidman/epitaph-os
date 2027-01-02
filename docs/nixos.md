@@ -303,32 +303,6 @@ boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
 
 Set the option to `"all"` to use Home Manager's services for everyone. Use this for custom backup commands, the putter file activator or activation at login.
 
-### System units
-
-Compiled activation uses `systemd.suppressedSystemUnits` before NixOS builds the unit directory and its dependency links. PID 1 supplies the journal and writes the machine ID itself. The generation omits the upstream journald services and sockets, journal access and catalog units, machine ID commit service and factory reset units. It keeps journal flush for the persistent writer. Programs such as `hostnamectl`, `machinectl`, `importctl` and `systemd-creds` still have their service backends.
-
-Other units depend on the machine configuration.
-
-| Units | Kept when |
-| --- | --- |
-| TPM setup and clear, TPM target, PCR extension, locking and login | `security.tpm2.enable`, `systemd.tpm2.pcrphases.enable` or an explicit `systemd.tpm2.enable = true` |
-| Console and wall password agents, password and console muting sockets | LUKS devices in the initrd, an `environment.etc` entry for `crypttab`, Plymouth or ZFS support |
-| Boot loader seed, boot blessing and bootctl socket | `boot.loader.systemd-boot.enable` or `boot.loader.efi.canTouchEfiVariables` |
-| udev coldplug, daemon and sockets | `services.udev.enable` (on by default) |
-| Static module device list | `boot.kernel.enable` |
-| Platform log archival (pstore) | A kernel, either boot loader setting above or [Epitaph on a machine's own disk](installed.md) |
-| Stale hibernation record cleanup | An initrd, a resume device or either boot loader setting above |
-| Repartitioning socket | `systemd.repart.enable` or `boot.initrd.systemd.repart.enable` |
-| Update completion stamp | A NixOS service sets `ConditionNeedsUpdate` or `AssertNeedsUpdate` in `unitConfig` |
-
-For a tool or script that requests a unit at runtime, keep it by name. For example, this also keeps `systemd-repart@.service` and the link that starts the socket.
-
-```nix
-boot.epitaph.compiled.keepUnits = [ "systemd-repart.socket" ];
-```
-
-Naming any member retains its whole group. Use the template name for an instantiated service. The build checks the installed fragments, drop-ins and dependency links for references to suppressed units and names both ends of a broken dependency. Ordering alone (`Before=` or `After=`) does not require a unit to be installed. The check cannot see runtime requests, such as a program invoking `systemd-ask-password` without a terminal. Keep `systemd-ask-password-console.path` for that case.
-
 ### Service scripts
 
 With compiled activation, the build turns the shell scripts of NixOS services into small programs, which the manager runs in place of Bash. The unit files stay byte for byte as NixOS wrote them. The programs are beside them in the directory of the units: `.epitaph-programs/nginx.service/20.json` belongs to the script that line 20 of `nginx.service` runs. The build adds them after NixOS assembles the links of the directory and before it goes into `/etc`. systemd ignores them and runs the scripts. See `/run/current-system/epitaph-unit-scripts` for the scripts the build left to Bash and the reason for each. Set `boot.epitaph.compiled.serviceScripts = false;` to leave all of them to it.

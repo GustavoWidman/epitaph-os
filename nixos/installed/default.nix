@@ -125,11 +125,7 @@ in
       }
     ];
 
-    boot.epitaph.compiled = {
-      enable = true;
-      # It has work after a kernel that failed.
-      keepUnits = [ "systemd-pstore.service" ];
-    };
+    boot.epitaph.compiled.enable = true;
     boot.epitaph.confirm = lib.mkBefore (''
       systemctl start network-online.target
     '' + lib.concatMapStrings (name: ''
