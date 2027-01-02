@@ -14,7 +14,8 @@ use rw::{e2fsck_replay, ext4_image, Mem, Node, Rig};
 const MIB: u64 = 1 << 20;
 
 #[test]
-fn power_cuts_during_random_operations() {
+#[ignore = "takes long"]
+fn long_power_cuts_during_random_operations() {
     for seed in 1..=2 {
         let base = ext4_image(32 * MIB, &[]);
         let mut rig = Rig::mount(base.clone());

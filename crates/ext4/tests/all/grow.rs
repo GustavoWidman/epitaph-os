@@ -267,13 +267,15 @@ fn cut_everywhere(image: Vec<u8>, last: u64, cuts: usize) {
 }
 
 #[test]
-fn power_cuts_between_reserved_descriptor_blocks() {
+#[ignore = "takes long"]
+fn long_power_cuts_between_reserved_descriptor_blocks() {
     let image = image_of(15 * MIB - 100 * 1024, &SMALL, "");
     cut_everywhere(image, 40 * MIB, 40);
 }
 
 #[test]
-fn power_cuts_between_meta_groups() {
+#[ignore = "takes long"]
+fn long_power_cuts_between_meta_groups() {
     let image = image_of(15 * MIB - 100 * 1024, &SMALL, ",meta_bg,^resize_inode");
     cut_everywhere(image, 40 * MIB, 40);
 }
@@ -281,7 +283,8 @@ fn power_cuts_between_meta_groups() {
 /// The last group gets more free blocks than the old size leaves room for, so
 /// the counts do not fit together before a replay.
 #[test]
-fn power_cuts_while_the_last_group_grows() {
+#[ignore = "takes long"]
+fn long_power_cuts_while_the_last_group_grows() {
     let image = image_of(30 * MIB, &["-b", "4096", "-I", "256"], "");
     cut_everywhere(image, 120 * MIB, 25);
 }

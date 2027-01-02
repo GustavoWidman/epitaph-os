@@ -68,8 +68,8 @@ fn power_cuts_among_discards() -> Result<()> {
 }
 
 #[test]
-#[ignore = "long power-cut sweep"]
-fn power_cuts_among_discards_sweep() -> Result<()> {
+#[ignore = "takes long"]
+fn long_power_cuts_among_discards_sweep() -> Result<()> {
     for seed in 1..=40 {
         run(seed * 5003 + 2, 280 + 20 * (seed as u32 % 16), 300)?;
     }

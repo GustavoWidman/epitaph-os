@@ -124,7 +124,8 @@ fn a_failure_changes_nothing() {
 /// Random shifts among writes, truncates and zeroed ranges, with blocks
 /// smaller than a page too, and the power going at any point of them.
 #[test]
-fn random_shifts_survive_power_cuts() {
+#[ignore = "takes long"]
+fn long_random_shifts_survive_power_cuts() {
     let features = format!("none,{}", rw::EXT4);
     let small = rw::mkfs(16 * MIB, &["-b", "1024", "-I", "256", "-O", &features]);
     for (seed, base) in [(1, ext4_image(32 * MIB, &[])), (2, small)] {

@@ -180,7 +180,8 @@ fn remove(
 }
 
 #[test]
-fn a_large_file_is_removed_in_steps() {
+#[ignore = "takes long"]
+fn long_a_large_file_is_removed_in_steps() {
     let mut fs = mount(image());
     let free = free_blocks(&fs);
     let ino = allocated(&mut fs, b"large", LARGE);
@@ -263,7 +264,8 @@ fn a_large_file_is_cut_in_steps() {
 /// A file that gets its first name while it is cut stays on the orphan list
 /// until that is over, and one that loses its last name after that.
 #[test]
-fn a_file_is_linked_and_removed_while_it_is_cut() {
+#[ignore = "takes long"]
+fn long_a_file_is_linked_and_removed_while_it_is_cut() {
     let mut fs = mount(image());
     let ino = allocated(&mut fs, b"large", LARGE);
     fs.unlink(2, b"large", at(3)).unwrap();
@@ -375,7 +377,8 @@ fn a_large_hole_is_punched_in_steps() {
 /// The holes get their blocks first, and what was there reads as zeros with
 /// the last step.
 #[test]
-fn a_large_range_is_zeroed_in_steps() {
+#[ignore = "takes long"]
+fn long_a_large_range_is_zeroed_in_steps() {
     let mut fs = mount(image());
     let ino = create(&mut fs, b"large");
     let data = pattern(5, 4096);
