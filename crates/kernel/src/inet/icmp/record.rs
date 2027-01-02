@@ -5,10 +5,7 @@
 //! The patterns here name every field and have no `..`: whoever adds one has
 //! to say whether it goes on or stands in the way.
 
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::Arc;
 use core::{
     mem,
     sync::atomic::{AtomicU16, Ordering},
@@ -20,18 +17,19 @@ use handover::{
     Record, Why,
 };
 
-use super::{protocol_name, RawSocket, RawSockets, State};
+use super::{protocol_name, RawSocket, State};
 use crate::{
     cgroup::PacketFilters,
     inet::{
         errors::Errors,
         filter::Filter,
+        ports::{Holder as PortHolder, Place, Places},
         record::{file, host, host_again, inode_again, record_attributes},
         udp::Inbox,
         Common, Family,
     },
     kexec::{
-        memory::{list_of, make_room_behind, push},
+        memory::{list_of, push},
         programs::refused,
     },
     namespace::NetNs,
@@ -42,33 +40,6 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-/// The places of all raw sockets, by the address of each.
-pub struct Places(Vec<(usize, u32)>);
-
-impl Places {
-    fn of(&self, socket: *const RawSocket) -> Option<u32> {
-        let at = self.0.binary_search_by_key(&socket.addr(), |(own, _)| *own);
-        Some(self.0[at.ok()?].1)
-    }
-}
-
-impl RawSockets {
-    /// `EAGAIN` if some come meanwhile.
-    pub fn places(&self) -> Result<Places, Errno> {
-        let mut places = list_of(self.all.lock().len())?;
-        {
-            let all = self.all.lock();
-            if all.len() > places.capacity() {
-                return Err(Errno::EAGAIN);
-            }
-            let own = all.iter().map(|socket| Weak::as_ptr(socket).addr());
-            places.extend(own.zip(0..));
-        }
-        handover::sort_by_key(&mut places, |(socket, _)| *socket);
-        Ok(Places(places))
-    }
-}
-
 impl RawSocket {
     /// What the record has no place for in the socket.
     pub fn why_not_kept(&self) -> Option<&'static str> {
@@ -77,20 +48,23 @@ impl RawSocket {
     }
 
     /// Adds the socket to `record`, with its queues. It is in the namespace
-    /// with the number `net`, and its place is among `places`.
+    /// with the number `net`, and the place of a ping socket is among `places`.
     pub fn record(
         &self,
         number: u32,
         net: u32,
-        places: &Places,
+        places: &Places<RawSocket>,
         record: &mut Record,
     ) -> Result<(), Errno> {
         if let Some(why) = self.why_not_kept() {
             return Err(refused(&format_args!("a socket {why}")));
         }
-        let Some(place) = places.of(self) else {
-            return Err(refused(&"a socket that is not among the raw ones"));
-        };
+        // Those with one ident keep their order. Any other only has a place of
+        // its own, by its inode.
+        let place = places.of(self).map_or(
+            1 << 31 | self.inode.ino as u32,
+            |Place { port, number, .. }| u32::from(*port) << 15 | number,
+        );
         // Under the lock nothing may take memory. Nobody looks at the queues
         // meanwhile and nothing comes, as the programs and the network are quiet.
         let (inbox, errors) = {
@@ -115,6 +89,7 @@ impl RawSocket {
         record: &mut Record,
     ) -> Result<(), Errno> {
         let Self {
+            me: _,
             family,
             protocol,
             ping,
@@ -217,7 +192,23 @@ impl RawSocket {
         };
         let holder = Holder::raw(*number);
         let head = Arc::new(Head::new());
-        Ok(Arc::new(Self {
+        let state = State {
+            local: local.as_ref().map(host_again),
+            bound: *has_chosen_address,
+            remote: remote.as_ref().map(host_again),
+            options: Common::arrived(options)?,
+            inbox: Inbox::arrived(&holder, record)?,
+            last: Last::arrived(*last_read),
+            hdrincl: *brings_header,
+            checksum_at: *checksum_at,
+            icmp_filter: *blocked_types,
+            filter: Filter::arrived(&holder, record)?,
+            errors: Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?,
+        };
+        let name = protocol_name(family, *is_ping);
+        let inode = inode_again(file, name, record.attributes_of(&holder))?;
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             family,
             protocol: *protocol,
             ping: *is_ping,
@@ -225,24 +216,8 @@ impl RawSocket {
             net,
             group: PacketFilters::of_group(*control_group),
             groups: (!groups.is_empty()).then(|| Arc::from(&groups[..])),
-            state: IrqSpinLock::new(State {
-                local: local.as_ref().map(host_again),
-                bound: *has_chosen_address,
-                remote: remote.as_ref().map(host_again),
-                options: Common::arrived(options)?,
-                inbox: Inbox::arrived(&holder, record)?,
-                last: Last::arrived(*last_read),
-                hdrincl: *brings_header,
-                checksum_at: *checksum_at,
-                icmp_filter: *blocked_types,
-                filter: Filter::arrived(&holder, record)?,
-                errors: Errors::arrived(record.sent_by(&holder), *error, path.as_ref())?,
-            }),
-            inode: inode_again(
-                file,
-                protocol_name(family, *is_ping),
-                record.attributes_of(&holder),
-            )?,
+            state: IrqSpinLock::new(state),
+            inode,
             buffer: SendBuffer::new(&head),
             head,
         }))
@@ -260,15 +235,19 @@ pub fn enter(record: &Record, sockets: &Numbered) -> Result<(), Why> {
     let places = left.map(|left| (left.net, left.place));
     own.extend(places.zip(sockets));
     handover::sort_by_key(&mut own, |(place, _)| *place);
-    for own in own.chunk_by(|((one, _), _), ((next, _), _)| one == next) {
-        let (_, (_, first)) = &own[0];
-        let raw = &first.net.inet.raw;
-        make_room_behind(&raw.all, own.len()).map_err(|_| Why::NoMemory)?;
-        let mut all = raw.all.lock();
-        all.extend(own.iter().map(|(_, (_, socket))| Arc::downgrade(socket)));
-        raw.open.store(all.len(), Ordering::Relaxed);
-        let taps = own.iter().filter(|(_, (_, socket))| socket.is_tap());
-        raw.taps.fetch_add(taps.count(), Ordering::Relaxed);
+    for (_, (_, socket)) in own {
+        let inet = &socket.net.inet;
+        if !socket.ping {
+            inet.raw.add(socket);
+        } else if socket.ident() != 0 {
+            let holder = PortHolder {
+                hold: RawSocket::hold(&socket.options()),
+                remote: None,
+                socket: Arc::downgrade(socket),
+            };
+            let added = inet.ping.add_as_before(socket.ident(), holder);
+            added.map_err(|_| Why::NoMemory)?;
+        }
     }
     Ok(())
 }

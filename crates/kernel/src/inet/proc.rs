@@ -190,34 +190,40 @@ pub fn udp6(net: &Net, names: &UserNs, piece: &mut Piece) {
     udp(net, names, piece, true)
 }
 
-fn raw(net: &Net, names: &UserNs, piece: &mut Piece, ping: bool, v6: bool) {
+fn raw(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
     write_header(piece, v6, true);
     let list = |_, from| net.inet.raw.sockets_from(from, MOST);
     piece.sections(1, list, |piece, socket| {
-        if socket.ping == ping {
-            write_line(piece, socket.proc_entry(), names, v6, true);
-        }
+        write_line(piece, socket.proc_entry(), names, v6, true);
+    });
+}
+
+fn ping(net: &Net, names: &UserNs, piece: &mut Piece, v6: bool) {
+    write_header(piece, v6, true);
+    let list = |shard, from| net.inet.ping.sockets_from(shard, from, MOST);
+    piece.sections(SHARDS, list, |piece, socket| {
+        write_line(piece, socket.proc_entry(), names, v6, true);
     });
 }
 
 /// `/proc/net/raw`
 pub fn raw4(net: &Net, names: &UserNs, piece: &mut Piece) {
-    raw(net, names, piece, false, false)
+    raw(net, names, piece, false)
 }
 
 /// `/proc/net/raw6`
 pub fn raw6(net: &Net, names: &UserNs, piece: &mut Piece) {
-    raw(net, names, piece, false, true)
+    raw(net, names, piece, true)
 }
 
-/// `/proc/net/icmp`: the ping sockets.
+/// `/proc/net/icmp`: the ping sockets with an ident.
 pub fn icmp4(net: &Net, names: &UserNs, piece: &mut Piece) {
-    raw(net, names, piece, true, false)
+    ping(net, names, piece, false)
 }
 
 /// `/proc/net/icmp6`
 pub fn icmp6(net: &Net, names: &UserNs, piece: &mut Piece) {
-    raw(net, names, piece, true, true)
+    ping(net, names, piece, true)
 }
 
 /// `/proc/sys/net/ipv4/ip_local_port_range`.

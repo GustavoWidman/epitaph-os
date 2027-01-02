@@ -100,7 +100,7 @@ impl Sockets {
             }
             Of::Raw(walk) => {
                 let list = |_, from| inet.raw.sockets_from(from, MOST);
-                walk.on(1, list, |socket| socket.ping || visit(socket.shown()))
+                walk.on(1, list, |socket| visit(socket.shown()))
             }
         }
     }

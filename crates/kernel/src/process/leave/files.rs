@@ -316,7 +316,7 @@ impl Behind {
         let mut places_at = PlacesAt(Vec::new());
         for (number, socket) in self.raw_sockets.all() {
             let net = views.number_of_net(&socket.net)?;
-            let places = places_at.get(net, || socket.net.inet.raw.places())?;
+            let places = places_at.get(net, || socket.net.inet.ping.places())?;
             socket.record(number, net, places, record)?;
             reschedule_if_needed();
         }

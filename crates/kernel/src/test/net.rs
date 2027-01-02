@@ -52,10 +52,12 @@ use crate::{
     device,
     inet::{
         self,
+        icmp::RawSocket,
         tcp::{Count, Data, SendFlags, TcpSocket},
-        Family, Owner,
+        udp::RecvFlags,
+        Asked, Family, Owner,
     },
-    irq, kprintln,
+    irq, kprintln, log,
     mm::{
         self,
         frame::{self, Purpose},
@@ -114,6 +116,7 @@ pub(super) const TESTS: &[Test] = &[
     ("cards_gather_wakeups", cards_gather_wakeups),
     ("bytes_before_tunnels", bytes_before_tunnels),
     ("closed_connections_limits", closed_connections_limits),
+    ("echo_beside_many_sockets", echo_beside_many_sockets),
     ("merged_segments_pass_through", merged_segments_pass_through),
     ("merged_segments_too_big", merged_segments_too_big),
     ("card_leaves_with_segments", card_leaves_with_segments),
@@ -1711,6 +1714,58 @@ fn closed_connections_limits() -> TestResult {
         ALL.load(Ordering::Relaxed) == 0,
         "some are counted for ever",
     )
+}
+
+/// How long the quickest of some ping sockets takes to get an ident, send and
+/// see the reply, in a namespace with `count` others and as many raw sockets of
+/// another protocol.
+fn echo_beside(count: usize) -> Result<Duration, &'static str> {
+    const ROUNDS: usize = 50;
+    const OTHER: u8 = 200;
+    const ECHO: [u8; 8] = [8, 0, 0, 0, 0, 0, 0, 1];
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let _ = net.change(|draft| draft.set_flags(LOOPBACK, flags::UP));
+    let here = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let open = |protocol, ping| {
+        let (owner, group) = (Owner::default(), Arc::default());
+        RawSocket::opened(Family::V4, protocol, ping, owner, net.clone(), group, None)
+    };
+    let (ping, raw) = (|| open(ip::ICMP, true), || open(OTHER, false));
+    let others = (0..count).map(|_| {
+        sched::reschedule_if_needed();
+        let named = ping()?;
+        named.bind(here)?;
+        Ok([named, raw()?])
+    });
+    let others: Result<Vec<_>, Errno> = others.collect();
+    let _others = others.map_err(|_| "there are not that many sockets")?;
+    let mut best = Duration::MAX;
+    for _ in 0..ROUNDS {
+        let socket = ping().map_err(|_| "no ping socket")?;
+        let mut reply = [0; ECHO.len()];
+        let from = time::now();
+        let sent = socket.send(&ECHO, Some(here), &Asked::default(), true);
+        let got = socket.recv(reply.len(), RecvFlags::default(), true, &mut |bytes| {
+            reply[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        });
+        best = best.min(time::now().saturating_duration_since(from));
+        check(sent.is_ok() && got.is_ok(), "a ping has no reply")?;
+        let ident = socket.ident().to_be_bytes();
+        check(reply[0] == 0 && reply[4..6] == ident, "another's reply")?;
+    }
+    Ok(best)
+}
+
+/// What a ping takes does not grow with the sockets that others have open.
+fn echo_beside_many_sockets() -> TestResult {
+    const MANY: usize = 4000;
+    let (alone, beside) = (echo_beside(0)?, echo_beside(MANY)?);
+    if beside > alone * 3 {
+        log!(Error, "ktest: {alone:?} alone and {beside:?} beside {MANY}");
+        return Err("other sockets make a ping slow");
+    }
+    Ok(())
 }
 
 /// A card that keeps the frames it is given to send.

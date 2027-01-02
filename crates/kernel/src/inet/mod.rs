@@ -796,6 +796,8 @@ pub struct Tables {
     pub connections: tcp::Connections,
     pub udp: ports::Ports<udp::UdpSocket>,
     pub raw: icmp::RawSockets,
+    /// The ping sockets by their idents.
+    pub ping: ports::Ports<icmp::RawSocket>,
     pub groups: multicast::Memberships,
     pub tunnels: outer::Tunnels,
     pub fou: fou::Ports,
