@@ -1,0 +1,56 @@
+name: Boot
+description: >-
+  Boots tests from what .github/actions/build compiled, without a compiler. The
+  machines of x86_64 run on the CPUs of the runner through KVM, and those of
+  aarch64 are emulated.
+inputs:
+  arch:
+    description: The architecture of the machines
+    required: true
+  tests:
+    description: The options and the filters of `cargo xtask test`
+    required: true
+  logs:
+    description: The name under which the run keeps the logs of the machines
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: products-${{ inputs.arch }}.tar.zst
+        path: ${{ runner.temp }}/products
+    - shell: bash
+      run: |
+        mkdir -p build/products
+        tar --extract --zstd --file "$RUNNER_TEMP/products/products-${{ inputs.arch }}.tar.zst" \
+          --directory build/products
+    - uses: ./.github/actions/setup
+      with:
+        shell: ci-boot
+        packages: "true"
+    # Each machine has four CPUs, as many as the runner. A test may take longer
+    # than the limit it has for an idle host: one runner can take two and a half
+    # times as long to emulate a machine as another.
+    - shell: /tmp/enter {0}
+      env:
+        ARCH: ${{ inputs.arch }}
+        TESTS: ${{ inputs.tests }}
+        GC_INITIAL_HEAP_SIZE: 4G
+        EPITAPH_SHARED_HOST: "1"
+        EPITAPH_TIMEOUT_SCALE: ${{ inputs.arch == 'aarch64' && '6' || '2' }}
+        EPITAPH_TRANSLATE_APPS: "1"
+        EPITAPH_XFSTESTS: short
+        MACHINES: ${{ inputs.arch == 'aarch64' && '3' || '4' }}
+      run: |
+        read -ra tests <<< "$TESTS"
+        build/products/xtask test --products build/products --quick --arch "$ARCH" \
+          --jobs "$MACHINES" --json build/test-results.json "${tests[@]}"
+    - if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: logs-${{ inputs.logs }}
+        path: |
+          build/test-logs/
+          build/test-results.json
+        if-no-files-found: ignore

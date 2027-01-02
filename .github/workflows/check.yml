@@ -1,38 +1,30 @@
+# What every pull request has to pass. It always runs the same jobs, unless it
+# changes nothing but documents, and then it runs none. nightly.yml has the rest.
+# See docs/testing.md.
 name: check
 
-# The job `plan` says which of the others a change needs. They run side by side,
-# and each stays under a quarter of an hour even when it has to build everything.
-# See docs/testing.md.
 on:
   # A draft runs once it is ready for review.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  # These run everything: the nightly run, and a release that has no whole run of
-  # its files yet.
+  # From a release.
   workflow_call:
   workflow_dispatch:
 
-# The branches `proof/*` have one run at a time between them, in the order they
-# came, which leaves runners free for the others. GitHub refuses `max` where it
-# also cancels, and it runs a pull request from such a branch as one.
 concurrency:
-  group: >-
-    ${{ startsWith(github.ref, 'refs/heads/proof/') && 'check-proof'
-    || format('check-{0}', github.event.pull_request.number || github.ref) }}
-  queue: ${{ startsWith(github.ref, 'refs/heads/proof/') && 'max' || 'single' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  CARGO_INCREMENTAL: "0"
   # One fetch of the repository in some 160 says nothing for up to three minutes.
   # git gives up after 20 seconds of that, and the checkout tries again.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
   GIT_HTTP_LOW_SPEED_TIME: "20"
-  # Enough to name the functions and lines of a backtrace, and a third less to
-  # compile.
+  # As in caches.yml, whose builds are of no use with other options.
+  CARGO_PROFILE_DEV_INCREMENTAL: "false"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
@@ -41,80 +33,71 @@ defaults:
     shell: /tmp/enter {0}
 
 jobs:
-  # The commit of a pull request is the merge into its base, which is the first
-  # parent.
-  plan:
+  changes:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
-      pull-requests: read
     outputs:
-      level: ${{ steps.plan.outputs.level }}
-      jobs: ${{ steps.plan.outputs.jobs }}
-      host: ${{ steps.plan.outputs.host }}
-      boots: ${{ steps.plan.outputs.boots }}
+      code: ${{ steps.look.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - name: Say which jobs these changes need
-        id: plan
+      # The commit of a pull request is the merge into its base, which is the
+      # first parent. On a push, a release asks, whose files are mostly those of
+      # the last pull request. Only runs for branches of this repository count.
+      - name: Look for anything to check
+        id: look
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        # The labels of the event are those at the time that it fired.
         run: |
-          if [ -n "$PR" ]; then
-            LABELS=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
-            export LABELS
-          fi
-          .github/scripts/plan.py
+          code=true
+          case $GITHUB_EVENT_NAME in
+            pull_request)
+              if git diff --quiet HEAD^1 -- . ':!docs' ':!*.md' ':!LICENSE-*'; then code=false; fi
+              ;;
+            push)
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?status=success&per_page=100" \
+                --jq ".workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\"
+                  and .head_commit.tree_id == \"$(git rev-parse 'HEAD^{tree}')\") | .html_url")
+              if [[ -n $passed ]]; then code=false; fi
+              echo "$passed"
+              ;;
+          esac
+          echo "code=$code" >> "$GITHUB_OUTPUT"
 
   lint:
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'lint') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      # Nix takes 3 GB for the largest of the NixOS systems. Told so from the
-      # start, it collects no garbage on the way there.
-      GC_INITIAL_HEAP_SIZE: 4G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
           cache: lint
-          packages: ${{ needs.plan.outputs.level == 'whole' }}
       - name: Require lockfiles that match the manifests
         run: |
           for workspace in . userspace/init userspace/tests userspace/tests/rust userspace/translator; do
             cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
           done
-      - parallel:
-          - name: Format and lints
-            env:
-              # Nothing, or one option.
-              QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
-            run: cargo xtask lint $QUICK
-          - name: Compare what is kept of the flake's packages with the flake
-            if: needs.plan.outputs.level == 'whole'
-            run: .github/actions/setup/packages check
+      - name: Format and lints
+        run: cargo xtask lint
 
   unit:
     name: unit tests (${{ matrix.part }})
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'unit') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
     runs-on: ubuntu-24.04
-    # `main` builds the tests of the crates from nothing, for eight minutes, and
-    # runs them for four.
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.host) }}
+        part: [crates, services]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
@@ -122,136 +105,102 @@ jobs:
           cache: unit-${{ matrix.part }}
           shell: ci-unit
       # The images that the tests of ext4 write over and over are in memory, as
-      # the disks of some machines take minutes for them.
+      # the disks of some runners take minutes for them.
       - name: Host tests
-        env:
-          NAMES: ${{ matrix.names }}
-          PART: ${{ matrix.part }}
-        run: |
-          read -ra names <<< "$NAMES"
-          TMPDIR=/dev/shm cargo xtask host --part "$PART" "${names[@]}"
+        run: TMPDIR=/dev/shm cargo xtask host --part ${{ matrix.part }}
+
+  # On ARM, where a runner has four cores. One for x86_64 has two with two
+  # threads each, and takes twice as long for a kernel.
+  build:
+    name: build for x86_64
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          arch: x86_64
+          named: apps::commands
 
   x86_64:
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'x86_64') }}
-    uses: ./.github/workflows/boots.yml
-    with:
-      arch: x86_64
-      level: ${{ needs.plan.outputs.level }}
-      boots: ${{ toJSON(fromJSON(needs.plan.outputs.boots).x86_64) }}
+    name: boots on x86_64 (${{ matrix.part }}/6)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/boot
+        with:
+          arch: x86_64
+          logs: x86_64-${{ matrix.part }}
+          # Boots that do little but wait, for a disk, a server or a watchdog, are
+          # for the night.
+          tests: >-
+            --kernel epitaph --cpus 4 --no-benches --shard ${{ matrix.part }}/6
+            --skip kexec --skip nfs_silent --skip nfs_away --skip nfs_losses
+            ktest user nix apps::commands exception debug firmware
+            console::shell console::tty_ctrl_c console::panic
+            disk boot::cairn scsi boot::nvme sata usb swap pressure
+            net e1000e igb usbnet
+            services nixos nixos-fallback nixos-mixed nixos-mixed-bash
+            crash::epitaph-epitaph::journal-1 crash::epitaph-epitaph::cairn::mixed-1
 
-  # Emulated, and so many times slower.
   aarch64:
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'aarch64') }}
-    uses: ./.github/workflows/boots.yml
-    with:
-      arch: aarch64
-      level: ${{ needs.plan.outputs.level }}
-      boots: ${{ toJSON(fromJSON(needs.plan.outputs.boots).aarch64) }}
-
-  translated-commands:
-    name: Translated shell commands on x86_64
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'translated-commands') }}
-    runs-on: ubuntu-24.04
+    name: boots on aarch64
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
         with:
-          cache: translated-commands
-      # In a workspace of its own, and in an example, which cargo only tests
-      # when it is named.
-      - name: Tests of the translator
-        run: cargo test --manifest-path userspace/translator/Cargo.toml --example vectors --locked
-      - name: Run foreign bash and coreutils from a native shell
-        timeout-minutes: 11
+          cache: aarch64
+      # That it starts, and what programs see of its registers and traps.
+      - name: Boot a few tests
         env:
-          EPITAPH_TRANSLATE_APPS: "1"
-          EPITAPH_TIMEOUT_SCALE: "2"
           EPITAPH_SHARED_HOST: "1"
-          # Nothing, or one option.
-          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
-        run: cargo xtask test apps::commands --arch x86_64 --kernel epitaph --jobs 2 $QUICK
-      - name: Keep the boot logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-logs-translated-commands
-          path: build/test-logs/
-          if-no-files-found: ignore
-
-  # Build both standard libraries once, alongside the other boots.
-  rust:
-    name: Rust targets
-    needs: plan
-    if: ${{ contains(fromJSON(needs.plan.outputs.jobs), 'rust') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-        with:
-          cache: rust
-      - name: Boot programs built for Epitaph
-        timeout-minutes: 11
-        env:
-          EPITAPH_TIMEOUT_SCALE: "4"
-          EPITAPH_SHARED_HOST: "1"
-          # Nothing, or one option.
-          QUICK: ${{ needs.plan.outputs.level != 'whole' && '--quick' || '' }}
-        run: cargo xtask test rust --kernel epitaph --jobs 2 $QUICK
-      - name: Lint a program for Epitaph
+          EPITAPH_TIMEOUT_SCALE: "6"
+        # With $CI cargo does not go on from the kernel in the cache.
         run: >-
-          nix develop .#epitaph --command cargo clippy --locked
-          --manifest-path userspace/tests/rust/Cargo.toml --target-dir userspace/tests/target
-          --target x86_64-unknown-epitaph -- --deny warnings
-      - name: Build a program for Epitaph with Nix
-        run: nix build --no-link --print-build-logs .#rust-vendored
-      - name: Keep the boot logs
-        if: always()
+          env -u CI cargo xtask test --quick --arch aarch64 --kernel epitaph --cpus 4 --jobs 3
+          console::shell exception
+          user::bad_user_pc user::core_dump user::failed_sigreturn
+          user::fault_signals user::kept_registers user::ptrace_new_vectors
+          user::ptrace_registers user::ptrace_signals user::ptrace_step
+          user::rseq user::vectors
+      - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-rust
+          name: logs-aarch64
           path: build/test-logs/
           if-no-files-found: ignore
 
-  # The checks the branch rules ask for, whatever jobs there are. Without
-  # `always()` a failed job would skip them, and a skipped check counts as
-  # passed. Any other job may be skipped only where the plan does not ask for it.
+  # The names that the branch rules ask for. Without `always()` a job that
+  # failed would skip them, and a check that was skipped counts as passed.
   host:
     name: host tests
-    needs: [plan, lint, unit]
+    needs: [changes, lint, unit]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - shell: bash
+    steps: &passed
+      - name: Require that no job before this one failed
+        shell: bash
         env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: .github/scripts/plan.py passed
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false
 
   qemu:
     name: qemu tests
-    needs: [plan, x86_64, aarch64, rust, translated-commands]
+    needs: [changes, build, x86_64, aarch64]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - shell: bash
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: .github/scripts/plan.py passed
-
-  # A release looks for this job, as only a run of everything has it.
-  whole:
-    needs: [plan, host, qemu]
-    if: ${{ always() && needs.plan.outputs.level == 'whole' }}
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    steps:
-      - shell: bash
-        run: test '${{ needs.host.result }} ${{ needs.qemu.result }}' = 'success success'
+    steps: *passed

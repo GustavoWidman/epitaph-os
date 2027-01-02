@@ -10,18 +10,6 @@ use std::sync::Mutex;
 use crate::platform::Target;
 use crate::utils::{run_command, side_by_side, workspace_root};
 
-/// The feature sets the kernel is built with.
-const KERNELS: [&str; 8] = [
-    "",
-    "ktest",
-    "profile",
-    "ktest,profile",
-    "kcov",
-    "check-heap",
-    "handover",
-    "kvm",
-];
-
 /// Shell programs of the repository itself. Those of the images run in a
 /// busybox shell.
 const SCRIPTS: [&str; 10] = [
@@ -39,27 +27,18 @@ const SCRIPTS: [&str; 10] = [
 
 /// Makes every check, and fails with the names of those that found
 /// something. Cargo lets one command at a time into a target directory, so
-/// each lane has its own. If it has to be `quick`, it checks the kernel with no
-/// feature and with all of them, which between them compile every line that
-/// one of [`KERNELS`] has.
-pub(crate) fn lint(quick: bool) -> Result<(), String> {
+/// each lane has its own.
+pub(crate) fn lint() -> Result<(), String> {
     let root = workspace_root();
     let userspace = root.join("userspace");
     let (tests, init) = (userspace.join("tests"), userspace.join("init"));
     let translator = userspace.join("translator");
     let fuzz = root.join("crates/cairn/fuzz");
     let lints = Lints {
-        quick,
         failed: Mutex::default(),
     };
 
     lints.run("the workflows".to_string(), &root, "actionlint", &[]);
-    lints.run(
-        "the workflow of a proof".to_string(),
-        &root,
-        "actionlint",
-        &[".github/proof.yml"],
-    );
     lints.run("the scripts".to_string(), &root, "shellcheck", &SCRIPTS);
     lints.look("the lists of tests", || {
         unlisted_tests(&root.join("crates"))
@@ -184,13 +163,13 @@ fn failed(path: &Path, err: io::Error) -> String {
 }
 
 struct Lints {
-    quick: bool,
     failed: Mutex<Vec<String>>,
 }
 
 impl Lints {
-    /// Checks the kernel and the loader for `target`, with what cargo makes
-    /// in the directory `built` of the workspace.
+    /// Checks the loader for `target` and the kernel, with no feature and with
+    /// all of them, which between them compile every line of it. What cargo
+    /// makes goes into the directory `built` of the workspace.
     fn kernels(&self, target: Target, built: &str) {
         let root = workspace_root();
         let arch = target.as_str();
@@ -201,16 +180,8 @@ impl Lints {
             let options = ["-p=kernel", &kernel, features, &built, "--locked"];
             self.clippy(&name, &root, &options);
         };
-        for features in KERNELS.iter().filter(|it| !self.quick || it.is_empty()) {
-            let with = match *features {
-                "" => String::new(),
-                _ => format!(" with {features}"),
-            };
-            check(&with, &format!("--features={features}"));
-        }
-        if self.quick {
-            check(" with every feature", "--all-features");
-        }
+        check("", "--features=");
+        check(" with every feature", "--all-features");
         let loader = format!("--target={}", target.loader_target());
         self.clippy(
             &format!("the {arch} loader"),
@@ -302,7 +273,7 @@ mod tests {
     }
 
     /// Code under a condition on two features may be in neither of the kernels
-    /// that `lint` checks if it has to be quick.
+    /// that `lint` checks.
     #[test]
     fn a_condition_of_the_kernel_names_one_feature() {
         let two = r#"#[cfg(all(test, feature = "a", not(feature = "b")))] #[cfg(feature = "a")]"#;

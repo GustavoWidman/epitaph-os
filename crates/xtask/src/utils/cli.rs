@@ -62,16 +62,11 @@ impl Cli {
             CommandLine::Products {
                 directory,
                 boots_on,
-                share,
                 options,
-            } => test::products(options, boots_on, share, &directory),
+            } => test::products(options, boots_on, &directory),
             CommandLine::Bench(options) => test::bench(options),
-            CommandLine::Lint { quick } => commands::lint(quick),
-            CommandLine::Host {
-                part,
-                names,
-                no_run,
-            } => commands::host(part, &names, no_run),
+            CommandLine::Lint => commands::lint(),
+            CommandLine::Host { part, long, no_run } => commands::host(part, long, no_run),
             CommandLine::GenAbi => gen_abi::gen_abi(),
             CommandLine::Numbers => numbers::numbers(),
         }
@@ -122,10 +117,6 @@ enum CommandLine {
         /// architecture.
         #[arg(long, value_name = "ARCH")]
         boots_on: Option<Target>,
-        /// Make this share alone. The files of all shares together are the
-        /// products.
-        #[arg(long, value_enum, default_value = "all")]
-        share: test::Share,
         /// The tests, as `cargo xtask test` takes them.
         #[command(flatten)]
         options: test::Options,
@@ -133,19 +124,16 @@ enum CommandLine {
     #[command(about = "Take the timings of tests on several kernels in turn and compare them")]
     Bench(test::BenchOptions),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
-    Lint {
-        /// Check the kernel with no feature and with all of them, instead of
-        /// with each set of features that it is built with.
-        #[arg(long)]
-        quick: bool,
-    },
+    Lint,
     #[command(about = "Run every test that runs on the host, as CI does")]
     Host {
         /// Run this part alone, as each machine of CI does.
         #[arg(long, value_enum)]
         part: Option<commands::HostPart>,
-        /// Run the tests of these crates and these scripts in Python alone.
-        names: Vec<String>,
+        /// Run the tests whose names begin with `long_` instead, which take
+        /// minutes each and are ignored otherwise.
+        #[arg(long)]
+        long: bool,
         /// Build the tests and run none.
         #[arg(long)]
         no_run: bool,

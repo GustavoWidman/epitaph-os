@@ -23,13 +23,10 @@ mod journal;
 mod layouts;
 mod memory;
 mod net;
-#[cfg(test)]
-mod plan;
 mod profile;
 mod protocol;
 mod replay;
 mod report;
-mod seconds;
 mod secrets;
 mod shard;
 mod soak;
@@ -48,12 +45,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{ArgGroup, Args, ValueEnum};
 
 pub(crate) use self::bench::{run as bench, Options as BenchOptions};
-pub(crate) use self::build::Share;
 
 use self::catalog::{Boot, BootKind, Kernel};
 use self::handover::Refusals;
 use self::report::{Entry, ExpectedFailures, Outcome, Raw, Status};
-use self::seconds::Seconds;
 use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
 use crate::platform::{Accel, AccelChoice, Target};
@@ -68,14 +63,6 @@ pub(crate) struct Options {
     /// Leave out matching boots and tests. May be repeated.
     #[arg(long, value_name = "FILTER")]
     skip: Vec<String>,
-    /// On Linux, keep the tests that this names, instead of those that the
-    /// other filters do. May be repeated.
-    #[arg(long, value_name = "FILTER")]
-    on_linux: Vec<String>,
-    /// On Epitaph with one CPU, keep the tests that this names, instead of
-    /// those that the other filters do. May be repeated.
-    #[arg(long, value_name = "FILTER", conflicts_with = "cpus")]
-    on_one_cpu: Vec<String>,
     /// Leave out the tests that take times to compare, but for those that a
     /// filter names.
     #[arg(long)]
@@ -171,15 +158,6 @@ pub(crate) struct Options {
 }
 
 impl Options {
-    /// The filters for `boot`.
-    fn filters_on(&self, boot: &Boot) -> &[String] {
-        match (boot.kernel, boot.cpus) {
-            (Kernel::Linux, _) if !self.on_linux.is_empty() => &self.on_linux,
-            (Kernel::Epitaph, 1) if !self.on_one_cpu.is_empty() => &self.on_one_cpu,
-            _ => &self.filters,
-        }
-    }
-
     fn is_soak(&self) -> bool {
         self.repeat.is_some() || self.duration.is_some()
     }
@@ -242,26 +220,25 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     if let Some(dir) = &options.products {
         products::take(dir)?;
     }
-    run_or_compile(options, None)
+    run_or_compile(options, false)
 }
 
-/// Makes what the compilers make for the tests that `options` name, or a share
-/// of it, into the directory `dir`.
+/// Makes what the compilers make for the tests that `options` name
+/// into the directory `dir`.
 pub(crate) fn products(
     options: Options,
     boots_on: Option<Target>,
-    share: Share,
     dir: &Path,
 ) -> Result<(), String> {
     if options.products.is_some() {
         return Err("the products are made here, and taken with `cargo xtask test`".to_string());
     }
-    products::fill(dir, boots_on, || run_or_compile(options, Some(share)))
+    products::fill(dir, boots_on, || run_or_compile(options, true))
 }
 
-/// Runs the tests that `options` name, or for `products`, makes that share of
-/// what the compilers make for them.
-fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), String> {
+/// Runs the tests that `options` name, or for `products`, makes what
+/// the compilers make for them.
+fn run_or_compile(mut options: Options, products: bool) -> Result<(), String> {
     let started = Instant::now();
     let targets = match options.arch {
         Arch::X86_64 => vec![Target::X86_64],
@@ -279,7 +256,7 @@ fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), S
         (false, false) if options.quick => Flavor::Quick,
         (false, false) => Flavor::Debug,
     };
-    if products.is_some() || options.products.is_some() {
+    if products || options.products.is_some() {
         println!("products of {}", flavor.describe());
     }
     let kernels = match options.kernel {
@@ -299,7 +276,7 @@ fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), S
         ));
     }
     let cut = options.filters == ["journal-crash"];
-    if products.is_none() && (cut || options.filters == ["journal-reboot"]) {
+    if !products && (cut || options.filters == ["journal-reboot"]) {
         suites.nixos.push(catalog::UserTest::Script(
             if cut {
                 "journal_crash"
@@ -336,30 +313,17 @@ fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), S
         all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
         all.iter_mut().for_each(|boot| boot.disk = disk);
     }
-    let mut boots = Vec::new();
-    let mut unmatched = Vec::new();
-    for filters in [&options.filters, &options.on_linux, &options.on_one_cpu] {
-        let its = all.extract_if(.., |boot| options.filters_on(boot) == filters.as_slice());
-        let mut its = select(its.collect(), filters);
-        unmatched.extend(exclude(&mut its, filters, &options.skip));
-        boots.extend(its);
-    }
+    let mut boots = select(all, &options.filters);
+    let mut unmatched = exclude(&mut boots, &options.filters, &options.skip);
     for boot in &mut boots {
-        let filters = options.filters_on(boot);
-        narrow(boot, filters);
+        narrow(boot, &options.filters);
         spare(boot, |name| {
-            matches_any(name, &options.skip) || options.no_benches && is_idle_bench(name, filters)
+            matches_any(name, &options.skip)
+                || options.no_benches && is_idle_bench(name, &options.filters)
         });
     }
     if boots.is_empty() {
         let mut filters = options.filters.clone();
-        filters.extend(options.on_linux.iter().map(|f| format!("--on-linux {f}")));
-        filters.extend(
-            options
-                .on_one_cpu
-                .iter()
-                .map(|f| format!("--on-one-cpu {f}")),
-        );
         filters.extend(options.skip.iter().map(|f| format!("--skip {f}")));
         return Err(format!(
             "no tests matched filters: {}{}",
@@ -382,7 +346,7 @@ fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), S
         if !unmatched.is_empty() && !boots.iter().any(Boot::reports_unknown) {
             return Err(format!("no tests matched: {}", unmatched.join(", ")));
         }
-        shard.keep(&mut boots, options.jobs);
+        shard.keep(&mut boots);
         if !boots.iter().any(Boot::reports_unknown) {
             unmatched.clear();
         }
@@ -448,8 +412,8 @@ fn run_or_compile(mut options: Options, products: Option<Share>) -> Result<(), S
             }
         }
     }
-    if let Some(share) = products {
-        return build::compile(&boots, &suites, flavor, share);
+    if products {
+        return build::compile(&boots, &suites, flavor);
     }
     if options.is_soak() {
         return soak::run(
@@ -643,8 +607,7 @@ impl Runner<'_> {
     /// each of them found. `suffix` sets their logs apart from those of
     /// another run of the same boots.
     fn run(&self, boots: &[Boot], suffix: &str) -> Vec<Vec<Entry>> {
-        let seconds = Seconds::load();
-        let queue = Queue::new(in_order(boots, |boot| seconds.of(boot)), self.jobs);
+        let queue = Queue::new(in_order(boots, |boot| boot.likely_time()), self.jobs);
         let (tx, rx) = mpsc::channel();
         let mut found: Vec<Vec<Entry>> = boots.iter().map(|_| Vec::new()).collect();
         thread::scope(|scope| {
@@ -713,7 +676,7 @@ pub(super) fn judge(
     let boot_name = boot.name();
     let results = report.results.into_iter();
     results
-        .filter(|raw| is_told(raw, boot, options.filters_on(boot)))
+        .filter(|raw| is_told(raw, boot, &options.filters))
         .filter(|raw| !matches_any(&raw.name, &options.skip))
         .map(|raw| {
             let outcome = expected_failures.outcome(boot.kernel, boot.target, &raw);
@@ -1209,25 +1172,6 @@ mod tests {
         ] {
             assert_eq!(is_idle_bench(name, &filters), is_idle, "{name}");
         }
-    }
-
-    #[test]
-    fn linux_and_one_cpu_have_filters_of_their_own() {
-        #[derive(clap::Parser)]
-        struct Line {
-            #[command(flatten)]
-            options: Options,
-        }
-        let line = "xtask user --on-linux user::rseq --on-one-cpu ktest";
-        let mut options = <Line as clap::Parser>::parse_from(line.split(' ')).options;
-        let mut boot = disk_boot(catalog::Image::User, &[]);
-        assert_eq!(options.filters_on(&boot), ["user::rseq"]);
-        boot.kernel = Kernel::Epitaph;
-        assert_eq!(options.filters_on(&boot), ["user"]);
-        boot.cpus = 1;
-        assert_eq!(options.filters_on(&boot), ["ktest"]);
-        options.on_one_cpu.clear();
-        assert_eq!(options.filters_on(&boot), ["user"]);
     }
 
     #[test]

@@ -8,11 +8,6 @@ inputs:
   cache:
     description: The name of the builds of crates to keep, if any
     default: ""
-  kernel:
-    description: >-
-      The architecture of the kernels of which to keep what the compiler knows,
-      if any, with `-kexec` for the second one
-    default: ""
   shell:
     description: The dev shell of the flake to keep, if any
     default: ""
@@ -24,24 +19,9 @@ inputs:
 runs:
   using: composite
   steps:
-    - if: inputs.kernel != '' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: target/${{ endsWith(inputs.kernel, '-kexec') && 'other/' || '' }}*/quick/incremental
-        key: kernel-${{ inputs.kernel }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
-    - if: inputs.kernel != '' && github.ref == 'refs/heads/main'
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        KEY: kernel-${{ inputs.kernel }}-${{ runner.arch }}.${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
-      run: '"$GITHUB_ACTION_PATH/prune" "$KEY"'
-
-    # What the compiler knows of the kernels is in the entry above, which is newer.
     - if: inputs.cache != '' && github.ref == 'refs/heads/main'
       shell: /tmp/enter {0}
-      run: |
-        find target -path '*/quick/incremental' -prune -exec rm -r {} +
-        "$GITHUB_ACTION_PATH/../setup/sources" save
+      run: '"$GITHUB_ACTION_PATH/../setup/sources" save'
     - if: inputs.cache != '' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
