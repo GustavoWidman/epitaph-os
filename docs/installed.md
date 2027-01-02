@@ -77,8 +77,6 @@ The machine needs systemd-boot, a release of NixOS that has `boot.loader.systemd
 | ZFS pools, `/etc/crypttab`, `networking.bonds`, `boot.extraModulePackages`, `virtualisation.libvirtd` | Warns, as the machine runs without them |
 | `services.nfs.server` | Warns: it has NFS 4.1 and 4.2 alone and no Kerberos |
 
-The firewall is NixOS's [with nftables](nixos.md#firewall), unless `networking.firewall.extraCommands` needs iptables. Ports that a program opens for itself with rules of iptables are closed there, and belong in `networking.firewall`. The module does that for the port of Tailscale alone.
-
 Epitaph does not guard a CPU with Meltdown, such as an Intel one from before Cascade Lake, so do not run programs you do not trust on such a machine, in a container either. A line at boot says so there, and [the kernel's guards](architecture.md#leaks-of-the-cpu) has the other leaks.
 
 Secure Boot is either off or has [keys of your own](#secure-boot). [What does not work](nixos.md#what-does-not-work) applies as well.

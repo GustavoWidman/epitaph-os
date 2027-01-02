@@ -133,7 +133,8 @@ pub(crate) enum Image {
     /// The compiled NixOS system of `nixos/`. Epitaph mounts its disk
     /// directly. A service runs the tests under `userspace/tests/nixos`.
     Nixos,
-    /// A second copy of the compiled disk with a rejected firewall batch.
+    /// A second copy of the compiled disk, whose activation finds input that
+    /// it cannot use.
     NixosFallback,
     /// The activation compiler hands part of this boot to Bash.
     NixosMixed,
@@ -591,19 +592,14 @@ impl Image {
                 ),
             ],
             Self::NixosMixedBash => vec![("test-run", "mixed_activation /bin/sh /etc/test-mixed-activation\n".into())],
-            // Inject the conflict only into this disposable copy, after
-            // the build has checked the ordinary rules. The second create
-            // fails with EEXIST and must roll back the whole batch.
             Self::NixosFallback => vec![
-                ("test-firewall-conflict.nft", "create table inet conflict\ncreate table inet conflict\n".into()),
                 ("test-users-invalid.json", r#"{"users":false}"#.into()),
                 ("test-users-fallback.sh", include_str!("../../../../tests/nixos/users-fallback.sh").into()),
                 ("test-homes-stuck", String::new()),
                 ("test-home-fallback.sh", include_str!("../../../../tests/nixos/home-fallback.sh").into()),
                 (
                     "test-run",
-                    "firewall_fallback /bin/sh /tests/firewall.sh fallback\n\
-                     users_fallback /bin/sh /etc/test-users-fallback.sh\n\
+                    "users_fallback /bin/sh /etc/test-users-fallback.sh\n\
                      home_fallback /bin/sh /etc/test-home-fallback.sh\n".into(),
                 ),
             ],
@@ -795,7 +791,6 @@ impl Image {
             ],
             Self::NixosMixedBash => vec!["nixos::mixed_activation".into()],
             Self::NixosFallback => vec![
-                "nixos::firewall_fallback".into(),
                 "nixos::users_fallback".into(),
                 "nixos::home_fallback".into(),
             ],

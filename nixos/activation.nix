@@ -142,11 +142,7 @@ let
         assertion = mounts ? result;
         message = "Cycle in boot.specialFileSystems.";
       }
-    ] ++ lib.optional (!cfg.iptables && (!config.networking.nftables.enable || config.networking.firewall.backend != "nftables")) {
-      assertion = false;
-      message = if cfg.strict then "Compiled activation requires the nftables firewall backend."
-        else "Direct activation requires nftables or the stock nft-backed iptables firewall service.";
-    };
+    ];
   stageReasons = map (a: a.message) (lib.filter (a: !a.assertion) stageChecks);
   checks = home.assertions ++ [
       {
@@ -260,7 +256,6 @@ let
     '';
     postBoot = if !postBoot then null else bootScript "post-boot-commands"
       config.boot.postBootCommands;
-    firewall = if cfg.iptables then "iptables" else "nftables";
     inherit (home) homes;
     inherit usersSpec legacyBinsh;
     users = map (u: { inherit (u) name home createHome; }) users;

@@ -363,7 +363,7 @@ An unsupported line sends the whole configuration to the packaged command. Stric
 
 The generation compiler reads the system's `tmpfiles.d` files in filename order. For each name the first file wins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the systemd package's `lib` directory. A link to `/dev/null` masks a lower-priority file. NixOS collects package rules and `systemd.tmpfiles.rules` under `/etc/tmpfiles.d`. Only files supplied by the generation are available at build time. Files written later under `/run` or added by hand do not change the compiled plan.
 
-PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs while the firewall loads, before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
+PID 1 applies these rules on every boot after mounting the special filesystems, installing accounts and selecting the machine ID. This runs before the first service transaction. It repeats the two create-only passes for `/dev`, then removes and creates outside `/dev`. Rechecking persistent paths even when the activation stamp matches restores missing state and permissions before services use them. It also runs boot-only removal and truncation rules on every boot.
 
 A rule under a later mount sends the set to the regular tmpfiles services, which can wait for that mount. For globs the compiler checks the literal prefix before the first pattern character. In strict mode such a rule or an activation target hidden by a later mount fails the build.
 
@@ -373,33 +373,7 @@ To leave selected files to the original three services, list them by basename, f
 
 ### Firewall
 
-Compiled activation defaults to nftables. The `firewall` line in `/run/current-system/epitaph-activation-report` identifies the selected path and its reason.
-
-#### iptables
-
-Mixed activation can boot directly with the enabled NixOS firewall, the default nft-backed `pkgs.iptables` and the stock `firewall.service`. Keep `networking.firewall.extraCommands`, `extraStopCommands` and `extraPackages` as usual. Epitaph selects this path when these commands require iptables or when you set `networking.nftables.enable = false;`. Other packages, including iptables-legacy, modified firewall services and unrecognized backends use stage 2. Strict activation still requires nftables.
-
-PID 1 installs the restrictive `inet epitaph-fallback` table described below before dispatching any units. If that fails, it inhibits unit starts. The manager starts `firewall.service` through `sysinit.target` with its regular prerequisites. The service removes the temporary table only after the upstream start script succeeds. A skipped or failed start leaves the temporary policy in place. There is no completed `nftables.service` or saved nftables deletion file on this path.
-
-At boot the start script is a [service program](#service-scripts) which applies its constant rules in one batch. Commands in `extraCommands` that the build does not understand run after the batch in their place, and later rules for the same tables run one by one.
-
-The service reinstalls the temporary policy before each start and reload. A generation switch reloads a changed `firewall.service` because NixOS sets `reloadIfChanged`. This can interrupt new connections. An unsuccessful reload can remove the iptables rules, so the temporary policy stays in place on failure. After repairing the rules, run `systemctl reload firewall` for an active service or `systemctl start firewall` for a failed start.
-
-Stopping an active service runs the upstream stop script and then removes any remaining fallback table. This also applies when a switch drops the service, for example when disabling the firewall or changing to nftables. A service that failed to start at boot has no stop script to run during the switch. In that case the fallback can still block new connections after the switch. Once you have verified the replacement policy or intend to allow inbound traffic, remove the table as root with `/run/booted-system/epitaph-firewall/nft delete table inet epitaph-fallback`.
-
-#### nftables
-
-The generation's `epitaph-firewall/ruleset.nft` comes from the NixOS nftables module. It includes the firewall's `inet nixos-fw` table when the firewall is enabled, the enabled `networking.nftables.tables` and `networking.nftables.ruleset`. On Linux build hosts the usual NixOS ruleset check runs by default. Other hosts can check the structure of the generated file but cannot run the Linux Kernel Library check.
-
-To use this backend, replace iptables shell commands in `networking.firewall.extraCommands` and `extraStopCommands`. Use `networking.firewall.extraInputRules`, `extraForwardRules` or `extraReversePathFilterRules` for rules in the firewall's chains. For separate tables use `networking.nftables.tables` so NixOS removes them on reload and stop.
-
-A program that opens a port with a rule of iptables does not get through this firewall: the table `inet nixos-fw` drops what its own list has not, whatever another table accepts. tailscaled is one of them, so with this backend the module sets `services.tailscale.openFirewall`, unless the configuration does. Without that port other machines of the tailnet reach this one through a relay until it has sent them something itself. tailscaled also accepts all that comes from the tailnet, for which the firewall needs `networking.firewall.trustedInterfaces = [ "tailscale0" ];` or the ports in `networking.firewall.interfaces.tailscale0`.
-
-On every boot, even when the activation stamp matches, PID 1 starts `nft -f` directly after activation. While it runs, the manager prepares its filesystems, sockets and unit dependency graph. Before dispatching any unit the manager collects the exit status and logs both output streams. On success it records `nftables.service` as active (exited). Neither firewall service needs a start job. PID 1 saves the generation's deletion commands in `/run/nftables/deletions.nft` so `systemctl reload nftables` and `nixos-rebuild switch` use the normal NixOS service commands. The usual `networking.nftables.flushRuleset` setting still applies. Leave it off to preserve unrelated tables on reload.
-
-If the configured rules fail, PID 1 logs the error, marks `nftables.service` failed and loads `epitaph-firewall/fallback.nft`. The `inet epitaph-fallback` table drops forwarded traffic and new inbound connections. It accepts loopback and established or related traffic, and leaves outbound traffic unrestricted. Boot continues with local login and logging available. Repair the configuration from the console and run `systemctl start nftables` once the corrected unit is installed. NixOS removes the fallback table in the same transaction that loads the replacement rules, so an unsuccessful retry leaves protection in place.
-
-If neither ruleset can be installed, PID 1 retains its local control sockets and journal but refuses all unit starts for that boot. Even a service with no network dependencies can open a port. This also prevents login services from starting. Boot a working generation to recover.
+The firewall is the one of the configuration, and its unit sets it up at boot as with systemd: `firewall.service` with iptables, which is NixOS's default, or `nftables.service` with `networking.nftables.enable = true;`. The start script of `firewall.service` is a [service program](#service-scripts) which applies its constant rules in one batch. Commands in `networking.firewall.extraCommands` that the build does not understand run after the batch in their place, and later rules for the same tables run one by one.
 
 ## Journal files
 

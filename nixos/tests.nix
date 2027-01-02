@@ -3,13 +3,8 @@
 # up and then switch it off.
 { config, extendModules, foreignPkgs, lib, pkgs, ... }:
 let
-  # Exercise both backends regardless of which one protected the boot.
-  compiled = config.boot.epitaph.compiled.enable or false;
-  nativeFirewall = compiled && config.networking.nftables.enable;
-  iptables = extendModules {
-    modules = [ { boot.epitaph.compiled.enable = lib.mkForce false; } ];
-  };
-  other = extendModules {
+  # The machine with the other firewall of NixOS.
+  nftables = extendModules {
     modules = [
       {
         networking.nftables.enable = true;
@@ -167,20 +162,8 @@ in
   };
   # The programs that start it, a line each.
   environment.etc."reference-tmpfiles".source = "${pkgs.systemd}/bin/systemd-tmpfiles";
-  environment.etc."firewall-nftables" = lib.mkIf (!compiled || nativeFirewall) {
-    text = lib.concatLines (if compiled then config else other.config).systemd.services.nftables.serviceConfig.ExecStart;
-  };
-  # Only the fallback test disk carries a matching file. Its deliberately
-  # conflicting commands are added after the ordinary ruleset check.
-  networking.nftables.extraDeletions = lib.mkIf nativeFirewall ''
-    include "/etc/test-firewall-*.nft"
-  '';
-  # Install the iptables unit for the test to start by hand, with no
-  # sysinit.target.wants link on the compiled disk.
-  systemd.units."firewall.service" = lib.mkIf nativeFirewall {
-    inherit (iptables.config.systemd.units."firewall.service") text;
-  };
-
+  environment.etc."firewall-nftables".text =
+    lib.concatLines nftables.config.systemd.services.nftables.serviceConfig.ExecStart;
   # Keep the other architecture's loader and libc with its uname, off PATH.
   environment.etc."foreign/uname" = lib.mkIf (config.boot.epitaph.translator.enable or false) {
     source = "${foreignPkgs.coreutils}/bin/uname";
@@ -486,7 +469,7 @@ in
       Type = "oneshot";
       # Bash reads its uid on startup. Only the compiled image can skip
       # that call, proving the script was replaced even after final exec.
-      SystemCallFilter = [ ("~pipe2" + lib.optionalString compiled " getuid") ];
+      SystemCallFilter = [ ("~pipe2" + lib.optionalString (config.boot.epitaph.compiled.enable or false) " getuid") ];
       StandardOutput = "truncate:/run/program-filtered";
     };
     script = ''

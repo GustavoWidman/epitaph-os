@@ -42,7 +42,7 @@ class Activation(unittest.TestCase):
         head = HEAD.replace("@tools@", str(self.tools))
         spec = dict(
             strict=False, stageReasons=[], servicesReport={}, afterBoot=[], anchors=[], homes=[], mountPoints=[],
-            stock=False, emptyScript=head + FOOT, template=str(self.root / "template"), firewall="nftables",
+            stock=False, emptyScript=head + FOOT, template=str(self.root / "template"),
             hostResolv=None, postBoot=None, wrappers=None, agenix=None, sh=None, env=None, modprobe=None, firmware=None,
             usersSpec=None, etc=str(self.root / "etc"), capabilities=str(self.root / "capabilities"),
             vendorTmpfiles=str(self.root / "rules"), vendorSysctl=str(self.root / "rules"), sysctl="sysctl",

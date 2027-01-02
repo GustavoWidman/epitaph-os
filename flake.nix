@@ -28,6 +28,9 @@
           modules = modules ++ [
             {
               _module.args.foreignPkgs = nixpkgs.legacyPackages.${foreign};
+              # nixpkgs checks the rules with a Linux that runs as a library.
+              networking.nftables.checkRuleset =
+                nixpkgs.lib.mkDefault nixpkgs.legacyPackages.${system}.stdenv.hostPlatform.isLinux;
             }
           ];
         };

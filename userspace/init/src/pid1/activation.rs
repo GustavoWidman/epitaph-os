@@ -5,24 +5,20 @@ use super::{Event, Init, Spawn, Task};
 use crate::sys;
 use activation::home::Outcome;
 use activation::sysctl::Sysctl;
-use activation::Firewall;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::Path;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 use unit::config::{program as script, service::Type, Body};
 use unit::manager::Role;
 use unit::mount;
-use unit::name::Name;
 use unit::value::Exit;
 use unit::words::Environment;
 
 const STORE: &str = "/nix/store";
-
-const DELETIONS: &str = "/run/nftables/deletions.nft";
 
 /// Decrypts agenix's secrets in one process, beside the manager.
 const DECRYPT: &str = "/usr/lib/epitaph/agenix-decrypt";
@@ -36,14 +32,9 @@ pub(super) struct Pending {
     /// How long the manifest took to apply, for the log.
     pub timing: Option<String>,
     pub residual: Option<String>,
-    pub firewall: Firewall,
-    directory: PathBuf,
-    child: io::Result<Child>,
 }
 
-/// Apply the manifest and load the firewall from the same generation.
-/// A failed installation is retried on the next boot. Still attempt the
-/// firewall, since it decides whether it is safe to start units.
+/// Applies the manifest. A failed installation is retried on the next boot.
 pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some("--epitaph-activation".as_ref()) {
@@ -128,25 +119,10 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
             (None, None, None)
         }
     };
-    let directory = system.join("epitaph-firewall");
-    let child = match plan.firewall {
-        Firewall::Iptables => load(&directory, "fallback.nft"),
-        Firewall::Nftables => {
-            let child = load(&directory, "ruleset.nft");
-            // Preserve the current generation's cleanup for the first reload.
-            if let Err(error) = save_deletions(&directory) {
-                problems.push(format!("cannot save nftables deletions: {error}"));
-            }
-            child
-        }
-    };
     Ok(Some(Pending {
         timing,
         residual,
         homes,
-        firewall: plan.firewall,
-        directory,
-        child,
         tmpfiles,
         sysctl,
     }))
@@ -164,16 +140,6 @@ fn timing(total: Duration, secrets: Option<(usize, Duration)>) -> String {
         ),
         None => format!("applied the activation manifest in {:.2} ms", ms(total)),
     }
-}
-
-fn load(directory: &Path, file: &str) -> io::Result<Child> {
-    Command::new(directory.join("nft"))
-        .arg("-f")
-        .arg(directory.join(file))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
 }
 
 impl Init {
@@ -250,65 +216,6 @@ impl Init {
         });
         Some(Event::OneshotFinished { unit, success })
     }
-
-    /// Called before the event loop can reap any children. wait_with_output
-    /// drains both pipes even when one fills before the other.
-    fn wait_firewall(&mut self, name: &Name, child: io::Result<Child>) -> io::Result<()> {
-        let output = child?.wait_with_output()?;
-        for (priority, bytes) in [(6, output.stdout), (3, output.stderr)] {
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                self.say(Some(name), priority, line);
-            }
-        }
-        if !output.status.success() {
-            return Err(io::Error::other(format!("nft: {}", output.status)));
-        }
-        Ok(())
-    }
-
-    pub(super) fn record_firewall(&mut self, pending: Pending) -> io::Result<()> {
-        if pending.firewall == Firewall::Iptables {
-            // Only the temporary policy is in force. Leave the start job
-            // and all its dependencies to the normal boot transaction.
-            return self.wait_firewall(&Name::new("firewall.service"), pending.child);
-        }
-        let name = Name::new("nftables.service");
-        let result = self.wait_firewall(&name, pending.child);
-        if !self.manager.completed_oneshot(&name, result.is_ok()) {
-            self.say(Some(&name), 3, "expected a persistent oneshot service");
-        }
-        if let Err(error) = result {
-            self.say(
-                Some(&name),
-                3,
-                format!("cannot load the configured rules: {error}. Loading the fallback firewall"),
-            );
-            self.wait_firewall(&name, load(&pending.directory, "fallback.nft"))?;
-            // NixOS includes these deletions in the same transaction as
-            // replacement rules. A failed retry keeps the fallback intact.
-            if let Err(error) = save_fallback() {
-                self.say(
-                    Some(&name),
-                    3,
-                    format!("cannot save fallback deletions: {error}"),
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-fn save_deletions(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all("/run/nftables")?;
-    fs::write(DELETIONS, fs::read(directory.join("deletions.nft"))?)
-}
-
-fn save_fallback() -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(DELETIONS)?;
-    file.write_all(b"\ntable inet epitaph-fallback\ndelete table inet epitaph-fallback\n")
 }
 
 fn apply(

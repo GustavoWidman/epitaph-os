@@ -986,7 +986,6 @@ pub struct Manager<F> {
     loader: Loader<F>,
     /// Whether a call changed unit files since the last reload.
     files_changed: bool,
-    starts_inhibited: bool,
     client_environment: crate::words::Environment,
     /// Whether it was announced that a reload is on the way.
     reloading: bool,
@@ -1051,7 +1050,6 @@ impl<F: Files> Manager<F> {
             loader,
             files_changed: false,
             inherited: [(INFINITY, INFINITY); LIMITS.len()],
-            starts_inhibited: false,
             client_environment: BTreeMap::new(),
             reloading: false,
             units: Table::new(),
@@ -1140,12 +1138,6 @@ impl<F: Files> Manager<F> {
     /// has none to tell.
     pub fn set_ping(&mut self, ping: Option<Ping>) {
         self.ping = ping;
-    }
-
-    /// Keep the control plane alive after a failed boot prerequisite. This
-    /// applies equally to the initial transaction and later activation.
-    pub fn inhibit_starts(&mut self) {
-        self.starts_inhibited = true;
     }
 
     pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
@@ -2226,9 +2218,6 @@ impl<F: Files> Manager<F> {
 
     /// Begins to start a unit whose job may run.
     fn start(&mut self, unit: UnitId) -> Result<(), JobResult> {
-        if self.starts_inhibited {
-            return Err(JobResult::Dependency);
-        }
         match self.active(unit) {
             Active::Active | Active::Reloading => return Err(JobResult::Done),
             _ if self.units[unit].checking => return Ok(()),
