@@ -92,15 +92,15 @@
         # nixpkgs and a build of it along.
         surtr =
           let
-            version = "0.4.0";
+            version = "0.4.1";
             program = name: hash: pkgs.fetchurl {
               url = "https://github.com/GustavoWidman/surtr/releases/download/v${version}/${name}";
               inherit hash;
             };
           in
           {
-            x86_64 = program "surtrx64.efi" "sha256-pyD3uuGhUfeHHwdzTLtxNAMiSTUxTXBaO0b9VF1LRNs=";
-            aarch64 = program "surtraa64.efi" "sha256-nAenRweOJu1HXj2ltPflXsPbiM9c5QxExok96S+QzNw=";
+            x86_64 = program "surtrx64.efi" "sha256-6NnB1XMWALCho2jjfpIQaJ1BVC0Ltbosx+XpLsfZbYY=";
+            aarch64 = program "surtraa64.efi" "sha256-aazGTv405M1U8vIpVImLsyRcSHZqz+tEbXSknnD5DsU=";
           };
         busybox = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
