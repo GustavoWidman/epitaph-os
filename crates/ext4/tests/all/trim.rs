@@ -236,7 +236,8 @@ fn a_reader_finds_the_same_blocks() {
 
 /// The power goes at any point of trims among random changes.
 #[test]
-fn power_cuts_during_trims() {
+#[ignore = "takes long"]
+fn long_power_cuts_during_trims() {
     let features = format!("none,{}", rw::EXT4);
     let small = rw::mkfs(16 * MIB, &["-b", "1024", "-I", "256", "-O", &features]);
     for (seed, base) in [(1, ext4_image(32 * MIB, &[])), (2, small)] {

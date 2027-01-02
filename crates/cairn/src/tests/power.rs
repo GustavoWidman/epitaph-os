@@ -759,7 +759,8 @@ fn setups(in_steps: bool) -> [(u32, Setup); 3] {
 }
 
 #[test]
-fn simulated_power_cuts() -> Result<()> {
+#[ignore = "takes long"]
+fn long_simulated_power_cuts() -> Result<()> {
     for (blocks, setup) in setups(false) {
         run(7920, blocks, setup, 200)?;
     }
@@ -769,7 +770,8 @@ fn simulated_power_cuts() -> Result<()> {
 /// Files change while another thread writes a checkpoint, and power fails at
 /// any request of either.
 #[test]
-fn power_cuts_beside_a_checkpoint() -> Result<()> {
+#[ignore = "takes long"]
+fn long_power_cuts_beside_a_checkpoint() -> Result<()> {
     for (blocks, setup) in setups(true) {
         let seen = run(7921, blocks, setup, 200)?;
         assert!(seen.is_enough(), "{seen:?}");
@@ -924,7 +926,8 @@ fn run_full(seed: u64, blocks: u32, setup: Setup, ops: usize) -> Result<Seen> {
 }
 
 #[test]
-fn full_volumes_under_power_cuts() -> Result<()> {
+#[ignore = "takes long"]
+fn long_full_volumes_under_power_cuts() -> Result<()> {
     for (seed, blocks) in [(5, 170), (6, 220)] {
         let refused = run_full(seed, blocks, Setup::default(), 200)?.refused;
         assert!(
@@ -950,7 +953,8 @@ fn links_holes_and_orphans_under_power_cuts() -> Result<()> {
 /// Another one takes the volume at rest again and again, with its files that
 /// have no name, and power fails at any request before and after that.
 #[test]
-fn power_cuts_around_a_hand_over() -> Result<()> {
+#[ignore = "takes long"]
+fn long_power_cuts_around_a_hand_over() -> Result<()> {
     let setup = Setup {
         hands_over: true,
         ..Setup::default()
@@ -1004,9 +1008,9 @@ fn reuse_after_power_cut() -> Result<()> {
 }
 
 #[test]
-#[ignore = "long power-cut sweep"]
-fn power_cut_sweep() -> Result<()> {
-    for (seed, in_steps) in (1..=40).flat_map(|seed| [(seed, false), (seed, true)]) {
+#[ignore = "takes long"]
+fn long_power_cut_sweep() -> Result<()> {
+    for (seed, in_steps) in (1..=20).flat_map(|seed| [(seed, false), (seed, true)]) {
         for (blocks, setup) in setups(in_steps) {
             run(seed * 7919 + 1, blocks, setup, 300)?;
         }

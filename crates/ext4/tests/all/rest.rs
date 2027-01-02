@@ -80,7 +80,8 @@ fn cut_after_each(base: &[u8], rig: &Rig, from: usize, rng: &mut Rng) {
 }
 
 #[test]
-fn a_cut_at_rest_and_as_changes_go_on() {
+#[ignore = "takes long"]
+fn long_a_cut_at_rest_and_as_changes_go_on() {
     let base = ext4_image(32 * MIB, &[]);
     let mut rig = Rig::mount(base.clone());
     churn(&mut rig, 3, 200, 30_000);

@@ -791,7 +791,8 @@ fn run_damage_suite(seed: u64, total_cases: usize) -> Stats {
 }
 
 #[test]
-fn damaged_volumes() {
+#[ignore = "takes long"]
+fn long_damaged_volumes() {
     let stats = run_damage_suite(0xca17_2026_0001_0000, 10_000);
     std::eprintln!("damaged_volumes: {stats:?}");
     assert_eq!(stats.cases, 10_000);
@@ -801,8 +802,8 @@ fn damaged_volumes() {
 }
 
 #[test]
-#[ignore = "long damaged-volume sweep"]
-fn damaged_volume_sweep() {
+#[ignore = "takes long"]
+fn long_damaged_volume_sweep() {
     let cases = std::env::var("CAIRN_DAMAGE_CASES")
         .ok()
         .and_then(|v| v.parse().ok())

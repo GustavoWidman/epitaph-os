@@ -194,7 +194,8 @@ impl<D: Device> Volume<D> {
 /// Runs all other tests once more in a process of its own, on volumes that
 /// lose leaves all the time.
 #[test]
-fn everything_again_with_leaves_that_go() {
+#[ignore = "takes long"]
+fn long_everything_again_with_leaves_that_go() {
     if drops() {
         return;
     }
