@@ -228,8 +228,8 @@ machine the first time, since nothing here can end a hang in the firmware.
 userspace tests also run on the linux kernel of nixpkgs, so a test that fails there is a broken test and
 not an epitaph bug. some boots pull the plug in the middle of a write and check that every fsync'd file
 is still there. nothing needs a display or a person at the keyboard, and macos works as well as linux.
-every pull request runs all of it on epitaph for both architectures. [docs/testing.md](docs/testing.md) says how
-to run a part of it, how to add a test and how to time both kernels on your machine.
+a pull request boots epitaph on x86_64 and looks at aarch64, and every night runs the rest.
+[docs/testing.md](docs/testing.md) says how to run a part of it, how to add a test and how to time both kernels on your machine.
 
 ## where to read on
 
