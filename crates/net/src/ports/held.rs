@@ -6,7 +6,10 @@
 //! datagram sockets with a peer, which are among the [`peers`](super::peers).
 
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::net::{IpAddr, SocketAddr};
+use core::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::Range,
+};
 
 /// What the holder of a port has of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,6 +180,18 @@ impl Counts {
         }
     }
 
+    /// Whether one is of the `SO_REUSEPORT` group of `hold`.
+    fn has_of_group(&self, hold: &Hold) -> bool {
+        match self {
+            Counts::None => false,
+            Counts::One(held, _) => held.is_grouped_with(hold),
+            Counts::Many(counts) => [false, true].into_iter().any(|reuseaddr| {
+                let same = Hold { reuseaddr, ..*hold };
+                hold.reuseport && counts.contains_key(&same)
+            }),
+        }
+    }
+
     fn holds(&self) -> impl Iterator<Item = &Hold> {
         let (one, many) = match self {
             Counts::None => (None, None),
@@ -189,7 +204,9 @@ impl Counts {
 
 /// The holders of one port.
 pub struct Holders<S> {
-    /// In the order in which they came.
+    /// By the address, as a port can have very many with one each, and a packet
+    /// is for few of them: first those with either wildcard, which both can take
+    /// IPv4 traffic. Those with one address are in the order in which they came.
     sockets: Vec<Holder<S>>,
     connections: Counts,
 }
@@ -242,8 +259,26 @@ impl<S> Holders<S> {
         &mut self.sockets
     }
 
+    /// The last of those with its address.
     pub fn add(&mut self, holder: Holder<S>) {
-        self.sockets.push(holder);
+        let end = self.places_at(holder.hold.addr).end;
+        self.sockets.insert(end, holder);
+    }
+
+    /// Where the sockets with `addr` are in the list, or those with a wildcard.
+    fn places_at(&self, addr: IpAddr) -> Range<usize> {
+        let key = |addr: IpAddr| (!addr.is_unspecified()).then_some(addr);
+        let before = |held: &Holder<S>| key(held.hold.addr) < key(addr);
+        let start = self.sockets.partition_point(before);
+        let same = |held: &Holder<S>| key(held.hold.addr) == key(addr);
+        start..start + self.sockets[start..].partition_point(same)
+    }
+
+    /// The sockets that can take traffic to `dst`: those with the address itself,
+    /// and those with a wildcard.
+    fn near(&self, dst: IpAddr) -> [&[Holder<S>]; 2] {
+        const ANY: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        [dst, ANY].map(|addr| &self.sockets[self.places_at(addr)])
     }
 
     /// Takes out the socket that `is` the one that is meant.
@@ -281,7 +316,8 @@ impl<S> Holders<S> {
             self.sockets[place].hold.listening = false;
         } else if new.listening && !old.listening || new.addr != old.addr {
             // It counts who came last to listen or to an address.
-            self.sockets[place..].rotate_left(1);
+            let holder = self.sockets.remove(place);
+            self.add(holder);
         }
         !is_taken
     }
@@ -300,11 +336,23 @@ impl<S> Holders<S> {
         dst: IpAddr,
         src: SocketAddr,
         index: Option<u32>,
-        turn: impl FnOnce() -> u64,
+        turn: impl Fn() -> u64,
         eligible: impl Fn(&Hold) -> bool,
     ) -> Option<&S> {
-        let before = self.sockets.iter().rev().filter(|held| !held.is_behind());
-        let behind = self.sockets.iter().filter(|held| held.is_behind());
+        let mut near = self.near(dst).into_iter();
+        near.find_map(|sockets| self.find_among(sockets, (dst, src, index), &turn, &eligible))
+    }
+
+    /// The same for `sockets`, which have one address or a wildcard.
+    fn find_among<'a>(
+        &self,
+        sockets: &'a [Holder<S>],
+        (dst, src, index): (IpAddr, SocketAddr, Option<u32>),
+        turn: impl Fn() -> u64,
+        eligible: impl Fn(&Hold) -> bool,
+    ) -> Option<&'a S> {
+        let before = sockets.iter().rev().filter(|held| !held.is_behind());
+        let behind = sockets.iter().filter(|held| held.is_behind());
         let mut best: Option<(Rank, &Holder<S>)> = None;
         // How many of the best one's group take turns, if the group gets it.
         let mut sharers = 0;
@@ -322,7 +370,7 @@ impl<S> Holders<S> {
             }
             best = Some((rank, holder));
             sharers = match holder.remote {
-                None if holder.hold.reuseport => self.sharers(&holder.hold),
+                None if holder.hold.reuseport => self.sharers(sockets, &holder.hold),
                 _ => 0,
             };
         }
@@ -330,20 +378,18 @@ impl<S> Holders<S> {
         if sharers == 0 {
             return Some(&holder.socket);
         }
-        let mut group =
-            (self.sockets.iter()).filter(|held| held.hold.is_grouped_with(&holder.hold));
+        let mut group = (sockets.iter()).filter(|held| held.hold.is_grouped_with(&holder.hold));
         let next = group.nth((turn() % sharers) as usize);
         next.map(|held| &held.socket)
     }
 
-    /// How many sockets have the port with `hold`, or none if one of them is
-    /// connected.
-    fn sharers(&self, hold: &Hold) -> u64 {
-        let mut connections = self.connections.holds();
-        if connections.any(|held| held.is_grouped_with(hold)) {
+    /// How many of `sockets` have the port with `hold`, or none if one that has
+    /// it is connected.
+    fn sharers(&self, sockets: &[Holder<S>], hold: &Hold) -> u64 {
+        if self.connections.has_of_group(hold) {
             return 0;
         }
-        let mut group = (self.sockets.iter()).filter(|held| held.hold.is_grouped_with(hold));
+        let mut group = (sockets.iter()).filter(|held| held.hold.is_grouped_with(hold));
         let count = group.try_fold(0, |count, held| held.remote.is_none().then(|| count + 1));
         count.unwrap_or(0)
     }
@@ -352,18 +398,14 @@ impl<S> Holders<S> {
     /// `dst` by the interface `index`.
     pub fn recipients(&self, dst: IpAddr, src: SocketAddr, index: u32) -> impl Iterator<Item = &S> {
         let gets = move |holder: &&Holder<S>| holder.gets(dst, src, index);
-        let got = self.sockets.iter().filter(gets);
+        let got = self.near(dst).into_iter().flatten().filter(gets);
         got.map(|holder| &holder.socket)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeSet,
-        net::{Ipv4Addr, Ipv6Addr},
-        vec::Vec,
-    };
+    use std::{cell::Cell, collections::BTreeSet, net::Ipv6Addr, vec::Vec};
 
     use super::*;
 
@@ -479,6 +521,39 @@ mod tests {
         assert_eq!(found(&holders, 3), Some(0));
         holders.update(|&socket| socket == 0, |held| held.remote = Some(peer(2)));
         assert_eq!(found(&holders, 3), Some(3));
+    }
+
+    /// A packet passes over the sockets with other addresses, bound or connected,
+    /// however many a program has on the port.
+    #[test]
+    fn other_addresses_are_passed_over() {
+        let share = |addr| Hold {
+            reuseport: true,
+            ..hold(addr)
+        };
+        let mut holders = Holders::default();
+        for number in 0..1000_u32 {
+            let elsewhere = IpAddr::V4(Ipv4Addr::from(0x7f00_0000 + number));
+            holders.add(holder(share(elsewhere), number));
+            holders.count(share(elsewhere));
+        }
+        for (socket, addr) in [(1000, ANY), (1001, HERE)] {
+            holders.add(holder(share(addr), socket));
+            let looked = Cell::new(0);
+            let look = |_: &Hold| {
+                looked.set(looked.get() + 1);
+                true
+            };
+            assert_eq!(holders.find(HERE, peer(1), None, || 0, look), Some(&socket));
+            assert_eq!(looked.get(), 1);
+        }
+        let group: Vec<_> = holders.recipients(HERE, peer(1), 7).collect();
+        assert_eq!(group, [&1001, &1000]);
+        holders.update(|&socket| socket == 1001, |held| held.hold.addr = ANY);
+        assert_eq!(
+            holders.find(HERE, peer(1), None, || 1, |_| true),
+            Some(&1001)
+        );
     }
 
     #[test]
