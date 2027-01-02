@@ -6,7 +6,6 @@ pub mod agenix;
 mod binsh;
 pub mod home;
 mod identity;
-pub mod prefetch;
 pub mod sysctl;
 
 use identity::{Id, Lookup};

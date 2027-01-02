@@ -49,8 +49,6 @@ grep -q 'hook input .*policy drop' /run/activation-firewall
 system=/run/current-system
 grep -q '^barriers=systemd$' "$system/epitaph-manager"
 grep -E '^firewall[[:space:]]+service.*iptables' "$system/epitaph-activation-report"
-grep -F "$(readlink -f "$system/epitaph-firewall/nft") " "$system/epitaph-prefetch"
-grep -F "$(readlink -f "$system/sw/bin/iptables") " "$system/epitaph-prefetch"
 test ! -e "$system/etc/systemd/system/nftables.service"
 test ! -e "$system/epitaph-firewall/ruleset.nft"
 test ! -e "$system/epitaph-firewall/deletions.nft"

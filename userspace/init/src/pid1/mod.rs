@@ -24,7 +24,6 @@ mod networks;
 mod pam;
 mod paths;
 mod perform;
-mod prefetch;
 mod pressure;
 mod privileges;
 mod processes;
@@ -127,7 +126,6 @@ enum Source {
     Generators(PipeReader),
     Syslog(OwnedFd),
     Native(OwnedFd),
-    Prefetch(File),
     /// The answer of the child for a call about unit files.
     FileCall(Box<file_calls::Report>),
     Kernel(File),
@@ -768,7 +766,7 @@ impl Init {
             Source::Paths(_, paths) | Source::Udev(paths) | Source::Zone(paths) => {
                 (paths.descriptor(), libc::EPOLLIN)
             }
-            Source::Kernel(file) | Source::Prefetch(file) => (file, libc::EPOLLIN),
+            Source::Kernel(file) => (file, libc::EPOLLIN),
             Source::FileCall(report) => (report.as_ref(), libc::EPOLLIN),
             Source::Mounts(file) | Source::Swaps(file) | Source::Freezer { events: file, .. } => {
                 (file, libc::EPOLLPRI)
@@ -1118,15 +1116,6 @@ impl Init {
                         break;
                     }
                 }
-            }
-            Source::Prefetch(file) => {
-                use std::io::Read;
-                let mut message = String::new();
-                let _ = file.read_to_string(&mut message);
-                if !message.is_empty() {
-                    self.say(None, 6, message);
-                }
-                keep = false;
             }
             Source::FileCall(report) => keep = report.read(),
             Source::Kernel(file) => {

@@ -36,7 +36,6 @@ pub(super) struct Pending {
     /// How long the manifest took to apply, for the log.
     pub timing: Option<String>,
     pub residual: Option<String>,
-    prefetch: Option<fs::File>,
     pub firewall: Firewall,
     directory: PathBuf,
     child: io::Result<Child>,
@@ -96,7 +95,6 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
             system.display()
         )
     });
-    let prefetch = super::prefetch::start(&system).ok();
     let mut secrets = None;
     let mut homes = activation::home::Results::new();
     let (tmpfiles, sysctl, timing) = match apply(&system, digest, &mut plan, &mut secrets, problems)
@@ -130,7 +128,6 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
             (None, None, None)
         }
     };
-    let prefetch = prefetch.map(super::prefetch::Pending::activated);
     let directory = system.join("epitaph-firewall");
     let child = match plan.firewall {
         Firewall::Iptables => load(&directory, "fallback.nft"),
@@ -147,7 +144,6 @@ pub(super) fn activate(problems: &mut Vec<String>) -> io::Result<Option<Pending>
         timing,
         residual,
         homes,
-        prefetch,
         firewall: plan.firewall,
         directory,
         child,
@@ -271,9 +267,6 @@ impl Init {
     }
 
     pub(super) fn record_firewall(&mut self, pending: Pending) -> io::Result<()> {
-        if let Some(reader) = pending.prefetch {
-            let _ = self.add(super::Source::Prefetch(reader));
-        }
         if pending.firewall == Firewall::Iptables {
             // Only the temporary policy is in force. Leave the start job
             // and all its dependencies to the normal boot transaction.

@@ -85,14 +85,9 @@ in
   systemd.services.tests.after = lib.mkIf (!server && config.boot.epitaph.compiled.enable)
     [ "epitaph-after-boot.service" ];
 
-  # Prefetch is opt-in. The x86_64 machines boot with it so the suites
-  # cover both settings, and aarch64 keeps the default.
-  boot.epitaph.compiled.prefetch = lib.mkDefault pkgs.stdenv.hostPlatform.isx86_64;
   environment.etc."test-home-packages" = lib.mkIf (config ? home-manager.users.writer) {
     text = "${ownPackages.generation} ${ownPackages.partial}\n";
   };
-  environment.etc."test-prefetch".text =
-    if config.boot.epitaph.compiled.prefetch then "on" else "off";
   system.checks = lib.mkIf config.boot.epitaph.compiled.enable [
     (lib.mkIf (config ? home-manager.users.reader) (pkgs.runCommandLocal "test-home-mounts" {
       nativeBuildInputs = with pkgs.buildPackages; [ python3 openssl jq shfmt ];
@@ -125,17 +120,6 @@ in
         cp ${../tests/nixos + "/${name}.py"} ${name}.py
       '') tests}
       PYTHONPATH=nixos python3 -m unittest ${toString tests}
-      touch "$out"
-    '')
-    (pkgs.runCommandLocal "test-prefetch" {
-      nativeBuildInputs = [ (pkgs.buildPackages.python3.withPackages (p: [ p.pyelftools ])) ];
-      PREFETCH_NFT = "${pkgs.nftables}/bin/nft";
-      PREFETCH_SYSCTL = "${pkgs.systemd}/lib/systemd/systemd-sysctl";
-    } ''
-      mkdir nixos
-      cp ${./prefetch.py} nixos/prefetch.py
-      cp ${../tests/nixos/test_prefetch.py} test_prefetch.py
-      python3 -m unittest test_prefetch
       touch "$out"
     '')
     (pkgs.runCommandLocal "test-compiled-units" { } ''

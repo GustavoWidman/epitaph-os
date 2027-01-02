@@ -311,16 +311,6 @@ boot.epitaph.compiled.homeManagerServices = [ "alice" "bob" ];
 
 Set the option to `"all"` to use Home Manager's services for everyone. Use this for custom backup commands, the putter file activator or activation at login.
 
-### Executable prefetch
-
-Set `boot.epitaph.compiled.prefetch = true;` to prefetch executables during compiled boot. It defaults to `false` because background reads can delay the first unit start even when they make a service ready sooner.
-
-When enabled, the build writes `epitaph-prefetch` beside the activation manifest. It orders the wrapper copies, firewall program and unit commands by their expected use during boot. When the manifest supplies a sysctl plan, the planner skips the initial `systemd-sysctl.service` command. Other units can still pull in the same executable.
-
-For each ELF the planner follows the interpreter and shared libraries found through `RUNPATH` and `RPATH` and records the file-backed ranges of loadable segments. The plan is an estimate. Conditions can skip commands, and programs can load additional libraries at runtime.
-
-Before activation, PID 1 forks a helper that checks the generation path and issues up to 32 MiB of page-aligned readahead requests with at most four callers. The helper warms the wrapper copies first. It waits for activation writes to finish before reading the firewall and service executables. The manager continues without waiting for the helper. A missing or stale plan and failed hints leave normal demand loading in place. The journal's `boot prefetch` message counts files and bytes accepted for readahead. Cached pages can make actual disk traffic smaller.
-
 ### System units
 
 Compiled activation uses `systemd.suppressedSystemUnits` before NixOS builds the unit directory and its dependency links. PID 1 supplies the journal and writes the machine ID itself. The generation omits the upstream journald services and sockets, journal access and catalog units, machine ID commit service and factory reset units. It keeps journal flush for the persistent writer. Programs such as `hostnamectl`, `machinectl`, `importctl` and `systemd-creds` still have their service backends.
