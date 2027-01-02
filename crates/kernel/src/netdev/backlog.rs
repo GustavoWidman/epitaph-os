@@ -22,16 +22,20 @@
 //! of the CPU goes on with the queue. It looks after as many hops each time
 //! whether its slice is over, so it shares the CPU with others by weight: a
 //! loop does not keep them from it, nor do they leave the frames with one
-//! budget for each slice of a program that never rests. Frames that leave the
+//! budget for each slice of a program that never rests. A broadcast reaches the
+//! many stations of an interface some at a hop. Frames that leave the
 //! queueing discipline of an interface count as hops too, and so do packets
 //! that wait for the turn of their connection.
 
-use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
 
 use spin::Once;
 
-use super::{above, ethernet, qdisc, tunnel, Count, Frame, Port, What};
+use super::{above, ethernet, macvlan, qdisc, tunnel, Count, Frame, Port, What};
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     inet::tcp,
@@ -40,6 +44,7 @@ use crate::{
     percpu::{self, CpuSet},
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
+    time,
 };
 
 /// The part of the interrupt stack that a frame has to find free to go on at
@@ -52,6 +57,10 @@ const _: () = assert!(ROOM < INTERRUPT_STACK_PAGES * PAGE_SIZE);
 /// on, and the thread before it looks whether it is others' turn to run.
 /// Linux's `netdev_budget`.
 const BUDGET: usize = 300;
+
+/// How long it goes on at most, as a hop past many rules or stations takes far
+/// longer than others. Linux's `netdev_budget_usecs`.
+const LONGEST: Duration = Duration::from_millis(2);
 
 /// How many frames of a queueing discipline leave it in one go.
 const DRAIN: usize = 8;
@@ -69,6 +78,8 @@ enum Work {
     /// The interface receives the frame, which is for this machine, whatever
     /// its address, if `ours` says so.
     In { frame: Frame, ours: bool },
+    /// Those of a broadcast that are not reached yet receive the frame.
+    Spread(Box<macvlan::Spread>),
     /// The interface sends the frame.
     Out(Frame),
     /// The interface is a bridge, which sends the frame by its ports.
@@ -240,6 +251,7 @@ impl Backlog {
             Work::Out(_) | Work::Across(_) | Work::Wrap(_) if full => {
                 return port.count(Count::SendDropped)
             }
+            Work::Spread(_) if full => return port.count(Count::ReceiveDropped),
             // There is one at most for each interface, which waits for it.
             _ => {}
         }
@@ -277,7 +289,8 @@ impl Backlog {
     /// says whether others still do.
     fn go_on(&self) -> bool {
         let mut done = 0;
-        while done < BUDGET {
+        let end = time::now() + LONGEST;
+        while done < BUDGET && time::now() < end {
             let waiting = self.step(|| match self.pop() {
                 Some(Hop::At(port, work)) => done += self.go(&port, work),
                 Some(Hop::Turn(turn)) => {
@@ -306,6 +319,7 @@ impl Backlog {
         );
         match work {
             Work::In { frame, ours } => ethernet::arrive(port, frame, ours),
+            Work::Spread(spread) => return spread.go_on(port),
             Work::Out(frame) => above::send_by(port, frame),
             Work::Across(frame) => {
                 if let What::Bridge(bridge) = port.what() {
@@ -394,6 +408,15 @@ pub fn send(port: &Arc<Port>, frame: Frame) {
 /// Has the bridge whose interface `port` is send `frame` by its ports.
 pub(super) fn across(port: &Arc<Port>, frame: Frame) {
     take(port, Work::Across(frame));
+}
+
+/// Has `spread` go on from `port` after what waits on the CPU by now.
+pub(super) fn spread(port: &Arc<Port>, spread: Box<macvlan::Spread>) {
+    let backlog = &percpu::this().backlog;
+    match backlog.emptied.load(Ordering::Relaxed) {
+        true => backlog.push(port, Work::Spread(spread)),
+        false => take(port, Work::Spread(spread)),
+    }
 }
 
 /// Has the tunnel of `port` send `frame`.

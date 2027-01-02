@@ -116,9 +116,9 @@ impl Port {
     }
 }
 
-/// Hands `frame`, which came to an interface, to who stands on it; gives it back if
-/// it is for the interface itself.
-pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
+/// Hands `frame`, which came to the interface of `lower`, to who stands on it; gives
+/// it back if it is for the interface itself.
+pub fn take(lower: &Arc<Port>, above: &Arc<Above>, mut frame: Frame) -> Option<Frame> {
     if let Some(tag) = frame.header.tag {
         if let Some(vlan) = above.vlan(tag.protocol, tag.vid()) {
             frame.header.tag = None;
@@ -134,7 +134,7 @@ pub fn take(above: &Above, mut frame: Frame) -> Option<Frame> {
     }
     match above.macvlans.is_empty() {
         true => Some(frame),
-        false => macvlan::take(above, frame),
+        false => macvlan::take(lower, above, frame),
     }
 }
 
