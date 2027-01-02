@@ -1023,7 +1023,7 @@ fn settle(port: &Port) {
 }
 
 /// Lets others have the CPU between two interfaces of many.
-fn rest() {
+pub(super) fn rest() {
     sync::check_unlocked();
     sched::reschedule_if_needed();
 }

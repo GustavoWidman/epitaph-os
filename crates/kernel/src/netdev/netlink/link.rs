@@ -479,6 +479,7 @@ fn set_group(
             join(net, &link.interface, master)?;
         }
         net.change_from(Some(origin), |draft| set_flags(draft, index, body))?;
+        links::rest();
     }
     Ok(())
 }
@@ -642,6 +643,7 @@ fn delete_group(config: &Config, group: u32, origin: Origin) -> Result<()> {
     for link in links {
         // One may have gone with another.
         let _ = links::delete(&link.interface, Some(origin));
+        links::rest();
     }
     Ok(())
 }
