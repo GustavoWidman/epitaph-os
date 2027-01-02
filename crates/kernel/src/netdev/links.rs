@@ -688,6 +688,7 @@ fn have_noticed(interface: &Interface, turned: Option<bool>) {
 /// Takes `interface` out of its namespace.
 fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> {
     let net = &interface.net;
+    net.thin_addresses(interface.index, origin, |_| true);
     net.change_from(origin, |draft| draft.remove_link(interface.index))
 }
 
@@ -824,6 +825,9 @@ fn take_tops(
 ) -> Result<(), Errno> {
     let ports: Vec<_> = tops.iter().map(|top| &*top.port).collect();
     release_all(&ports);
+    for top in &tops {
+        net.thin_addresses(top.index, None, |_| true);
+    }
     let change = net.change(|draft| {
         let mut tops = tops.iter();
         tops.try_for_each(|top| draft.remove_link(top.index).map(drop))

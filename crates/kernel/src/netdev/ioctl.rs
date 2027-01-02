@@ -451,6 +451,9 @@ fn set_address(
     value: Ipv4Addr,
 ) -> Result<(), Errno> {
     let index = link.index();
+    if let Some(existing) = labelled(&net.config(), index, label, None) {
+        net.thin_secondaries(&existing, None);
+    }
     net.change(|draft| {
         let existing = labelled(draft.config(), index, label, None);
         let next = match (cmd, existing) {

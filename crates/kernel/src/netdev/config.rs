@@ -531,6 +531,9 @@ impl Step {
 const LOOKS: usize = 4096;
 const TAKES: usize = 256;
 
+/// How many addresses of an interface go in one change.
+const ADDRESSES: usize = 1024;
+
 /// The changes that are not told yet, with the request that made them: those
 /// from the first sweep on that is not over, and all that came after.
 type Rest = VecDeque<(LinkedList<Step>, Option<Origin>)>;
@@ -2199,9 +2202,13 @@ impl Draft {
             }
         }
         let identities = set_of(gone.iter().map(Address::identity));
-        self.config
-            .addresses
-            .retain(|a| a.ifindex != index || !identities.contains(&a.identity()));
+        let addresses = &mut self.config.addresses;
+        let first = addresses.partition_point(|a| a.ifindex < index);
+        addresses.edit(first, |a| match a.ifindex == index {
+            true if identities.contains(&a.identity()) => Edit::Remove,
+            true => Edit::Keep,
+            false => Edit::Stop,
+        });
         for other in self.config.addresses_of(index) {
             for kept in brought(&self.config, other) {
                 if let Some(same) = routes.get_mut(&key(&kept)) {
@@ -3127,6 +3134,42 @@ impl Net {
                     draft.carrier_changed(index)
                 });
             }
+        }
+    }
+
+    /// Takes most of those addresses of link `index` that `which` picks, if
+    /// there are many, and lets others run in between. The caller, who holds no
+    /// lock, takes the rest in one change with what they go with.
+    pub(super) fn thin_addresses(
+        &self,
+        index: u32,
+        origin: Option<Origin>,
+        which: impl Fn(&Address) -> bool,
+    ) {
+        let many = |config: &Config| {
+            let mut picked = config.addresses_of(index).filter(|a| which(a));
+            picked.nth(ADDRESSES).is_some()
+        };
+        while many(&self.config()) {
+            let _ = self.change_from(origin, |draft| {
+                let picked = draft.config.addresses_of(index).filter(|a| which(a));
+                let some = picked.take(ADDRESSES).copied().collect();
+                draft.withdraw(index, &some);
+                Ok::<_, Errno>(())
+            });
+            self.finish_sweeps();
+            sched::reschedule_if_needed();
+        }
+    }
+
+    /// Takes most of the addresses that go with `primary`, as
+    /// [`Net::thin_addresses`] does.
+    pub(super) fn thin_secondaries(&self, primary: &Address, origin: Option<Origin>) {
+        if primary.addr.is_ipv4() && !primary.is_secondary() {
+            let subnet = primary.identity().1;
+            self.thin_addresses(primary.ifindex, origin, |address| {
+                address.is_secondary() && address.identity().1 == subnet
+            });
         }
     }
 
