@@ -1,6 +1,6 @@
 # Performance
 
-These are timings of the same programs on Linux 7.3.9 and on Epitaph 0.252. Both kernels are release builds and ran as guests with four CPUs on one Apple M6. Each number is the median of five rounds, and the kernels took turns. [testing.md](testing.md#comparing-kernels) says what the tests measure and how to run them on another machine.
+These are timings of the same programs on Linux 7.3.9 and on Epitaph 0.252. Both kernels are release builds and ran as guests with four CPUs on one Apple M6. Each number is the median of five rounds, and the kernels took turns. [testing.md](testing.md#timings) says what the tests measure and how to run them on another machine.
 
 In each group the rows where Epitaph is better come first, then those where the rounds of the two overlap, then those where it is worse.
 
@@ -102,7 +102,7 @@ The bench runs nginx and haproxy on both kernels. Leave the computer alone while
 EPITAPH_TIMEOUT_SCALE=5 nix develop -c cargo xtask bench apps::bench_proxy --kernel both --rounds 5
 ```
 
-`nix build github:GustavoWidman/upstreamer/v0.12.0#epitaph` makes the build for Epitaph on Linux. On a Mac with a Linux builder, the part after the `#` is `packages.aarch64-linux.epitaph`. [testing.md](testing.md#reverse-proxies) says how to add it to the bench. The 0.12.0 in the table is the released code compiled for the instructions of an Apple M1. The package is for any Arm CPU, so it may not give the same numbers.
+`nix build github:GustavoWidman/upstreamer/v0.12.0#epitaph` makes the build for Epitaph on Linux. On a Mac with a Linux builder, the part after the `#` is `packages.aarch64-linux.epitaph`. The head of [bench_proxy.sh](../userspace/tests/apps/bench_proxy.sh) says how to add it to the bench. The 0.12.0 in the table is the released code compiled for the instructions of an Apple M1. The package is for any Arm CPU, so it may not give the same numbers.
 
 ## Programs of the other architecture
 

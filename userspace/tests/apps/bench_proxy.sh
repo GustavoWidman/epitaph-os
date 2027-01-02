@@ -8,6 +8,15 @@
 # the origin on CPU 3 and the clients on CPUs 0 and 2. With a second card, the
 # clients and the origin are on the other side of it (see lib/outside.py), and
 # this machine has nothing but the proxy.
+#
+#   EPITAPH_TIMEOUT_SCALE=4 cargo xtask bench apps::bench_proxy
+#
+# measures those that EPITAPH_PROXIES_X86_64 and EPITAPH_PROXIES_AARCH64 name,
+# which the dev shell sets, and store paths that are added there. The second card
+# takes a Linux host with KVM, /dev/net/tun, h2load, ip and python3:
+#
+#   EPITAPH_TIMEOUT_SCALE=4 unshare -rn userspace/tests/apps/lib/outside.py \
+#       cargo xtask bench apps::bench_proxy --cpus 1
 . /libexec/apps/setup.sh
 dir=$(mktemp -d)
 seconds=3

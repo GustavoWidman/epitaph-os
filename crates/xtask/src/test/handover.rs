@@ -2,6 +2,28 @@
 //! kernels were to take over, or that it failed, by
 //! `userspace/tests/handover.toml`, the list of what stands in the way of a
 //! kernel so far.
+//!
+//! The runner calls `reboot` while a test runs, as docs/boot.md has it, so that
+//! the test goes on under another kernel. Before each test it removes what the
+//! tests before left behind. `/kernel` and `/other-kernel` in the initramfs are
+//! two builds that take turns. The first try comes at a random moment within 30 ms
+//! of the start of the test, and two more follow, each within 30 ms of the last.
+//! The name of the test and `--seed` give the moments, so the number that a run
+//! printed repeats them, also for one test alone. A test that passes before the
+//! first try starts again, up to five times, each time with half as long until
+//! the try.
+//!
+//! A test that passes is `pass` if it went on under another kernel at least once,
+//! `refused` if none could take over for a reason that the list has, and `short`
+//! if it was over before the first try each time. It fails if none could take over
+//! for another reason. A reason is what the kernel logs as it refuses, about
+//! something that was not there before the test started. A change that lets
+//! programs go on with something deletes its line from the list, and from then on
+//! a test that is refused for it fails.
+//!
+//! A test that fails is `xfail` if `may_fail` in the list has it, as it asks for
+//! more than a program can rely on across a change. Only the boots `user`, `rust`
+//! and `nix` take part.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

@@ -9,6 +9,21 @@
 //! the test runner, whose tests are this program again, with the name of what
 //! to look at: the records must agree, and nothing may have been lost or
 //! written where it does not belong.
+//!
+//! There is no firmware between the kernels. Linux does not run this boot: its
+//! machine of aarch64 has no UEFI, without which Linux cannot keep the tables of
+//! the GIC's message interrupts out of the next kernel's memory. Beside the root
+//! the machine has a blank disk on virtio-scsi, NVMe, SATA and USB, each of
+//! another size, and a card for each network driver. Where Apple's hypervisor
+//! runs the other machines this one is emulated, as QEMU 11.1 does not give a CPU
+//! that was turned off and on again its new registers there.
+//!
+//! The other tests called `kexec::<name>` have a machine of their own. The first
+//! process there is the program `<name>` beside this one, or one whose name says
+//! that it stays: it starts programs that use one part of the kernel, has six
+//! kernels of two builds in turn take over, and looks after each whether the
+//! programs went on. The second build has the feature `handover` and its functions
+//! at other addresses. The head of each program says what it checks.
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
