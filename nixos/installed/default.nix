@@ -125,7 +125,7 @@ in
       }
     ];
 
-    boot.epitaph.compiled.enable = true;
+    boot.epitaph.compiled.enable = lib.mkDefault true;
     boot.epitaph.confirm = lib.mkBefore (''
       systemctl start network-online.target
     '' + lib.concatMapStrings (name: ''
