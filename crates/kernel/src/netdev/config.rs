@@ -99,6 +99,15 @@ pub use net::conf::MAX_ADVERTISED_ADDRESSES;
 /// Limit the routes a station can install with advertisements.
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
+/// The number between `front` and `back` in `name`, as `%d` writes it.
+fn number_in(name: &[u8], front: &[u8], back: &[u8]) -> Option<usize> {
+    let digits = name.strip_prefix(front)?.strip_suffix(back)?;
+    let is_plain = digits.iter().all(u8::is_ascii_digit);
+    let is_plain = is_plain && (digits == b"0" || !digits.starts_with(b"0"));
+    let number = core::str::from_utf8(digits).ok()?;
+    number.parse().ok().filter(|_| is_plain)
+}
+
 /// Whether nobody may give an interface this name, for what is in it.
 fn is_odd(name: &[u8]) -> bool {
     let odd = |byte: &u8| matches!(byte, b'/' | b':') || byte.is_ascii_whitespace();
@@ -679,22 +688,18 @@ impl Config {
         if back.contains(&b'%') {
             return Err(Errno::EINVAL);
         }
-        let numbered = |number: usize| {
-            let number = alloc::format!("{number}");
-            Name::new(&[front, number.as_bytes(), back].concat())
-        };
-        let mut to_come: Vec<_> = not.iter().map(|&(_, name)| name).collect();
-        to_come.sort_unstable();
-        let free = (0..=self.links.len() + not.len())
-            .map(numbered)
-            .find(|name| {
-                let taken = |name: &Name| {
-                    let is_to_come = to_come.binary_search(name).is_ok();
-                    is_to_come || self.link_named(name.as_bytes()).is_some()
-                };
-                !name.as_ref().is_some_and(taken)
-            });
-        free.flatten().ok_or(Errno::EINVAL)
+        // There may be very many links, so this looks at each name once.
+        let names = self.links.iter().map(|link| &link.interface.name);
+        let names = names.chain(not.iter().map(|(_, name)| name));
+        let mut taken = alloc::vec![false; self.links.len() + not.len() + 1];
+        for number in names.filter_map(|name| number_in(name.as_bytes(), front, back)) {
+            if let Some(taken) = taken.get_mut(number) {
+                *taken = true;
+            }
+        }
+        let free = taken.iter().position(|taken| !taken);
+        let number = alloc::format!("{}", free.expect("fewer names than numbers"));
+        Name::new(&[front, number.as_bytes(), back].concat()).ok_or(Errno::EINVAL)
     }
 
     pub fn addresses_of(&self, index: u32) -> impl DoubleEndedIterator<Item = &Address> {
