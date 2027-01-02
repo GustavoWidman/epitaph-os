@@ -1,17 +1,16 @@
 use std::path::Path;
 use std::{env, fs};
 
-use super::build::{build_kernel, build_loader, loader_path, Compilers, Flavor};
+use super::build::{build_kernel, program_of, Compilers, Flavor};
 use super::package::package;
-use crate::disk::{add_esp, build_packages_disk, write_file, ROOT_LABEL};
-use crate::elf::loadable_kernel;
+use crate::disk::{add_esp, build_packages_disk, ROOT_LABEL};
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, surtr_path, write_loader_configs,
 };
 use crate::initramfs::{build_disk_initramfs, build_initramfs};
 use crate::nix_store::fetch_packages;
 use crate::platform::Target;
-use crate::utils::{build_dir, hold, sync};
+use crate::utils::{build_dir, sync};
 
 pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
     let initramfs = build_initramfs(&Compilers::new(target, Flavor::Release))?;
@@ -22,15 +21,19 @@ pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
 /// `initramfs`.
 pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Result<(), String> {
     let kernel = build_kernel(target, flavor)?;
-    build_loader(target)?;
-    assemble(target, &kernel, Some(initramfs), &target.image_path())
+    assemble(
+        target,
+        &program_of(&kernel),
+        Some(initramfs),
+        &target.image_path(),
+    )
 }
 
-/// Writes a bootable image of `kernel` and `initramfs`. The loader must be
-/// built already.
+/// Writes a bootable image of `program`, which has the kernel in it, and
+/// `initramfs`.
 pub(crate) fn assemble(
     target: Target,
-    kernel: &Path,
+    program: &Path,
     initramfs: Option<&Path>,
     image_path: &Path,
 ) -> Result<(), String> {
@@ -38,11 +41,8 @@ pub(crate) fn assemble(
     fs::create_dir_all(&build_dir)
         .map_err(|err| format!("failed to create {}: {err}", build_dir.display()))?;
 
-    let loadable = build_dir.join(target.kernel_binary_name());
-    write_loadable(kernel, &loadable)?;
     let surtr = surtr_path(target)?;
-    let loader = loader_path(target);
-    let files = [surtr.as_path(), &loader, &loadable];
+    let files = [surtr.as_path(), program];
     let mut content_bytes = 0;
     for file in files.into_iter().chain(initramfs) {
         content_bytes += fs::metadata(file)
@@ -57,27 +57,19 @@ pub(crate) fn assemble(
         &surtr,
         &format!("::/EFI/BOOT/{}", target.boot_binary_name()),
     )?;
-    copy_into_image(
-        image_path,
-        &loader,
-        &format!("::/EFI/epitaph/{}", target.loader_binary_name()),
-    )?;
-    copy_into_image(
-        image_path,
-        &loadable,
-        &format!("::/EFI/epitaph/{}", target.kernel_binary_name()),
-    )?;
+    copy_into_image(image_path, program, "::/EFI/epitaph/kernel.efi")?;
     if let Some(initramfs) = initramfs {
-        copy_into_image(
-            image_path,
-            initramfs,
-            &format!("::/EFI/epitaph/{}", target.initramfs_binary_name()),
-        )?;
+        copy_into_image(image_path, initramfs, "::/EFI/epitaph/initramfs.cpio")?;
     }
 
     let generated_loader_conf = build_dir.join("loader.conf");
     let generated_entry_conf = build_dir.join("epitaph.conf");
-    write_loader_configs(target, &generated_loader_conf, &generated_entry_conf, None)?;
+    write_loader_configs(
+        &generated_loader_conf,
+        &generated_entry_conf,
+        initramfs.is_some(),
+        None,
+    )?;
 
     copy_into_image(image_path, &generated_loader_conf, "::/loader/loader.conf")?;
     copy_into_image(
@@ -96,7 +88,7 @@ const MADE_AT: &str = "315532800";
 
 /// Writes one disk with all that a machine needs to boot into a shell with
 /// `packages` of nixpkgs: an ESP and the root of `cargo xtask run --with`. The
-/// kernel, the loader and the service manager are those of the directory
+/// kernel and the service manager are those of the directory
 /// `given`, as [`package`] makes it, or built if there is none. The same
 /// inputs give the same bytes.
 pub(crate) fn disk(
@@ -122,14 +114,7 @@ pub(crate) fn disk(
     let options = format!("root=LABEL={ROOT_LABEL} {}", target.serial_console());
     let loader_conf = dir.join("loader.conf");
     let entry_conf = dir.join("epitaph.conf");
-    write_loader_configs(target, &loader_conf, &entry_conf, Some(&options))?;
-    // surtr adds what SMBIOS has for the command line to entries of
-    // this type alone.
-    let entry = fs::read_to_string(&entry_conf)
-        .map_err(|err| format!("failed to read {}: {err}", entry_conf.display()))?
-        .replace("\nefi ", "\nlinux ");
-    write_file(&entry_conf, entry.as_bytes())?;
-    let on_esp = |name: &str| format!("/EFI/epitaph/{name}");
+    write_loader_configs(&loader_conf, &entry_conf, true, Some(&options))?;
     add_esp(
         &image,
         &[
@@ -137,15 +122,8 @@ pub(crate) fn disk(
                 &surtr_path(target)?,
                 &format!("/EFI/BOOT/{}", target.boot_binary_name()),
             ),
-            (
-                &programs.join("loader.efi"),
-                &on_esp(target.loader_binary_name()),
-            ),
-            (
-                &programs.join("kernel.elf"),
-                &on_esp(target.kernel_binary_name()),
-            ),
-            (&initramfs, &on_esp(&target.initramfs_binary_name())),
+            (&programs.join("kernel"), "/EFI/epitaph/kernel.efi"),
+            (&initramfs, "/EFI/epitaph/initramfs.cpio"),
             (&loader_conf, "/loader/loader.conf"),
             (&entry_conf, "/loader/entries/epitaph.conf"),
         ],
@@ -153,17 +131,4 @@ pub(crate) fn disk(
     sync(&image)?;
     println!("wrote {}", image.display());
     Ok(())
-}
-
-/// Writes what the loader needs of `kernel` to `loadable`. The firmware reads
-/// the whole file into memory, at no great speed.
-pub(super) fn write_loadable(kernel: &Path, loadable: &Path) -> Result<(), String> {
-    hold(loadable, &self::loadable(kernel)?)
-}
-
-/// What a loader needs of `kernel`.
-pub(crate) fn loadable(kernel: &Path) -> Result<Vec<u8>, String> {
-    let file =
-        fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
-    loadable_kernel(&file)
 }

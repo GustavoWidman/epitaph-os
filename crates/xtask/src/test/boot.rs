@@ -42,6 +42,7 @@ use super::secrets::{self, Search};
 use super::stacks;
 use super::touched;
 use super::usb;
+use crate::commands::build::{loadable, program_of};
 use crate::commands::{
     behind_bridges, boot_disk_args, drive_args, firmware_args, linux_command, null_drive_args,
     prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test, scaled,
@@ -51,7 +52,6 @@ use crate::commands::{
 use crate::disk::{
     self, spare_faults_path, spare_image_path, RootFs, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
 };
-use crate::elf::loadable_kernel;
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::monitor::Monitor;
@@ -1417,7 +1417,7 @@ impl Session {
                 } else {
                     format!("{} {options}", boot.target.serial_console())
                 };
-                set_kernel_options(boot.target, &image, &options, work_dir)?;
+                set_kernel_options(&image, &options, work_dir)?;
                 disks.extend(boot_disk_args(boot.target, boot.variant.board, &image)?);
                 qemu_command(boot.machine(memory), &vars, &disks)?
             }
@@ -2076,10 +2076,8 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
     let read = |path: &Path| {
         fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
     };
-    // Their debug information would be most of what each start reads.
-    let load = |path: &Path| loadable_kernel(&read(path)?);
-    let kernel = load(&kernel_path(boot.target, boot.kind))?;
-    let other = load(&other_kernel_path(boot.target))?;
+    let kernel = kernel_path(boot.target, boot.kind);
+    let other = other_kernel_path(boot.target);
     let initramfs =
         initramfs_path(boot.target, boot.kernel, boot.kind).expect("a disk boot has an initramfs");
     let manager = manager_path(boot.target);
@@ -2105,8 +2103,11 @@ fn set_next_kernels(boot: &Boot, disk: &Path, work_dir: &Path) -> Result<(), Str
         disk,
         work_dir,
         &[
-            ("kexec-kernel", &kernel),
-            ("kexec-other-kernel", &other),
+            // Their debug information would be most of what each start reads.
+            ("kexec-kernel", &loadable(&kernel)?),
+            ("kexec-other-kernel", &loadable(&other)?),
+            ("kexec-program", &read(&program_of(&kernel))?),
+            ("kexec-other-program", &read(&program_of(&other))?),
             ("kexec-initramfs", &read(&initramfs)?),
             ("kexec-manager", &read(&manager)?),
             ("kexec-units", units.as_bytes()),

@@ -12,10 +12,10 @@ use super::catalog::{
     MARIADB_TEST, TAILNET_TEST,
 };
 use crate::commands::build::{
-    build_kernel_with, build_loader, build_service_manager, build_translator, helpers, Compilers,
-    Flavor, Made,
+    build_kernel_with, build_program, build_service_manager, build_translator, helpers, loadable,
+    program_of, Compilers, Flavor, Made,
 };
-use crate::commands::image::{assemble, loadable};
+use crate::commands::image::assemble;
 use crate::disk::{
     build_disk, build_spare, build_store_disk, store_image_path, write_file, RootFs,
 };
@@ -288,7 +288,9 @@ pub(crate) fn image_with_kernel(boot: &Boot, kernel: &Path, name: &str) -> Resul
     let file = like.file_name().expect("an image has a name");
     let image = like.with_file_name(format!("{name}-{}", file.to_string_lossy()));
     let initramfs = initramfs_path(boot.target, Kernel::Epitaph, boot.kind);
-    assemble(boot.target, kernel, initramfs.as_deref(), &image)?;
+    let program = program_of(&image);
+    build_program(boot.target, kernel, "target", &program)?;
+    assemble(boot.target, &program, initramfs.as_deref(), &image)?;
     Ok(image)
 }
 
@@ -345,8 +347,6 @@ pub(crate) fn compile(
         if installed && !kernels.contains(&KernelBuild::Default) {
             kernels.push(KernelBuild::Default);
         }
-        // The second kernel starts from an image with the loader as well.
-        let needs_loader = !kernels.is_empty();
         kernels.retain(|&kernel| share.has(kernel));
         let compile_kernels = || {
             each_kernel(&kernels, |kernel| {
@@ -361,12 +361,7 @@ pub(crate) fn compile(
             continue;
         }
         side_by_side(vec![
-            Box::new(|| {
-                if needs_loader {
-                    build_loader(target)?;
-                }
-                compile_kernels()
-            }),
+            Box::new(compile_kernels),
             Box::new(|| {
                 if made.contains(&Made::Manager) {
                     build_service_manager(&compilers, &[])?;
@@ -445,12 +440,12 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 add_files(plain, &kernels, &both)?;
                 (*plain, image) = (both, changing(&image));
             }
-            assemble(target, &kernel, initramfs.as_deref(), &image)?;
+            assemble(target, &program_of(&kernel), initramfs.as_deref(), &image)?;
         }
         if let Some(boot) = boots.iter().find(|boot| has_guests(boot)) {
             let (kernel, image) = paths_of(boot);
             let initramfs = initramfs_path(target, Kernel::Epitaph, boot.kind);
-            assemble(target, &kernel, initramfs.as_deref(), &image)?;
+            assemble(target, &program_of(&kernel), initramfs.as_deref(), &image)?;
         }
     }
     Ok(())
@@ -526,26 +521,37 @@ fn compile_kernel(target: Target, kernel: KernelBuild, flavor: Flavor) -> Result
     )
 }
 
-/// Builds `kernels` and the loader that starts them.
+/// Builds `kernels` with their EFI programs.
 fn build_kernels(target: Target, kernels: &[KernelBuild], flavor: Flavor) -> Result<(), String> {
-    if kernels.is_empty() {
-        return Ok(());
-    }
-    build_loader(target)?;
     let package = env::var_os("EPITAPH_PACKAGE").map(PathBuf::from);
     each_kernel(kernels, |kernel| {
+        let to = build_path(target, kernel);
+        if let Some(package) = package.as_ref().filter(|_| kernel == KernelBuild::Default) {
+            return take_kernel(&package.join("kernel"), &to);
+        }
         // Those of one directory are built to the same output path, where the
         // next build puts a file of its own.
-        let file = match &package {
-            Some(package) if kernel == KernelBuild::Default => package.join("kernel.elf"),
-            _ => compile_kernel(target, kernel, flavor)?,
-        };
-        share_file(&file, &build_path(target, kernel))
+        let file = compile_kernel(target, kernel, flavor)?;
+        share_file(&program_of(&file), &program_of(&to))?;
+        share_file(&file, &to)
     })
 }
 
+/// Has `kernel` be the one in the EFI program `from`, and its own program a copy.
+fn take_kernel(from: &Path, kernel: &Path) -> Result<(), String> {
+    let program = program_of(kernel);
+    copy_file(from, &program)?;
+    let bytes =
+        fs::read(&program).map_err(|err| format!("failed to read {}: {err}", from.display()))?;
+    let file = epitaph_boot::pe::kernel(&bytes)
+        .ok_or_else(|| format!("{} has no kernel in it", from.display()))?;
+    // The old file may be the compiler's own as well.
+    let _ = fs::remove_file(kernel);
+    write_file(kernel, file)
+}
+
 /// What the compilers make for the disk of the installed machine, beside the
-/// kernel and the loader.
+/// kernel.
 const INSTALLED: [Made; 2] = [Made::Manager, Made::Translator];
 
 /// What the initramfs and disks that the boots of a target start from hold.

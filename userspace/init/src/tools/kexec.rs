@@ -2,14 +2,13 @@
 //! kexec` without a loaded one, which ends the programs, and for
 //! `epitaph-next-kernel`, under which they go on.
 
-use std::env::consts::ARCH;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read as _, Seek as _, Write as _};
+use std::io::{self, Seek as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use epitaph_boot::pe::{self, Place};
+use epitaph_boot::pe;
 use unit::entries::{self, Entry};
 
 use crate::sys;
@@ -115,11 +114,12 @@ impl Menu {
     fn next(&self, entry: &Entry) -> Result<Next, String> {
         let has_kernel = |path: &str| {
             let program = fs::read(at(self.partition, path));
-            program.is_ok_and(|program| pe::section(&program, pe::KERNEL, Place::File).is_some())
+            // If there is no such file, `Next::files` names it.
+            program.map_or(true, |program| pe::kernel(&program).is_some())
         };
         Ok(Next {
             entry: entry.id.clone(),
-            options: entry.kernel(ARCH, has_kernel)?,
+            options: entry.kernel(has_kernel)?,
             partition: self.partition,
         })
     }
@@ -130,15 +130,10 @@ fn at(partition: &Path, path: &str) -> PathBuf {
     partition.join(path.trim_start_matches('/'))
 }
 
-/// A file with the kernel of `program`, if that is an EFI program with one in
-/// it, and else `program` itself.
-fn kernel_of(mut program: File) -> io::Result<File> {
-    let mut bytes = Vec::new();
-    program.read_to_end(&mut bytes)?;
-    let Some(kernel) = pe::section(&bytes, pe::KERNEL, Place::File) else {
-        program.rewind()?;
-        return Ok(program);
-    };
+/// A file with the kernel in the EFI program at `path`.
+fn kernel_of(path: &Path) -> io::Result<File> {
+    let program = fs::read(path)?;
+    let kernel = pe::kernel(&program).ok_or(io::Error::other("it has no kernel"))?;
     let mut file = File::from(sys::memfd("kernel")?);
     file.write_all(kernel)?;
     file.rewind()?;
@@ -163,17 +158,14 @@ impl Next {
 
     /// Its own file and that of its initramfs.
     pub fn files(&self) -> Result<(File, Option<File>), String> {
-        let options = &self.options;
-        let open = |path: &str| {
+        let cannot = |path: &Path, error| format!("Cannot open {}: {error}", path.display());
+        let path = at(self.partition, &self.options.kernel);
+        let kernel = kernel_of(&path).map_err(|error| cannot(&path, error))?;
+        let initramfs = self.options.initramfs.as_ref().map(|path| {
             let path = at(self.partition, path);
-            File::open(&path).map_err(|error| format!("Cannot open {}: {error}", path.display()))
-        };
-        let kernel = kernel_of(open(&options.kernel)?)
-            .map_err(|error| format!("Cannot read {}: {error}", options.kernel))?;
-        let initramfs = match File::open(at(self.partition, &options.initramfs)) {
-            Err(error) if error.kind() == ErrorKind::NotFound && !options.needs_initramfs => None,
-            _ => Some(open(&options.initramfs)?),
-        };
+            File::open(&path).map_err(|error| cannot(&path, error))
+        });
+        let initramfs = initramfs.transpose()?;
         Ok((kernel, initramfs))
     }
 

@@ -1,10 +1,8 @@
-//! The sections of an EFI program, which is a PE file. Epitaph's loader may
-//! have the kernel in one of its own, as a unified kernel image has Linux.
+//! Epitaph's kernel in an EFI program, which is a PE file. The loader has it in
+//! a section of its own, as a unified kernel image has Linux.
 
-use core::ops::Range;
-
-/// The section with the kernel's file.
-pub const KERNEL: &str = ".kernel";
+/// The section with the kernel's ELF file.
+const KERNEL: &[u8] = b".kernel\0";
 
 /// Where the header says at which offset the one of the PE format is.
 const HEADER_AT: usize = 0x3c;
@@ -13,21 +11,11 @@ const MAGIC: &[u8] = b"PE\0\0";
 /// that the table of the sections.
 const FILE_HEADER_SIZE: usize = 24;
 const SECTION_HEADER_SIZE: usize = 40;
-const NAME_SIZE: usize = 8;
 
-/// Where the bytes of a program are, which the firmware puts at other places
-/// than those in the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    File,
-    Memory,
-}
-
-/// What the section `name` of the EFI program `program` holds, or `None` if
-/// there is no such section or no such program.
-pub fn section<'a>(program: &'a [u8], name: &str, place: Place) -> Option<&'a [u8]> {
-    let header = to_usize(program, HEADER_AT)?;
-    let header = program.get(header..)?;
+/// The kernel's ELF file in the file of the EFI program `program`, or `None` if
+/// that has none or is no such program.
+pub fn kernel(program: &[u8]) -> Option<&[u8]> {
+    let header = program.get(to_usize(program, HEADER_AT)?..)?;
     if !header.starts_with(MAGIC) {
         return None;
     }
@@ -37,24 +25,11 @@ pub fn section<'a>(program: &'a [u8], name: &str, place: Place) -> Option<&'a [u
     let section = sections
         .iter()
         .take(usize::from(count))
-        .find(|section| is_named(&section[..], name))?;
-    program.get(range(section, place)?)
-}
-
-fn is_named(section: &[u8], name: &str) -> bool {
-    let padded = &section[..NAME_SIZE];
-    let end = padded.iter().position(|&byte| byte == 0);
-    &padded[..end.unwrap_or(NAME_SIZE)] == name.as_bytes()
-}
-
-/// The file has a section in whole blocks, and may leave out zeros at its end.
-fn range(section: &[u8], place: Place) -> Option<Range<usize>> {
-    let size = to_usize(section, 8)?;
-    let (start, len) = match place {
-        Place::File => (to_usize(section, 20)?, size.min(to_usize(section, 16)?)),
-        Place::Memory => (to_usize(section, 12)?, size),
-    };
-    Some(start..start.checked_add(len)?)
+        .find(|section| section.starts_with(KERNEL))?;
+    // The file has a section in whole blocks.
+    let len = to_usize(section, 8)?.min(to_usize(section, 16)?);
+    let start = to_usize(section, 20)?;
+    program.get(start..start.checked_add(len)?)
 }
 
 fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -73,9 +48,9 @@ mod tests {
 
     use super::*;
 
-    /// A program with `sections`, each by its name, its size in memory, its
-    /// address, and its bytes in the file, which are behind the headers.
-    fn program(sections: &[(&str, u32, u32, &[u8])]) -> Vec<u8> {
+    /// A program with `sections`, each by its name, its size in memory and its
+    /// bytes in the file, which are behind the headers.
+    fn program(sections: &[(&[u8; 8], u32, &[u8])]) -> Vec<u8> {
         let mut file = vec![0; 0x80];
         file[HEADER_AT] = 0x80;
         file.extend(MAGIC);
@@ -85,11 +60,9 @@ mod tests {
         file.extend(16_u16.to_le_bytes());
         file.extend([0; 2 + 16]);
         let mut at = file.len() + sections.len() * SECTION_HEADER_SIZE;
-        for (name, size, address, bytes) in sections {
-            let mut padded = [0; NAME_SIZE];
-            padded[..name.len()].copy_from_slice(name.as_bytes());
-            file.extend(padded);
-            for field in [*size, *address, bytes.len() as u32, at as u32] {
+        for (name, size, bytes) in sections {
+            file.extend(*name);
+            for field in [*size, 0x1000, bytes.len() as u32, at as u32] {
                 file.extend(field.to_le_bytes());
             }
             file.extend([0; 16]);
@@ -102,35 +75,20 @@ mod tests {
     }
 
     #[test]
-    fn a_section_is_found_by_its_whole_name() {
-        let file = program(&[
-            (".text", 4, 0x1000, b"code"),
-            (".kernels", 2, 0x2000, b"no"),
-            (KERNEL, 3, 0x3000, b"yes\0\0"),
-        ]);
-        assert_eq!(section(&file, KERNEL, Place::File), Some(&b"yes"[..]));
-        assert_eq!(section(&file, ".kernels", Place::File), Some(&b"no"[..]));
-        assert_eq!(section(&file, ".linux", Place::File), None);
+    fn the_kernel_is_found_by_the_whole_name_of_its_section() {
+        let code = (b".text\0\0\0", 4, &b"code"[..]);
+        let other = (b".kernels", 2, &b"no"[..]);
+        let file = program(&[code, other, (b".kernel\0", 3, b"yes\0\0")]);
+        assert_eq!(kernel(&file), Some(&b"yes"[..]));
+        assert_eq!(kernel(&program(&[code, other])), None);
     }
 
     #[test]
-    fn in_memory_a_section_is_at_its_address() {
-        let mut file = program(&[(KERNEL, 5, 0x200, b"yes")]);
-        file.resize(0x205, 0);
-        file[0x200..0x203].copy_from_slice(b"mem");
-        let found = section(&file, KERNEL, Place::Memory);
-        assert_eq!(found, Some(&b"mem\0\0"[..]));
-        // The file does not have the zeros.
-        assert_eq!(section(&file, KERNEL, Place::File), Some(&b"yes"[..]));
-    }
-
-    #[test]
-    fn what_is_cut_short_has_no_section() {
-        let file = program(&[(KERNEL, 3, 0x1000, b"yes")]);
+    fn what_is_cut_short_has_no_kernel() {
+        let file = program(&[(b".kernel\0", 3, b"yes")]);
         for len in 0..file.len() {
-            assert_eq!(section(&file[..len], KERNEL, Place::File), None, "{len}");
+            assert_eq!(kernel(&file[..len]), None, "{len}");
         }
-        assert_eq!(section(&file, KERNEL, Place::Memory), None);
-        assert_eq!(section(b"\x7fELF", KERNEL, Place::File), None);
+        assert_eq!(kernel(b"\x7fELF"), None);
     }
 }

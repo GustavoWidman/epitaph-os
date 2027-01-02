@@ -1,9 +1,11 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::elf::loadable_kernel;
 use crate::platform::Target;
 use crate::products::Part;
-use crate::utils::{run_command, workspace_root};
+use crate::utils::{hold, run_command, share_file, workspace_root};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
     build_kernel(target, Flavor::Debug).map(drop)
@@ -75,8 +77,8 @@ impl Flavor {
     }
 }
 
-/// What cargo makes for an image, beside the kernels, the loader and the programs
-/// of the tests.
+/// What cargo makes for an image, beside the kernels and the programs of the
+/// tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Made {
     /// The service manager with its helpers.
@@ -133,8 +135,8 @@ impl Compilers {
     }
 }
 
-/// Builds the kernel. The next one of the flavor may replace the file that this
-/// returns.
+/// Builds the kernel, and beside it [its EFI program](program_of). The next one of
+/// the flavor may replace the file that this returns.
 pub(crate) fn build_kernel(target: Target, flavor: Flavor) -> Result<PathBuf, String> {
     build_kernel_with(target, flavor, &[], &[], flavor.target_dir())
 }
@@ -170,7 +172,8 @@ pub(crate) fn build_kernel_with(
         .concat()
         .join("-");
     let made = target.kernel_dir(flavor, target_dir);
-    let kernel = Part::new(target, name, made, &["kernel"]);
+    let built = made.join("kernel");
+    let kernel = Part::new(target, name, made, &["kernel", "kernel.efi"]);
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
     command.args(["rustc", "-p", "kernel", "--bin", "kernel"]);
@@ -204,8 +207,51 @@ pub(crate) fn build_kernel_with(
         command.args(["-C", &format!("link-arg={argument}")]);
     }
     let action = format!("build kernel for {}", target.as_str());
-    let dir = kernel.make(|| run_command(&mut command, &action))?;
+    let dir = kernel.make(|| {
+        run_command(&mut command, &action)?;
+        build_program(target, &built, target_dir, &program_of(&built))
+    })?;
     Ok(dir.join("kernel"))
+}
+
+/// The EFI program with the kernel `kernel` in it.
+pub(crate) fn program_of(kernel: &Path) -> PathBuf {
+    kernel.with_extension("efi")
+}
+
+/// Builds the loader in `target_dir` with the kernel `kernel` in it, as the EFI
+/// program `program`.
+pub(crate) fn build_program(
+    target: Target,
+    kernel: &Path,
+    target_dir: &str,
+    program: &Path,
+) -> Result<(), String> {
+    let loadable = program.with_extension("loadable");
+    hold(&loadable, &self::loadable(kernel)?)?;
+    let triple = target.loader_target();
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(workspace_root())
+        .args(["build", "-p", "loader", "--release"])
+        .args(["--target", triple, "--target-dir", target_dir])
+        // Every change of the kernel links it again, which takes twice as long
+        // with that.
+        .args(["--config", r#"profile.release.lto="off""#])
+        .env("EPITAPH_KERNEL", &loadable);
+    run_command(
+        &mut command,
+        &format!("build loader for {}", target.as_str()),
+    )?;
+    let made = workspace_root().join(target_dir).join(triple);
+    share_file(&made.join("release/loader.efi"), program)
+}
+
+/// What the loader needs of `kernel`.
+pub(crate) fn loadable(kernel: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
+    loadable_kernel(&file)
 }
 
 /// The service manager and its activation helpers.
@@ -299,35 +345,4 @@ pub(crate) fn translator_with(
         "build the translator",
     )?;
     Ok(translator_file(target, into))
-}
-
-/// Where the loader is once [`build_loader`] has returned.
-pub(crate) fn loader_path(target: Target) -> PathBuf {
-    loader(target).dir().join(LOADER)
-}
-
-const LOADER: &str = "loader.efi";
-
-fn loader(target: Target) -> Part {
-    let made = workspace_root()
-        .join("target")
-        .join(target.loader_target())
-        .join("release");
-    Part::new(target, "loader", made, &[LOADER])
-}
-
-pub(crate) fn build_loader(target: Target) -> Result<PathBuf, String> {
-    let mut command = Command::new("cargo");
-    command.current_dir(workspace_root());
-    command.args([
-        "build",
-        "-p",
-        "loader",
-        "--release",
-        "--target",
-        target.loader_target(),
-    ]);
-    let action = format!("build loader for {}", target.as_str());
-    let dir = loader(target).make(|| run_command(&mut command, &action))?;
-    Ok(dir.join(LOADER))
 }

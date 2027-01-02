@@ -2,10 +2,7 @@ mod four_levels;
 
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 
-use uefi::{cstr16, CStr16, Status};
-
-pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
-pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-x86_64.cpio");
+use uefi::Status;
 
 const CR0_WP: u64 = 1 << 16;
 const IA32_EFER: u32 = 0xc000_0080;

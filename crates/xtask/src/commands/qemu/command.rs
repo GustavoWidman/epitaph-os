@@ -277,7 +277,7 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     let dir = build_dir(target);
     let firmware_vars = prepare_firmware_vars(target, &dir)?;
     let runtime_image = prepare_runtime_image(&dir, &target.image_path())?;
-    set_kernel_options(target, &runtime_image, &kernel_options.join(" "), &dir)?;
+    set_kernel_options(&runtime_image, &kernel_options.join(" "), &dir)?;
 
     let boot = Drive {
         id: "boot",

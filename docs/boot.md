@@ -11,7 +11,7 @@ cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
 ```
 
-surtr, the boot loader, starts Epitaph's loader, which loads the kernel and the initramfs and jumps to the kernel. The kernel brings up every CPU that the ACPI tables list, unpacks the initramfs into tmpfs, mounts devtmpfs on `/dev` and runs `/init` as PID 1. That is Epitaph's [service manager](architecture.md#the-service-manager). The units of `userspace/console` lease an address if there is a network card, and run busybox `sh` on the console:
+surtr, the boot loader, starts Epitaph's EFI program, in which a loader gets the kernel and the initramfs ready and jumps to the kernel. The kernel brings up every CPU that the ACPI tables list, unpacks the initramfs into tmpfs, mounts devtmpfs on `/dev` and runs `/init` as PID 1. That is Epitaph's [service manager](architecture.md#the-service-manager). The units of `userspace/console` lease an address if there is a network card, and run busybox `sh` on the console:
 
 ```text
 Epitaph kernel entered version=0.252.4 entry=0xffffffff806b1cb0 memory_total_kib=497288 memory_free_kib=495216 initrd_bytes=6546716
@@ -124,8 +124,8 @@ Both `x86_64` and `aarch64` boot from a FAT EFI system partition stored in `buil
 The image layout is:
 
 - `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: surtr, which reads the files of systemd-boot
-- `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
-- `/EFI/epitaph/initramfs-<arch>.cpio`: the optional initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`. It may be several archives, one behind the other with zeros between them, of which the later ones replace files of the earlier ones. One in front may have [microcode](architecture.md#microcode) for the CPU, uncompressed as `kernel/x86/microcode/AuthenticAMD.bin` or `GenuineIntel.bin`, which stays out of the root filesystem
+- `/EFI/epitaph/kernel.efi`: [the loader and the kernel in one file](#loader-and-kernel-in-one-file)
+- `/EFI/epitaph/initramfs.cpio`: the optional initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox, the service manager and the files in `userspace/rootfs/` and `userspace/console/`, or the one of the disk boot, as under `cargo xtask run --with`. It may be several archives, one behind the other with zeros between them, of which the later ones replace files of the earlier ones. One in front may have [microcode](architecture.md#microcode) for the CPU, uncompressed as `kernel/x86/microcode/AuthenticAMD.bin` or `GenuineIntel.bin`, which stays out of the root filesystem
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
@@ -184,7 +184,7 @@ This makes the same disk from the current tree, as `build/<arch>/root.img`:
 cargo xtask image aarch64 --with nix
 ```
 
-It holds the root of `cargo xtask run --with nix` and an EFI system partition. In the machine, `nix run nixpkgs#python3` and the like fetch the rest of nixpkgs. `--package DIR` takes the kernel, the loader and the service manager from `cargo xtask package <arch> DIR`, or from an unpacked archive of a release, and builds none of them. The same inputs give the same bytes, but for a counter in ext4's superblocks and their checksums, which macOS and Linux leave at different values.
+It holds the root of `cargo xtask run --with nix` and an EFI system partition. In the machine, `nix run nixpkgs#python3` and the like fetch the rest of nixpkgs. `--package DIR` takes the kernel and the service manager from `cargo xtask package <arch> DIR`, or from an unpacked archive of a release, and builds none of them. The same inputs give the same bytes, but for a counter in ext4's superblocks and their checksums, which macOS and Linux leave at different values.
 
 ## Root filesystem and PID 1
 
@@ -207,7 +207,7 @@ The kernel sets up no LUKS or LVM volume by itself, so an encrypted root takes a
 
 ## Loader handoff
 
-The loader takes the kernel in [its own file](#loader-and-kernel-in-one-file), or `/EFI/epitaph/kernel-<arch>.elf` of the boot volume if it has none. It copies the kernel's `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
+The loader has the kernel in [its own file](#loader-and-kernel-in-one-file). It copies the kernel's `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
 
 - the kernel image at its link address, `0xffff_ffff_8000_0000`, with each segment's permissions;
 - every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
@@ -227,13 +227,13 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0005` | The page that leads to what the last kernel left of its programs. The loader makes none, nor does any kernel. |
 | `0x8000_0006` | Where the last kernel had its notes on frames, beside `0x8000_0005` only |
 
-The initramfs is what the boot manager has in memory for the `initrd` lines of the entry, which the loader gets as Linux does, by `LoadFile2` at the device path of `LINUX_EFI_INITRD_MEDIA_GUID`. Without such lines it is `/EFI/epitaph/initramfs-<arch>.cpio` if that is there, or none for a kernel in the loader's own file.
+The initramfs is what the boot manager has in memory for the `initrd` lines of the entry, which the loader gets as Linux does, by `LoadFile2` at the device path of `LINUX_EFI_INITRD_MEDIA_GUID`. Without such lines there is none.
 
 `initrd_ranges_phys` and `initrd_ranges_count` list the pieces of memory that the initramfs lies in, of which there are none without one. The loader has one piece; a kernel that starts another may have several, and the kernel maps those side by side to read them. It hands their frames to the allocator once nothing reads the archive. The kernel image, too, is in one piece only at its link address: `kernel_phys_base` is where its first page is.
 
 `memory_map_phys` describes the memory with what was loaded into it. `firmware_map_phys` describes it without, and is what a kernel starts from when it makes the map for the next one. After the loader both are the same.
 
-The kernel's file has a `PT_NOTE` segment with the version of `BootInfo` that the kernel takes, in a note of the name `Epitaph`. The loader starts only a kernel whose note has its own version, and a kernel too starts no other one. For any other file the loader says on the screen which version the kernel takes and which one it has, and returns `EFI_INCOMPATIBLE_VERSION` to the boot manager. So a loader and the kernels it starts must be updated together: a kernel from before a change of `BootInfo` needs the loader from before it, too.
+The kernel's file has a `PT_NOTE` segment with the version of `BootInfo` that the kernel takes, in a note of the name `Epitaph`. A kernel starts no other one than of its own version, nor does the loader, which ends with `EFI_INCOMPATIBLE_VERSION` if it was built with another kernel in it.
 
 `framebuffer` in `BootInfo` describes the screen that the firmware set up, or is all zero.
 
@@ -249,7 +249,7 @@ The kernel hands conventional, boot-services and loader memory to its frame allo
 
 ### Loader and kernel in one file
 
-`cargo xtask package` also writes `kernel`, an EFI program with both: the loader, with the kernel's ELF file in a section `.kernel` behind its own sections. The firmware loads the whole file, and the loader finds the section there. A boot entry starts it with `linux` and `initrd` as it does a Linux with an EFI stub, so a program that installs kernels needs to know nothing of Epitaph:
+The loader is linked with the kernel's ELF file in a section `.kernel` of its own. `EPITAPH_KERNEL` names that file when `crates/loader` is compiled, which xtask does behind each kernel. So the firmware loads both as one EFI program, and a signature for Secure Boot covers both. Images and tests start it, and `cargo xtask package` writes it as `kernel`. A boot entry starts it with `linux` and `initrd` as it does a Linux with an EFI stub, so a program that installs kernels needs to know nothing of Epitaph:
 
 ```text
 title NixOS

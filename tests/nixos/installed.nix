@@ -6,7 +6,7 @@
   target,
   # What `cargo xtask package` makes.
   package,
-  # The same with a kernel and a loader of other bytes.
+  # The same with a kernel of other bytes.
   release,
   # The directory of an `initrd` for Linux that mounts the root.
   initrd,

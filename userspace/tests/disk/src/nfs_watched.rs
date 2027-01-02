@@ -22,7 +22,7 @@ use cases::watches::{
 };
 use disk::kexec::{self, KEEP_PROGRAMS};
 use disk::manager::{self, is_over, look, run, seen, systemctl, until, NEXT, SURVEY};
-use disk::next::{self, archive_of, command_line, is_emulated, kernel_of_entry, say, Next};
+use disk::next::{self, archive_of, command_line, is_emulated, say, Next, PROGRAM};
 use disk::stay::{make, mount, unmount, NODEV, NOSUID};
 
 /// How many kernels they go on under.
@@ -505,8 +505,7 @@ fn has_layer() {
 /// A kernel that reads only the first version of watches is not even loaded,
 /// and no unit stops for it.
 fn is_not_for_an_older_one() {
-    let path = kernel_of_entry();
-    let mut kernel = must(fs::read(&path), &path);
+    const OLDER: &str = "/tmp/older-kernel";
     let note: Vec<u8> = READS
         .iter()
         .flat_map(|(kind, versions)| {
@@ -514,21 +513,24 @@ fn is_not_for_an_older_one() {
             [&kind.to_le_bytes()[..], &versions].concat()
         })
         .collect();
-    let places = kernel.windows(note.len()).enumerate();
-    let places: Vec<usize> = places
-        .filter(|(_, bytes)| *bytes == note)
-        .map(|(at, _)| at)
-        .collect();
-    let [place] = places[..] else {
-        fail(format!("the note is at {places:?}"));
-    };
-    kernel[place + note.len() - 2] = 1;
-    must(fs::write(&path, kernel), &path);
+    for (from, to) in [(PROGRAM, PROGRAM), ("/etc/kexec-kernel", OLDER)] {
+        let mut kernel = must(fs::read(from), from);
+        let places = kernel.windows(note.len()).enumerate();
+        let places: Vec<usize> = places
+            .filter(|(_, bytes)| *bytes == note)
+            .map(|(at, _)| at)
+            .collect();
+        let [place] = places[..] else {
+            fail(format!("the note is at {places:?}"));
+        };
+        kernel[place + note.len() - 2] = 1;
+        must(fs::write(to, kernel), to);
+    }
 
     let initramfs = "/tmp/initramfs";
     must(fs::write(initramfs, archive_of(&[])), initramfs);
     let open = |path: &str| must(File::open(path), path);
-    let files = (open(&path), open(initramfs));
+    let files = (open(OLDER), open(initramfs));
     let loaded = kexec::load(&files.0, &files.1, &command_line(), KEEP_PROGRAMS);
     let error = loaded.err().and_then(|why| why.raw_os_error());
     expect(error, Some(EOPNOTSUPP), "loading an older kernel");
