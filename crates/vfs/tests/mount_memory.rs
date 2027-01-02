@@ -2,6 +2,7 @@
 //! one may come when the machine has hardly any left, as a process ends that
 //! took it.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

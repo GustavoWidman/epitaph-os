@@ -922,7 +922,7 @@ fn most(left: Range, right: Range) -> Option<Pair> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/random/mod.rs"]
+#[path = "../../tests/all/random/mod.rs"]
 mod random;
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! What all other tests know of connections goes through a record as well, as
 //! [`World::run`] has another kernel go on after every batch.
 
+#[path = "all/common/mod.rs"]
 mod common;
 #[path = "../../asked/tests/scarce/mod.rs"]
 mod scarce;

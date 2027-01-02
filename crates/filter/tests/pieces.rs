@@ -2,6 +2,7 @@
 //! The kernel keeps 128 KiB at hand after such a look, and nobody else gets
 //! those.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::{

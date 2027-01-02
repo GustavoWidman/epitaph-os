@@ -1,6 +1,7 @@
 //! How much memory the next kernel takes to make a filter, against what the one
 //! before says.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::{

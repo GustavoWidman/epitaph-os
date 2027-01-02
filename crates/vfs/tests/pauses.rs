@@ -1,6 +1,7 @@
 //! That others run while the table of names lets go of all it has. All tests of
 //! a process share the table, so this one is alone.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

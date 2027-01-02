@@ -1,5 +1,6 @@
 //! What rules take of memory, and what becomes of them when there is none.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

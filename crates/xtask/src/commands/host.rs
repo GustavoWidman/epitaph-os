@@ -28,12 +28,12 @@ const SCRIPTS: &str = "service-script";
 
 /// A test of [`UNPACKER`] that unpacks the initramfs, for which the service
 /// manager is built as for a release.
-const UNPACKS: &str = "the_built_initramfs_runs_sh_through_busybox";
+const UNPACKS: &str = "initramfs::the_built_initramfs_runs_sh_through_busybox";
 const UNPACKER: &str = "vfs";
 
 /// The test programs that take longest, which start before the others: one of
 /// them that starts last would run on alone.
-const LONGEST: [&str; 4] = ["cairn", "ext4 failures", "handover", "nfs client"];
+const LONGEST: [&str; 4] = ["cairn", "ext4 all", "handover", "nfs all"];
 
 /// What the names of the tests contain that take minutes each.
 const LONG: &str = "long_";
@@ -168,7 +168,7 @@ fn services(no_run: bool) -> Vec<Lane<'static>> {
         Box::new(move || cargo_test("tests of the service scripts", &["-p", SCRIPTS], no_run)),
         Box::new(move || {
             initramfs(Target::X86_64)?;
-            let program = ["-p", UNPACKER, "--test", "initramfs"];
+            let program = ["-p", UNPACKER, "--test", "all"];
             let options = [&program[..], &["--", "--exact", UNPACKS]].concat();
             cargo_test(UNPACKS, &options, no_run)
         }),

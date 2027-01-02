@@ -22,7 +22,7 @@ const SCRIPTS: [&str; 10] = [
     ".github/scripts/cache.sh",
     ".github/scripts/version-check.sh",
     "apps/run/run.sh",
-    "crates/ext4/tests/data/mke2fs.sh",
+    "crates/ext4/tests/all/data/mke2fs.sh",
 ];
 
 /// Makes every check, and fails with the names of those that found
@@ -114,29 +114,18 @@ pub(crate) fn lint() -> Result<(), String> {
     lints.finish()
 }
 
-/// Files of tests that are a program of their own beside `all`: the boots of
-/// NixOS systems build this one without the others.
-const APART: [&str; 1] = ["unit/tests/nixos.rs"];
-
-/// What is wrong with the tests of the crates in `crates` whose files are
-/// modules of one program, `tests/all`. A file that its `main.rs` does not
-/// name would never run, and one beside it would be a program more.
+/// What the tests of the crates in `crates` lack. The files in `tests/all` are
+/// modules of one program, and one that its `main.rs` does not name would never
+/// run.
 fn unlisted_tests(crates: &Path) -> Result<Vec<String>, String> {
     let mut wrong = Vec::new();
     for name in names(crates)? {
-        let tests = crates.join(&name).join("tests");
-        let main = tests.join("all/main.rs");
-        if !main.is_file() {
+        let tests = crates.join(&name).join("tests/all");
+        if !tests.is_dir() {
             continue;
         }
-        let listed = fs::read_to_string(&main).map_err(|err| failed(&main, err))?;
-        for file in names(&tests)?.iter().filter(|file| file.ends_with(".rs")) {
-            let path = format!("{name}/tests/{file}");
-            if !APART.contains(&path.as_str()) {
-                wrong.push(format!("{path} belongs into {name}/tests/all"));
-            }
-        }
-        for file in names(&tests.join("all"))? {
+        let listed = read(&tests.join("main.rs"))?;
+        for file in names(&tests)? {
             let module = file.strip_suffix(".rs").filter(|&module| module != "main");
             let line = module.map(|module| format!("mod {module};"));
             if let Some(line) = line.filter(|line| !listed.lines().any(|it| it == line)) {
@@ -145,6 +134,10 @@ fn unlisted_tests(crates: &Path) -> Result<Vec<String>, String> {
         }
     }
     Ok(wrong)
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| failed(path, err))
 }
 
 /// The names of what is in the directory `dir`, in order.
@@ -341,21 +334,13 @@ mod tests {
         write("unit/tests/all/common/mod.rs", "");
         write("unit/tests/all/bus.rs", "");
         write("unit/tests/nixos.rs", "");
-        // Each file of this one is a program.
-        write("vfs/tests/names.rs", "");
         write("abi/src/lib.rs", "");
         let before = unlisted_tests(&crates);
-        write("unit/tests/zones.rs", "");
         write("unit/tests/all/bus_random.rs", "");
-        write("vfs/tests/all/main.rs", "");
         let after = unlisted_tests(&crates);
         fs::remove_dir_all(&crates).unwrap();
         assert_eq!(before.unwrap(), [""; 0]);
-        let found = [
-            "unit/tests/zones.rs belongs into unit/tests/all",
-            "unit/tests/all/main.rs lacks `mod bus_random;`",
-            "vfs/tests/names.rs belongs into vfs/tests/all",
-        ];
+        let found = ["unit/tests/all/main.rs lacks `mod bus_random;`"];
         assert_eq!(after.unwrap(), found);
     }
 }

@@ -1,6 +1,7 @@
 //! Once an unmount returns and no file or directory of the mount is in use,
 //! the filesystem has ended, whoever looked at it meanwhile.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::cell::Cell;

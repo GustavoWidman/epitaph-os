@@ -1,6 +1,7 @@
 //! What is kept once for each CPU when it is used a lot: the count of who
 //! uses a mount, and the directories that the threads of a process share.
 
+#[path = "all/common/mod.rs"]
 mod common;
 
 use std::cell::Cell;
