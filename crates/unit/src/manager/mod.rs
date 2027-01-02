@@ -44,7 +44,6 @@ use crate::config::trigger::Watch;
 use crate::config::{
     Automount, Body, Condition, Dep, EmergencyAction, JobMode, Load, Tested, Unit,
 };
-use crate::defaults::Barriers;
 use crate::load::{FileStates, Files, Loader};
 use crate::mount_table::Changes;
 use crate::name::{Kind, Name};
@@ -987,7 +986,6 @@ pub struct Manager<F> {
     loader: Loader<F>,
     /// Whether a call changed unit files since the last reload.
     files_changed: bool,
-    barriers: Barriers,
     starts_inhibited: bool,
     client_environment: crate::words::Environment,
     /// Whether it was announced that a reload is on the way.
@@ -1052,7 +1050,6 @@ impl<F: Files> Manager<F> {
         Manager {
             loader,
             files_changed: false,
-            barriers: Barriers::Systemd,
             inherited: [(INFINITY, INFINITY); LIMITS.len()],
             starts_inhibited: false,
             client_environment: BTreeMap::new(),
@@ -1092,12 +1089,6 @@ impl<F: Files> Manager<F> {
             invocations: 0,
             seed,
         }
-    }
-
-    /// Set the policy before the first load or a daemon reload. Units
-    /// already in the graph keep their edges until they are read again.
-    pub fn set_barriers(&mut self, barriers: Barriers) {
-        self.barriers = barriers;
     }
 
     /// Takes over the limits that the processes of units start with.
@@ -1660,9 +1651,7 @@ impl<F: Files> Manager<F> {
             self.loader.load(name)
         };
         if unit.load == Load::Loaded {
-            unit.add_defaults(self.barriers, &|name| {
-                self.loader.exists(name) || self.is_mounted(name)
-            });
+            unit.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
         }
         unit
     }

@@ -403,7 +403,7 @@ impl<F: Files> Manager<F> {
         let stays = ["/nix", "/usr", "/run"];
         entry.unit.default_dependencies = !stays.iter().any(|base| place.starts_with(base));
         entry.unit.ignore_on_isolate = true;
-        entry.unit.add_defaults(self.barriers, &|_| false);
+        entry.unit.add_defaults(&|_| false);
         self.unit_changed(unit);
         self.link_existing(unit);
         unit
@@ -436,9 +436,7 @@ impl<F: Files> Manager<F> {
                 if let Body::Swap(swap) = &mut config.body {
                     swap.what = what.clone();
                 }
-                config.add_defaults(self.barriers, &|name| {
-                    self.loader.exists(name) || self.is_mounted(name)
-                });
+                config.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
                 self.units[unit].unit = config;
                 self.unit_changed(unit);
                 self.link_existing(unit);

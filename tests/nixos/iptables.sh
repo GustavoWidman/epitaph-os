@@ -47,7 +47,6 @@ fi
 test -e /run/early-checked || { journalctl -u firewall --no-pager; exit 1; }
 grep -q 'hook input .*policy drop' /run/activation-firewall
 system=/run/current-system
-grep -q '^barriers=systemd$' "$system/epitaph-manager"
 grep -E '^firewall[[:space:]]+service.*iptables' "$system/epitaph-activation-report"
 test ! -e "$system/etc/systemd/system/nftables.service"
 test ! -e "$system/epitaph-firewall/ruleset.nft"

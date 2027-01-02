@@ -249,7 +249,6 @@ struct Init {
     devices: udev::Database,
     mounts: mount_table::Table,
     manager: Units,
-    warned_settings: bool,
     host: Host,
     /// The limits that the manager began with.
     inherited_limits: InheritedLimits,
@@ -502,7 +501,6 @@ impl Init {
             devices: udev::Database::default(),
             mounts: mount_table::Table::default(),
             manager,
-            warned_settings: false,
             log,
             host,
             inherited_limits,
@@ -580,7 +578,6 @@ impl Init {
             init.say(None, 4, problem);
         }
 
-        init.read_settings();
         let wanted =
             default_unit(&init.command_line).unwrap_or_else(|| Name::new("default.target"));
         if let Err(error) = pending.and_then(|pending| {
@@ -931,7 +928,6 @@ impl Init {
     fn handle(&mut self, event: Event) {
         if matches!(event, Event::DaemonReload) {
             self.homes.clear();
-            self.read_settings();
         }
         let asked = match &event {
             Event::Request { client, .. } => *client,
@@ -1354,17 +1350,6 @@ impl Init {
             units: vec![Name::new(unit)],
             mode,
         });
-    }
-
-    fn read_settings(&mut self) {
-        let barriers = setup::barriers().unwrap_or_else(|error| {
-            if !self.warned_settings {
-                self.say(None, 4, format!("{error}. Using systemd barriers"));
-                self.warned_settings = true;
-            }
-            unit::defaults::Barriers::Systemd
-        });
-        self.manager.set_barriers(barriers);
     }
 
     /// Takes in the children that have ended, after what they said before.

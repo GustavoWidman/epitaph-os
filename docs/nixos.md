@@ -130,9 +130,7 @@ The log of the boot names each option of `/etc/fstab` that has no effect, and so
 
 ### Default boot ordering
 
-`boot.epitaph.barriers` says what units with default dependencies wait for at boot. The default is `"systemd"`, and `"narrow"` lets more of them start early. PID 1 reads `/run/current-system/epitaph-manager` at boot and on `systemctl daemon-reload`. If the file is missing or unreadable, it warns once and uses `"systemd"`. A switch has PID 1 start itself again only if its program or `system.conf` is another one, as with systemd.
-
-With `"systemd"`, services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`. Services also wait for `basic.target`. With `"narrow"`, they still require `sysinit.target`, but wait only for `local-fs.target`, `systemd-tmpfiles-setup.service`, `systemd-sysctl.service` and `systemd-modules-load.service`. A unit waits for whichever of these have jobs and does not pull them in. It can start while udev is still starting or before unrelated sockets are listening. It also does not wait for other units that are ordered before `sysinit.target`, so choose `"narrow"` only if every service that needs one of these names it in `After=`. NixOS modules rely on the full order: a container needs the store paths that `register-nix-paths.service` registers, and nftables rules can name a network card that udev has yet to rename.
+Units wait for the same early targets as with systemd. Services, sockets, timers and paths with default dependencies require and wait for `sysinit.target`, and services also wait for `basic.target`.
 
 With `x-systemd.automount`, a file system is mounted when a program first goes into its directory, and the boot waits neither for its device nor for its server. `x-systemd.idle-timeout=` unmounts it once nobody has used it for that long; without it, or with 0, it stays. `noauto` has no effect beside it, as in systemd's generator. The program waits until the mount is there, or gets an error if it fails, and the next one tries again. `.automount` units work the same way, with `Where=`, `DirectoryMode=`, `TimeoutIdleSec=` and `ExtraOptions=`, as in NixOS's `systemd.automounts`:
 
@@ -146,17 +144,11 @@ fileSystems."/mnt/backup" = {
 
 `systemctl status mnt-backup.automount` says whether it waits for a visitor or is mounted, and `systemctl stop mnt-backup.automount` unmounts it and leaves the plain directory. `systemd-mount --automount=yes` cannot make one while the system runs.
 
-A boot that cannot mount a filesystem of `/etc/fstab` ends in emergency mode under both, as with systemd. `local-fs.target` fails and starts `emergency.target`, which takes the place of `sysinit.target`. Units that require `sysinit.target` do not start, and those that are up already stop. The option `nofail` lets the boot go on without that filesystem, and `systemd.enableEmergencyMode = false` without any that fails.
+A boot that cannot mount a filesystem of `/etc/fstab` ends in emergency mode, as with systemd. `local-fs.target` fails and starts `emergency.target`, which takes the place of `sysinit.target`. Units that require `sysinit.target` do not start, and those that are up already stop. The option `nofail` lets the boot go on without that filesystem, and `systemd.enableEmergencyMode = false` without any that fails.
 
 `OnCalendar=` goes by the clocks of the zone in `/etc/localtime`, or by those of the zone that ends the expression, as in `12:00 Europe/Berlin`. `@` and seconds since the epoch are that time alone. The rules at a change of the clocks are those of systemd: a time that they skip does not come that day, and one that they show twice comes once. When `/etc/localtime` becomes another zone, the manager works out anew when its timers are due, and so it does when somebody sets the clock. `systemctl show`, `systemctl status` and the `journalctl` of the log in memory print times on the same clocks. That `journalctl` also takes a date after `--since` on them, unless a zone ends it, as in the dates of `systemctl show`. On a machine without `/etc/localtime` it prints UTC.
 
-Explicit dependencies, mount and slice requirements, shutdown order and units with `DefaultDependencies=no` are unchanged. The normal boot still reaches `sysinit.target` and `basic.target`, and `multi-user.target` still waits for the units it orders after.
-
-A service that needs a device node can require and order itself after the corresponding `.device` unit. A node or disk link can be ready before udev runs. To wait for a particular udev rule, use a device alias supplied by that rule. A service that needs an online network should pull in and order itself after `network-online.target` under either policy. To restore the full defaults for one unit, put `X-Epitaph-DefaultBarriers=systemd` in its `[Unit]` section. For example, in NixOS use
-
-```nix
-systemd.services.example.unitConfig.X-Epitaph-DefaultBarriers = "systemd";
-```
+A service that needs a device node can require and order itself after the corresponding `.device` unit. A node or disk link can be ready before udev runs. To wait for a particular udev rule, use a device alias supplied by that rule. A service that needs an online network should pull in and order itself after `network-online.target`.
 
 ### The hardware clock
 
@@ -430,8 +422,6 @@ At boot the start script is a [service program](#service-scripts) which applies 
 The service reinstalls the temporary policy before each start and reload. A generation switch reloads a changed `firewall.service` because NixOS sets `reloadIfChanged`. This can interrupt new connections. An unsuccessful reload can remove the iptables rules, so the temporary policy stays in place on failure. After repairing the rules, run `systemctl reload firewall` for an active service or `systemctl start firewall` for a failed start.
 
 Stopping an active service runs the upstream stop script and then removes any remaining fallback table. This also applies when a switch drops the service, for example when disabling the firewall or changing to nftables. A service that failed to start at boot has no stop script to run during the switch. In that case the fallback can still block new connections after the switch. Once you have verified the replacement policy or intend to allow inbound traffic, remove the table as root with `/run/booted-system/epitaph-firewall/nft delete table inet epitaph-fallback`.
-
-The default systemd barriers preserve the usual boot ordering at the cost of less parallelism. Neither barrier mode waits for a successful firewall start. Even a listener ordered before the firewall is covered by the temporary policy. Setting `boot.epitaph.barriers = "narrow";` allows more units to run early while retaining the service's explicit ordering before `network-pre.target`.
 
 #### nftables
 

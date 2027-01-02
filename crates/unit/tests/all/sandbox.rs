@@ -7,7 +7,6 @@ use unit::config::sandbox::{
     ProtectHostname, ProtectSystem,
 };
 use unit::config::{Body, Dep, Load, Unit};
-use unit::defaults::Barriers;
 use unit::mounts::{id_map, Change, Plan, Start, State, What, EMPTY};
 
 fn unit(settings: &str) -> Unit {
@@ -20,7 +19,7 @@ fn unit(settings: &str) -> Unit {
 fn written(text: &str) -> Unit {
     let mut unit = Tree::units(&[("a.service", text)]).load("a.service");
     let mounts = ["tmp.mount", "var.mount", "srv.mount"];
-    unit.add_defaults(Barriers::Systemd, &|name| mounts.contains(&name.as_str()));
+    unit.add_defaults(&|name| mounts.contains(&name.as_str()));
     unit
 }
 

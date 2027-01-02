@@ -5,7 +5,6 @@ use crate::common::world::World;
 use crate::common::Tree;
 use unit::config::resources::{Controller, ManagedOomMode, ManagedOomPreference, OomPolicy};
 use unit::config::{Dep, Load, NoticeKind, Unit};
-use unit::defaults::Barriers;
 use unit::manager::{Active, Event};
 use unit::value::{
     format_size, permyriad, scale_from_permyriad, scale_to_permyriad, share, INFINITY, MSEC, SEC,
@@ -675,7 +674,7 @@ fn managed_oom_settings_parse_and_validate() {
         ManagedOomPreference::Omit
     );
     let mut slice_with_defaults = slice.clone();
-    slice_with_defaults.add_defaults(Barriers::Systemd, &|_| false);
+    slice_with_defaults.add_defaults(&|_| false);
     assert!(slice_with_defaults
         .deps(Dep::Wants)
         .iter()
@@ -801,7 +800,7 @@ fn oom_rules_parse_dedupe_reset_and_skip_invalid() {
 
     // Non-empty OOMRules pulls in systemd-oomd.service when DefaultDependencies=yes.
     let mut with_defaults = parsed.clone();
-    with_defaults.add_defaults(Barriers::Systemd, &|_| false);
+    with_defaults.add_defaults(&|_| false);
     assert!(with_defaults
         .deps(Dep::Wants)
         .iter()

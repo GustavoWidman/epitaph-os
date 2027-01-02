@@ -5,7 +5,6 @@ let
   policy = module: (extendModules {
     modules = [ { networking.nftables.enable = false; } module ];
   }).config.boot.epitaph;
-  narrow = policy { boot.epitaph.barriers = "narrow"; };
 
   # The start and stop scripts of the stock service with some settings.
   scripts = settings:
@@ -84,10 +83,6 @@ let
 in
 {
   assertions = [
-    {
-      assertion = !narrow.compiled.stage2 && narrow.barriers == "narrow";
-      message = "The iptables service must respect an explicit barrier policy.";
-    }
     {
       assertion = lib.all (module: (policy module).compiled.stage2) [
         { networking.firewall.package = pkgs.iptables-legacy; }
