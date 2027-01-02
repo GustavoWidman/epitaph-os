@@ -22,6 +22,7 @@ use crate::{
     percpu::{self, MAX_CPUS},
     sched,
     sync::{self, IrqSpinLock, Mutex, MutexGuard},
+    time::{self, Instant},
 };
 
 /// Held by who makes, moves, joins or deletes an interface, so that nobody
@@ -633,6 +634,7 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
             return;
         }
     }
+    let end = time::now() + above::LONGEST;
     loop {
         let next = {
             let mut queue = queue.lock();
@@ -643,7 +645,7 @@ pub(super) fn changed(interface: Arc<Interface>, turned: Option<bool>) {
         let Some((interface, turned)) = next else {
             return;
         };
-        have_followed(&interface, turned);
+        have_followed(&interface, turned, end);
     }
 }
 
@@ -656,15 +658,15 @@ pub fn went_on(interface: &Interface, is_up: bool) {
     // The ends of a `veth` have the carrier that they had. They come up one
     // after the other, before which none may lose it.
     have_noticed(interface, Some(is_up));
-    above::follow(&interface.port, None);
+    above::follow(&interface.port, false);
 }
 
-fn have_followed(interface: &Interface, turned: Option<bool>) {
+fn have_followed(interface: &Interface, turned: Option<bool>, end: Instant) {
     if turned.is_some() {
         veth::changed(&interface.port);
     }
     have_noticed(interface, turned);
-    above::follow(&interface.port, turned);
+    above::follow_until(&interface.port, turned.is_some(), end);
 }
 
 /// [`have_followed`] for what is not above `interface`.
@@ -1019,7 +1021,7 @@ fn settle(port: &Port) {
             }
         }
     }
-    above::follow(port, Some(false));
+    above::follow(port, true);
 }
 
 /// Lets others have the CPU between two interfaces of many.

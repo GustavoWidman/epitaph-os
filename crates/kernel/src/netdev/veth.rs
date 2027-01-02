@@ -82,6 +82,6 @@ pub fn changed(one: &Port) {
         [one, &*other].map(|end| (end, end.change_carrier(up)))
     };
     for (end, _) in told.iter().filter(|(_, new)| *new) {
-        above::follow(end, None);
+        above::follow(end, false);
     }
 }

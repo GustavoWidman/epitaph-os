@@ -69,7 +69,7 @@ use crate::{
         above::bridge_of,
         backlog, bridge, config,
         doorbell::{self, Bell},
-        ethernet as link, flags, links, macvlan, neighbor, netlink,
+        dummy, ethernet as link, flags, links, macvlan, neighbor, netlink,
         qdisc::{self, Outgoing, Pending},
         quiet::{self, Quiet},
         transmit, wireguard, Address, Device, Frame, Interface, Offloads, Port, Stats,
@@ -105,6 +105,7 @@ pub(super) const TESTS: &[Test] = &[
     ("slow_card_address", slow_card_address),
     ("bridge_refusals", bridge_refusals),
     ("pile_of_many_namespaces", pile_of_many_namespaces),
+    ("many_follow_in_pieces", many_follow_in_pieces),
     ("failed_change_of_tunnel", failed_change_of_tunnel),
     ("last_hold_in_interrupt", last_hold_in_interrupt),
     ("all_end_before_work_is_held", all_end_before_work_is_held),
@@ -1260,6 +1261,40 @@ fn pile_of_many_namespaces() -> TestResult {
     check(!left, "an interface stays in its namespace")?;
     check(!has_above, "the card still has something on it")?;
     check(parts == 3, "the pile went in another number of parts")
+}
+
+/// Who changes an interface that many follow has a few follow in one go, and
+/// the others follow before the request is over.
+fn many_follow_in_pieces() -> TestResult {
+    const COUNT: u16 = 3000;
+    const MTU: usize = 1400;
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let add = |port: &Arc<Port>, mac| {
+        let wanted = links::Wanted {
+            mac,
+            ..links::Wanted::default()
+        };
+        links::add(&net, port, &wanted, None).map_err(|_| "no interface")
+    };
+    let lower = dummy::port();
+    let index = add(&lower, MAC)?.index;
+    for number in 0..COUNT {
+        let [high, low] = number.to_be_bytes();
+        let port = macvlan::port(&lower, macvlan::mode::PRIVATE);
+        add(&port, Mac([0x02, 0, 0, 1, high, low]))?;
+    }
+    let begin = time::now();
+    let at_once = net.between_sweeps(|| {
+        let changed = net.change(|draft| draft.set_mtu(index, MTU));
+        changed.map(|()| time::now().saturating_duration_since(begin))
+    });
+    let at_once = at_once.map_err(|_| "the MTU stays")?;
+    let whole = time::now().saturating_duration_since(begin);
+    let config = net.config();
+    let mut links = config.links.iter().filter(|link| link.index() != LOOPBACK);
+    check(links.all(|link| link.mtu == MTU), "one does not follow")?;
+    log!(Info, "one piece of {at_once:?}, all in {whole:?}");
+    check(at_once * 3 < whole, "nearly all follow in one go")
 }
 
 /// A change that fails after it brought a WireGuard interface up or down

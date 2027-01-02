@@ -50,6 +50,7 @@ use net::{
 };
 
 use super::{
+    above::{self, Following},
     flags, neighbor,
     tunnel::{Flavor, Tunnel},
     wireguard::{self, Wireguard},
@@ -63,7 +64,8 @@ use crate::{
         self,
         timer::{self, Expiry, TimerKey},
     },
-    sync::{check_unlocked, IrqSpinLock, Published, Publisher},
+    sync::{check_unlocked, IrqSpinLock, Mutex, Published, Publisher},
+    time,
 };
 
 /// The `IFA_F_*` flags of an address.
@@ -2725,7 +2727,11 @@ pub struct Current {
     rest: IrqSpinLock<Rest>,
     /// Whether some of the routes that go are still in the tables.
     is_sweeping: AtomicBool,
-    /// A kernel thread goes on with them.
+    /// The interfaces that others are still to follow.
+    followed: IrqSpinLock<VecDeque<Following>>,
+    /// Held by who goes on with the first of them.
+    following: Mutex<()>,
+    /// A kernel thread goes on with both.
     is_left: AtomicBool,
     armed: IrqSpinLock<Armed>,
 }
@@ -2885,7 +2891,7 @@ impl Net {
             self.advance(&mut published, draft.config, Some((draft.steps, origin)));
             (draft.effects, deadline, addresses)
         };
-        self.leave_sweeps();
+        self.leave_work();
         if let Some(deadline) = deadline {
             self.arm_expiry(deadline);
         }
@@ -3059,17 +3065,39 @@ impl Net {
 
     fn finish_sweeps(&self) {
         check_unlocked();
-        while self.config.is_sweeping.load(Ordering::Acquire) {
+        while self.config.is_sweeping.load(Ordering::Acquire) || self.follow_on() {
             self.sweep_on();
             sched::reschedule_if_needed();
         }
     }
 
-    /// Leaves the sweeps that are not over to a kernel thread, as the caller may
-    /// be an interrupt or hold a lock.
-    fn leave_sweeps(&self) {
+    /// Has a few more follow an interface, unless all have. The caller may
+    /// wait.
+    fn follow_on(&self) -> bool {
+        let _following = self.config.following.lock();
+        let first = self.config.followed.lock().pop_front();
+        let Some(mut first) = first else {
+            return false;
+        };
+        if !first.go_on(time::now() + above::LONGEST) {
+            self.config.followed.lock().push_front(first);
+        }
+        true
+    }
+
+    /// Leaves it to who finishes the change, or to a kernel thread, to have
+    /// more follow an interface of this namespace.
+    pub(super) fn follow_later(&self, following: Following) {
+        self.config.followed.lock().push_back(following);
+        self.leave_work();
+    }
+
+    /// Leaves what is not over to a kernel thread, as the caller may be an
+    /// interrupt or hold a lock.
+    fn leave_work(&self) {
         let current = &self.config;
-        if current.is_sweeping.load(Ordering::Acquire)
+        let is_followed = || !current.followed.lock().is_empty();
+        if (current.is_sweeping.load(Ordering::Acquire) || is_followed())
             && !current.is_left.swap(true, Ordering::AcqRel)
         {
             work::orphan(Arc::new(Sweeping {
@@ -3184,8 +3212,9 @@ struct Sweeping {
 impl Work for Sweeping {
     fn run(self: Arc<Self>, _: By) {
         self.net.sweep_on();
+        self.net.follow_on();
         self.net.config.is_left.store(false, Ordering::Release);
-        self.net.leave_sweeps();
+        self.net.leave_work();
     }
 
     fn place(&self) -> Pin<&work::Place> {
